@@ -38,6 +38,12 @@ struct PipelineName final {
 template <class Buffers>
 concept BufferVector = std::same_as<std::remove_cvref_t<Buffers>, std::vector<MetalBuffer>>;
 
+// Either a pre-resolved PipelineHandle or anything convertible to PipelineName.
+template <class Pipeline>
+concept DispatchPipeline =
+    std::same_as<std::remove_cvref_t<Pipeline>, PipelineHandle> ||
+    std::convertible_to<Pipeline, PipelineName>;
+
 // An ordered dispatch list for one command, with the event steps that order
 // it against another agent or the CPU (EventStep); MetalBackend splits a
 // command into Metal command buffers at its event signals and host steps.
@@ -60,85 +66,45 @@ public:
   CommandGraph(CommandGraph &&) noexcept = default;
   CommandGraph &operator=(CommandGraph &&) noexcept = default;
 
-  void add(PipelineName pipeline, BufferList buffers, DispatchSize groups,
+  template <DispatchPipeline Pipeline>
+  void add(Pipeline &&pipeline, BufferList buffers, DispatchSize groups,
            DispatchSize threads = {kDefaultThreads, 1, 1}) {
-    push(std::move(pipeline), std::move(buffers), groups, threads);
+    push(std::forward<Pipeline>(pipeline), std::move(buffers), groups, threads);
   }
 
-  template <class Params>
-  void add(PipelineName pipeline, BufferList buffers, const Params &params,
+  template <DispatchPipeline Pipeline, class Params>
+  void add(Pipeline &&pipeline, BufferList buffers, const Params &params,
            DispatchSize groups, DispatchSize threads = {kDefaultThreads, 1, 1}) {
-    push(std::move(pipeline), std::move(buffers), params, groups, threads);
+    push(std::forward<Pipeline>(pipeline), std::move(buffers), params, groups, threads);
   }
 
   // A dispatch of the grid in `grid`, which an earlier dispatch writes
   // within `groups` (ComputeDispatch::indirectThreadgroups).
-  template <class Params>
-  void add(PipelineName pipeline, BufferList buffers, const Params &params,
+  template <DispatchPipeline Pipeline, class Params>
+  void add(Pipeline &&pipeline, BufferList buffers, const Params &params,
            DispatchSize groups, IndirectGrid grid, DispatchSize threads) {
-    push(std::move(pipeline), std::move(buffers), params, groups, threads)
+    push(std::forward<Pipeline>(pipeline), std::move(buffers), params, groups, threads)
         .indirectThreadgroups = std::move(grid);
   }
 
   // The same dispatches with their bindings in a std::vector, moved or copied
   // into the inline list; a braced list never deduces these.
-  template <BufferVector Buffers>
-  void add(PipelineName pipeline, Buffers &&buffers, DispatchSize groups,
+  template <DispatchPipeline Pipeline, BufferVector Buffers>
+  void add(Pipeline &&pipeline, Buffers &&buffers, DispatchSize groups,
            DispatchSize threads = {kDefaultThreads, 1, 1}) {
-    add(std::move(pipeline), bufferList(std::forward<Buffers>(buffers)), groups, threads);
+    add(std::forward<Pipeline>(pipeline), bufferList(std::forward<Buffers>(buffers)), groups, threads);
   }
 
-  template <BufferVector Buffers, class Params>
-  void add(PipelineName pipeline, Buffers &&buffers, const Params &params,
+  template <DispatchPipeline Pipeline, BufferVector Buffers, class Params>
+  void add(Pipeline &&pipeline, Buffers &&buffers, const Params &params,
            DispatchSize groups, DispatchSize threads = {kDefaultThreads, 1, 1}) {
-    add(std::move(pipeline), bufferList(std::forward<Buffers>(buffers)), params, groups,
-        threads);
+    add(std::forward<Pipeline>(pipeline), bufferList(std::forward<Buffers>(buffers)), params, groups, threads);
   }
 
-  template <BufferVector Buffers, class Params>
-  void add(PipelineName pipeline, Buffers &&buffers, const Params &params,
+  template <DispatchPipeline Pipeline, BufferVector Buffers, class Params>
+  void add(Pipeline &&pipeline, Buffers &&buffers, const Params &params,
            DispatchSize groups, IndirectGrid grid, DispatchSize threads) {
-    add(std::move(pipeline), bufferList(std::forward<Buffers>(buffers)), params, groups,
-        std::move(grid), threads);
-  }
-
-  // O(1) pre-resolved pipeline handle overloads: leave pipelineName empty
-  // (zero std::string allocation).
-  void add(PipelineHandle pipeline, BufferList buffers, DispatchSize groups,
-           DispatchSize threads = {kDefaultThreads, 1, 1}) {
-    push(pipeline, std::move(buffers), groups, threads);
-  }
-
-  template <class Params>
-  void add(PipelineHandle pipeline, BufferList buffers, const Params &params,
-           DispatchSize groups, DispatchSize threads = {kDefaultThreads, 1, 1}) {
-    push(pipeline, std::move(buffers), params, groups, threads);
-  }
-
-  template <class Params>
-  void add(PipelineHandle pipeline, BufferList buffers, const Params &params,
-           DispatchSize groups, IndirectGrid grid, DispatchSize threads) {
-    push(pipeline, std::move(buffers), params, groups, threads)
-        .indirectThreadgroups = std::move(grid);
-  }
-
-  template <BufferVector Buffers>
-  void add(PipelineHandle pipeline, Buffers &&buffers, DispatchSize groups,
-           DispatchSize threads = {kDefaultThreads, 1, 1}) {
-    add(pipeline, bufferList(std::forward<Buffers>(buffers)), groups, threads);
-  }
-
-  template <BufferVector Buffers, class Params>
-  void add(PipelineHandle pipeline, Buffers &&buffers, const Params &params,
-           DispatchSize groups, DispatchSize threads = {kDefaultThreads, 1, 1}) {
-    add(pipeline, bufferList(std::forward<Buffers>(buffers)), params, groups,
-        threads);
-  }
-
-  template <BufferVector Buffers, class Params>
-  void add(PipelineHandle pipeline, Buffers &&buffers, const Params &params,
-           DispatchSize groups, IndirectGrid grid, DispatchSize threads) {
-    add(pipeline, bufferList(std::forward<Buffers>(buffers)), params, groups,
+    add(std::forward<Pipeline>(pipeline), bufferList(std::forward<Buffers>(buffers)), params, groups,
         std::move(grid), threads);
   }
 
@@ -157,6 +123,10 @@ public:
   // function constants at indices 0 up (ComputeDispatch::constants).
   void specialize(std::span<const uint32_t> constants) {
     if (dispatches_.empty()) throw std::logic_error("function constants need a dispatch");
+    if (dispatches_.back().pipeline && dispatches_.back().pipelineName.empty()) {
+      throw std::logic_error(
+          "CommandGraph::specialize cannot be called on a PipelineHandle dispatch; resolve the specialized handle instead");
+    }
     dispatches_.back().constants.assign(constants.begin(), constants.end());
     dispatches_.back().pipeline = {};
   }
@@ -274,21 +244,24 @@ private:
 
   // Takes the list by reference: passing an inline list by value moves each
   // binding.
-  ComputeDispatch &push(PipelineName &&pipeline, BufferList &&buffers,
+  template <DispatchPipeline Pipeline>
+  ComputeDispatch &push(Pipeline &&pipeline, BufferList &&buffers,
                         DispatchSize groups, DispatchSize threads) {
     ComputeDispatch &dispatch = dispatches_.emplace_back();
-    dispatch.pipelineName = std::move(pipeline.value);
+    if constexpr (std::same_as<std::remove_cvref_t<Pipeline>, PipelineHandle>)
+      dispatch.pipeline = pipeline;
+    else
+      dispatch.pipelineName = PipelineName(std::forward<Pipeline>(pipeline)).value;
     dispatch.threadgroups = groups;
     dispatch.threadsPerThreadgroup = threads;
     dispatch.buffers.reserve(buffers.size());
-    for (uint32_t index = 0; index < buffers.size(); ++index) {
+    for (uint32_t index = 0; index < buffers.size(); ++index)
       dispatch.buffers.push_back({index, std::move(buffers[index])});
-    }
     return dispatch;
   }
 
-  template <class Params>
-  ComputeDispatch &push(PipelineName &&pipeline, BufferList &&buffers, const Params &params,
+  template <DispatchPipeline Pipeline, class Params>
+  ComputeDispatch &push(Pipeline &&pipeline, BufferList &&buffers, const Params &params,
                         DispatchSize groups, DispatchSize threads) {
     static_assert(std::is_trivially_copyable_v<Params>,
                   "dispatch parameters must be plain data");
@@ -296,34 +269,8 @@ private:
                   "dispatch parameters exceed the payload chunk alignment");
     void *payload = storePayload(sizeof(Params), alignof(Params));
     std::memcpy(payload, &params, sizeof(Params));
-    ComputeDispatch &dispatch = push(std::move(pipeline), std::move(buffers), groups, threads);
-    dispatch.bytes.push_back({static_cast<uint32_t>(dispatch.buffers.size()), payload, sizeof(Params)});
-    return dispatch;
-  }
-
-  ComputeDispatch &push(PipelineHandle pipeline, BufferList &&buffers,
-                        DispatchSize groups, DispatchSize threads) {
-    ComputeDispatch &dispatch = dispatches_.emplace_back();
-    dispatch.pipeline = pipeline;
-    dispatch.threadgroups = groups;
-    dispatch.threadsPerThreadgroup = threads;
-    dispatch.buffers.reserve(buffers.size());
-    for (uint32_t index = 0; index < buffers.size(); ++index) {
-      dispatch.buffers.push_back({index, std::move(buffers[index])});
-    }
-    return dispatch;
-  }
-
-  template <class Params>
-  ComputeDispatch &push(PipelineHandle pipeline, BufferList &&buffers, const Params &params,
-                        DispatchSize groups, DispatchSize threads) {
-    static_assert(std::is_trivially_copyable_v<Params>,
-                  "dispatch parameters must be plain data");
-    static_assert(alignof(Params) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__,
-                  "dispatch parameters exceed the payload chunk alignment");
-    void *payload = storePayload(sizeof(Params), alignof(Params));
-    std::memcpy(payload, &params, sizeof(Params));
-    ComputeDispatch &dispatch = push(pipeline, std::move(buffers), groups, threads);
+    ComputeDispatch &dispatch =
+        push(std::forward<Pipeline>(pipeline), std::move(buffers), groups, threads);
     dispatch.bytes.push_back({static_cast<uint32_t>(dispatch.buffers.size()), payload, sizeof(Params)});
     return dispatch;
   }

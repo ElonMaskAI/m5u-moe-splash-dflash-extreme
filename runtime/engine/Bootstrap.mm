@@ -27,8 +27,7 @@ RuntimeBootstrapReport reportForPlan(const EngineMemoryPlan &plan) {
   return report;
 }
 
-RuntimeBootstrapReport
-reportForResourceFailure(const RuntimeResourcesError &error) {
+RuntimeBootstrapReport reportForResourceFailure(const RuntimeResourcesError &error) {
   RuntimeBootstrapReport report;
   report.resourceStage = error.stage();
   report.resourceFailure = error.failure();
@@ -40,8 +39,7 @@ reportForResourceFailure(const RuntimeResourcesError &error) {
   return report;
 }
 
-[[noreturn]] void fail(RuntimeBootstrapReport report,
-                       RuntimeBootstrapStage stage, std::string message) {
+[[noreturn]] void fail(RuntimeBootstrapReport report, RuntimeBootstrapStage stage, std::string message) {
   report.stage = stage;
   report.message = report.commandOutOfMemory ? startMemoryRefusal(message) : std::move(message);
   throw RuntimeBootstrapError(std::move(report));
@@ -51,24 +49,15 @@ reportForResourceFailure(const RuntimeResourcesError &error) {
 
 std::string_view runtimeBootstrapStageName(RuntimeBootstrapStage stage) {
   switch (stage) {
-  case RuntimeBootstrapStage::ResourceAssembly:
-    return "resource_assembly";
-  case RuntimeBootstrapStage::ModelCreation:
-    return "model_creation";
-  case RuntimeBootstrapStage::MaximumPrefill:
-    return "maximum_prefill";
-  case RuntimeBootstrapStage::PrefillRowClasses:
-    return "prefill_row_classes";
-  case RuntimeBootstrapStage::DecodeWarmup:
-    return "decode_warmup";
-  case RuntimeBootstrapStage::CompositeStateRestore:
-    return "composite_state_restore";
-  case RuntimeBootstrapStage::AneFfnSetUp:
-    return "ane_ffn_set_up";
-  case RuntimeBootstrapStage::MemoryAudit:
-    return "memory_audit";
-  case RuntimeBootstrapStage::Ready:
-    return "ready";
+  case RuntimeBootstrapStage::ResourceAssembly: return "resource_assembly";
+  case RuntimeBootstrapStage::ModelCreation: return "model_creation";
+  case RuntimeBootstrapStage::MaximumPrefill: return "maximum_prefill";
+  case RuntimeBootstrapStage::PrefillRowClasses: return "prefill_row_classes";
+  case RuntimeBootstrapStage::DecodeWarmup: return "decode_warmup";
+  case RuntimeBootstrapStage::CompositeStateRestore: return "composite_state_restore";
+  case RuntimeBootstrapStage::AneFfnSetUp: return "ane_ffn_set_up";
+  case RuntimeBootstrapStage::MemoryAudit: return "memory_audit";
+  case RuntimeBootstrapStage::Ready: return "ready";
   }
   return "unknown";
 }
@@ -81,11 +70,8 @@ std::string RuntimeBootstrapReport::describe() const {
   if (resourceStage)
     out << '/' << runtimeResourceStageName(*resourceStage);
   out << "]: " << message;
-  if (!memoryAudit.message.empty()) {
-    out << '\n' << memoryAudit.describe();
-  }
-  if (!budgetDescription.empty())
-    out << '\n' << budgetDescription;
+  if (!memoryAudit.message.empty()) out << '\n' << memoryAudit.describe();
+  if (!budgetDescription.empty()) out << '\n' << budgetDescription;
   return out.str();
 }
 
@@ -158,21 +144,12 @@ protocol::StartFailedEvent startFailedEvent(const RuntimeBootstrapReport &report
     kind = Kind::MemoryBudget;
   else if (report.resourceStage)
     switch (*report.resourceStage) {
-    case RuntimeResourceStage::Configuration:
-      kind = Kind::Configuration;
-      break;
-    case RuntimeResourceStage::CapabilityValidation:
-      kind = Kind::Device;
-      break;
-    case RuntimeResourceStage::ModelLoading:
-      kind = Kind::Model;
-      break;
-    case RuntimeResourceStage::MemoryPlanning:
-      kind = Kind::MemoryBudget;
-      break;
+    case RuntimeResourceStage::Configuration: kind = Kind::Configuration; break;
+    case RuntimeResourceStage::CapabilityValidation: kind = Kind::Device; break;
+    case RuntimeResourceStage::ModelLoading: kind = Kind::Model; break;
+    case RuntimeResourceStage::MemoryPlanning: kind = Kind::MemoryBudget; break;
     case RuntimeResourceStage::BackendCreation:
-    case RuntimeResourceStage::StorageAllocation:
-      break;
+    case RuntimeResourceStage::StorageAllocation: break;
     }
   return {kind, report.shortfall.value_or(protocol::StartShortfall{}), report.message};
 }
@@ -326,6 +303,15 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
          uint64_t{kvPool.runwayPages()} * budget.kvPageBytes) /
             budget.laneStateBytes));
     bool memoryLimited = false;
+    const auto preparePipelines = [&](uint32_t width) {
+      try {
+        static_cast<void>(modelRuntime.prepareDecodeBatch(width));
+        return true;
+      } catch (const std::exception &error) {
+        logWarning("The decode pipelines of ", width, " lanes were not created at the start: ", error.what());
+        return false;
+      }
+    };
     for (uint32_t width = 1; width <= budget.maximumBatchWidth; ++width) {
       WarmupStepStatus &status = report.warmup.decodeBatches[width - 1];
       const bool gpuWarmup = (width & (width - 1)) == 0 || width == budget.maximumBatchWidth;
@@ -333,14 +319,11 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
         // Non-power-of-2 intermediate widths prepare their decode pipelines
         // without running a full GPU warmup step, keeping startup warmup fast
         // as batch width scales up to 16 lanes.
-        try {
-          static_cast<void>(modelRuntime.prepareDecodeBatch(width));
-        } catch (const std::exception &error) {
-          logWarning("The decode pipelines of ", width, " lanes were not created at the start: ", error.what());
-        }
-        status = (width > affordableWidth || memoryLimited)
-                     ? WarmupStepStatus::MemoryLimited
-                     : WarmupStepStatus::Complete;
+        const bool prepared = preparePipelines(width);
+        if (width > affordableWidth || memoryLimited)
+          status = WarmupStepStatus::MemoryLimited;
+        else if (prepared)
+          status = WarmupStepStatus::Complete;
         ended();
         continue;
       }
@@ -351,8 +334,7 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
       } else {
         run(RuntimeBootstrapStage::DecodeWarmup, status,
             [&] { return modelRuntime.warmupDecodeBatch(width); }, width > 1);
-        if (status == WarmupStepStatus::MemoryLimited)
-          memoryLimited = true;
+        if (status == WarmupStepStatus::MemoryLimited) memoryLimited = true;
       }
       // The engine still admits a width memory kept from its warmup, whose
       // first cycle would create its kernels while its requests waited (a
@@ -360,13 +342,7 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
       // pipelines are created here, with no step run and no lane of its own
       // (RuntimeModel::prepareDecodeBatch). Where that fails the width
       // creates them as it serves, as it did without it.
-      if (status != WarmupStepStatus::MemoryLimited)
-        continue;
-      try {
-        static_cast<void>(modelRuntime.prepareDecodeBatch(width));
-      } catch (const std::exception &error) {
-        logWarning("The decode pipelines of ", width, " lanes were not created at the start: ", error.what());
-      }
+      if (status == WarmupStepStatus::MemoryLimited) preparePipelines(width);
     }
     run(RuntimeBootstrapStage::CompositeStateRestore,
         report.warmup.compositeStateRestore,
@@ -419,11 +395,8 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
 }
 
 std::unique_ptr<ServingRuntime> ServingRuntime::start(
-    RuntimeBootstrapConfig config,
-    NativeRuntime::ByteSink output,
-    std::function<double()> loopMaxTick) {
-  if (!loopMaxTick)
-    throw std::invalid_argument("the serving runtime was given no measure of its loop's ticks");
+    RuntimeBootstrapConfig config, NativeRuntime::ByteSink output, std::function<double()> loopMaxTick) {
+  if (!loopMaxTick) throw std::invalid_argument("the serving runtime was given no measure of its loop's ticks");
   std::unique_ptr<RuntimeResources> resources;
   try {
     resources = RuntimeResources::create(config.resources, config.nativeLoop.engine.maxContext);
@@ -432,12 +405,8 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
   }
 
   RuntimeBootstrapReport base = reportForPlan(resources->memoryPlan());
-  const uint32_t planContext =
-      resources->memoryPlan().maximumContextTokens();
-  if (!planContext) {
-    fail(std::move(base), RuntimeBootstrapStage::ModelCreation,
-         "memory plan cannot hold one model token");
-  }
+  const uint32_t planContext = resources->memoryPlan().maximumContextTokens();
+  if (!planContext) fail(std::move(base), RuntimeBootstrapStage::ModelCreation, "memory plan cannot hold one model token");
   const uint32_t relaunchContext = config.resources.relaunchContext;
   if (relaunchContext) {
     // A relaunch, planned as the server's first engine was, for

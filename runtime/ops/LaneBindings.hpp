@@ -54,7 +54,9 @@ laneAddressTable(std::initializer_list<std::span<const metal::MetalBuffer>> grou
 
   for (size_t slot = 0; slot < detail::LaneAddressTableCache::kCapacity; ++slot) {
     auto &entry = cache.entries[slot];
-    if (entry.size == 0) {
+    if (entry.size == 0 || entry.table.expired()) {
+      entry.size = 0;
+      entry.table.reset();
       if (freeSlot == detail::LaneAddressTableCache::kCapacity) freeSlot = slot;
       continue;
     }

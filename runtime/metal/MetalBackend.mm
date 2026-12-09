@@ -343,36 +343,26 @@ LoadedLibrary loadLibrary(id<MTLDevice> device, const std::string &metallibPath)
         std::memcmp(fileData.bytes, kBundleMagic.data(), kBundleMagic.size()) == 0) {
         const auto *bytes = static_cast<const uint8_t *>(fileData.bytes);
         size_t pos = kBundleMagic.size();
-        if (pos + 4 > fileData.length) {
+        if (pos + 4 > fileData.length)
             throw MetalBackendError("truncated MSL bundle header: " + metallibPath);
-        }
         uint32_t count = 0;
         std::memcpy(&count, bytes + pos, sizeof(count));
         pos += 4;
-        struct Entry {
-            std::string name;
-            std::string source;
-        };
+        struct Entry { std::string name, source; };
         std::vector<Entry> entries;
         entries.reserve(count);
         for (uint32_t i = 0; i < count; ++i) {
-            if (pos + 8 > fileData.length) {
+            if (pos + 8 > fileData.length)
                 throw MetalBackendError("truncated MSL bundle entry: " + metallibPath);
-            }
-            uint32_t nlen = 0;
-            uint32_t slen = 0;
+            uint32_t nlen = 0, slen = 0;
             std::memcpy(&nlen, bytes + pos, sizeof(nlen));
             std::memcpy(&slen, bytes + pos + 4, sizeof(slen));
             pos += 8;
-            if (pos + nlen + slen > fileData.length) {
+            if (pos + nlen + slen > fileData.length)
                 throw MetalBackendError("truncated MSL bundle payload: " + metallibPath);
-            }
-            Entry e;
-            e.name.assign(reinterpret_cast<const char *>(bytes + pos), nlen);
-            pos += nlen;
-            e.source.assign(reinterpret_cast<const char *>(bytes + pos), slen);
-            pos += slen;
-            entries.push_back(std::move(e));
+            entries.push_back({{reinterpret_cast<const char *>(bytes + pos), nlen},
+                               {reinterpret_cast<const char *>(bytes + pos + nlen), slen}});
+            pos += nlen + slen;
         }
         LoadedLibrary out;
         out.bundleLibs.resize(entries.size(), nil);
@@ -388,10 +378,12 @@ LoadedLibrary loadLibrary(id<MTLDevice> device, const std::string &metallibPath)
                                NSString *src = [[NSString alloc] initWithBytes:entriesData[idx].source.data()
                                                                         length:entriesData[idx].source.size()
                                                                       encoding:NSUTF8StringEncoding];
+                               if (!src) {
+                                   errsData[idx] = "Metal source is not UTF-8: " + entriesData[idx].name;
+                                   return;
+                               }
                                NSError *compileErr = nil;
-                               id<MTLLibrary> lib = [device newLibraryWithSource:src
-                                                                         options:opts
-                                                                           error:&compileErr];
+                               id<MTLLibrary> lib = [device newLibraryWithSource:src options:opts error:&compileErr];
                                if (!lib) {
                                    errsData[idx] = "unable to compile Metal source " + entriesData[idx].name + ": " +
                                                    errorDescription(compileErr);
@@ -402,9 +394,8 @@ LoadedLibrary loadLibrary(id<MTLDevice> device, const std::string &metallibPath)
                        });
         for (size_t i = 0; i < entries.size(); ++i) {
             if (!errors[i].empty()) throw MetalBackendError(errors[i]);
-            for (NSString *fn in out.bundleLibs[i].functionNames) {
+            for (NSString *fn in out.bundleLibs[i].functionNames)
                 out.byFunction[fn.UTF8String] = out.bundleLibs[i];
-            }
         }
         return out;
     }
