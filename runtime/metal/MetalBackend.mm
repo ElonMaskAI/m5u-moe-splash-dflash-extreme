@@ -478,6 +478,7 @@ bool commandOutOfMemory(NSError *error) noexcept {
 struct AllocationAccounting {
     std::atomic<uint64_t> allocatedBytes{0};
     std::atomic<uint64_t> peakAllocatedBytes{0};
+    std::atomic<uint64_t> detachCount{0};
 };
 
 struct MetalAllocation;
@@ -540,6 +541,7 @@ struct MetalAllocation {
         if (!buffer) return;
         if (auto kept = residency.lock()) kept->remove(buffer);
         accounting->allocatedBytes.fetch_sub(bytes, std::memory_order_relaxed);
+        accounting->detachCount.fetch_add(1, std::memory_order_release);
         buffer = nil;
         bytes = 0;
     }
@@ -1183,15 +1185,42 @@ struct MetalBackend::Impl {
     explicit Impl(double commandTimeoutSeconds)
         : asyncState(std::make_shared<BackendAsyncState>(commandTimeoutSeconds)) {}
 
-    // An address table of a command (AddressTable), resolved as the command
-    // is prepared: its buffers' GPU addresses at that point, their
-    // allocations, each once, and the entries whose bytes reach other
-    // buffers as a table (setTableReach).
-    struct PreparedTable {
-        const std::vector<MetalBuffer> *source = nullptr;
+    // Cached resolution of a static AddressTable's buffer vector, valid while
+    // `generation == reachGeneration` and `owner` names the same shared_ptr.
+    struct CachedAddressTable {
+        std::weak_ptr<const std::vector<MetalBuffer>> owner;
+        uint64_t generation = 0;
         std::vector<uint64_t> addresses;
         std::vector<MetalAllocation *> allocations;
         std::vector<const MetalBuffer::Impl *> reaching;
+    };
+
+    // An address table of a command (AddressTable), resolved as the command
+    // is prepared: spans view the cached entry for `source` in
+    // `addressTableCache_`, valid for the command's encoding.
+    struct PreparedTable {
+        const std::vector<MetalBuffer> *source = nullptr;
+        std::span<const uint64_t> addresses;
+        std::span<MetalAllocation *const> allocations;
+        std::span<const MetalBuffer::Impl *const> reaching;
+    };
+
+    // A view a reach names whose allocation is a table.
+    struct ReachedTable {
+        const MetalAllocation *allocation = nullptr;
+        uint64_t offsetBytes = 0;
+        uint64_t lengthBytes = 0;
+    };
+
+    // Cached resolution of a TableReach's ReachedView vector across commands,
+    // invalidated whenever `reachGeneration` or `detachCount` changes.
+    struct CachedReach {
+        std::weak_ptr<const std::vector<ReachedView>> owner;
+        uint64_t generation = 0;
+        uint64_t detachCount = 0;
+        std::vector<MetalAllocation *> allocations;
+        std::vector<ReachedTable> tables;
+        uint64_t declaredIn = 0;
     };
 
     // One dispatch of a command, validated and resolved to its pipeline.
@@ -1249,10 +1278,13 @@ struct MetalBackend::Impl {
     // stays as prepare() made it.
     class EncoderResidency final {
     public:
-        // `stamps` are the backend's; `tables` are the command's address
-        // tables.
-        EncoderResidency(EncoderStamps &stamps, std::span<const PreparedTable> tables)
-            : stamps_(stamps), tables_(tables) {
+        // `stamps` and `reachCache` are the backend's; `tables` are the
+        // command's address tables.
+        EncoderResidency(EncoderStamps &stamps, std::span<const PreparedTable> tables,
+                         std::unordered_map<const std::vector<ReachedView> *, CachedReach> &reachCache,
+                         uint64_t reachGeneration, uint64_t detachCount)
+            : stamps_(stamps), tables_(tables), reachCache_(reachCache),
+              reachGeneration_(reachGeneration), detachCount_(detachCount) {
             if (stamps.tables.size() < tables.size()) stamps.tables.resize(tables.size());
         }
 
@@ -1274,7 +1306,7 @@ struct MetalBackend::Impl {
                 if (range.offsetBytes >= offsetBytes + lengthBytes ||
                     offsetBytes >= range.offsetBytes + range.lengthBytes)
                     continue;
-                Reach &resolved = resolve(range.reached);
+                CachedReach &resolved = resolve(range.reached);
                 if (resolved.declaredIn == current_) continue;
                 resolved.declaredIn = current_;
                 use(resolved.allocations, true);
@@ -1296,37 +1328,33 @@ struct MetalBackend::Impl {
         }
 
     private:
-        // A view a reach names whose allocation is a table.
-        struct ReachedTable {
-            const MetalAllocation *allocation = nullptr;
-            uint64_t offsetBytes = 0;
-            uint64_t lengthBytes = 0;
-        };
-
-        // A table reach (TableReach), resolved once: the allocations of the
-        // views it names that hold memory, and those views among them whose
-        // allocation is a table. It holds the names, so that no other vector
-        // takes their address while the command is encoded.
-        struct Reach {
-            std::shared_ptr<const std::vector<ReachedView>> source;
-            std::vector<MetalAllocation *> allocations;
-            std::vector<ReachedTable> tables;
-            uint64_t declaredIn = 0;
-        };
-
-        Reach &resolve(const std::shared_ptr<const std::vector<ReachedView>> &source) {
-            const auto known = std::ranges::find(reaches_, source, &Reach::source);
-            if (known != reaches_.end()) return *known;
-            Reach &added = reaches_.emplace_back();
-            added.source = source;
+        CachedReach &resolve(const std::shared_ptr<const std::vector<ReachedView>> &source) {
+            const std::vector<ReachedView> *key = source.get();
+            auto it = reachCache_.find(key);
+            if (it != reachCache_.end() &&
+                it->second.generation == reachGeneration_ &&
+                it->second.detachCount == detachCount_ &&
+                !it->second.owner.owner_before(source) &&
+                !source.owner_before(it->second.owner)) {
+                return it->second;
+            }
+            CachedReach &entry = reachCache_[key];
+            entry.owner = source;
+            entry.generation = reachGeneration_;
+            entry.detachCount = detachCount_;
+            entry.allocations.clear();
+            entry.tables.clear();
+            entry.declaredIn = 0;
             for (const ReachedView &view : *source) {
                 const std::shared_ptr<MetalAllocation> allocation = view.allocation.lock();
                 if (!allocation || !allocation->buffer) continue;
-                added.allocations.push_back(allocation.get());
+                MetalAllocation *ptr = allocation.get();
+                if (std::ranges::find(entry.allocations, ptr) == entry.allocations.end())
+                    entry.allocations.push_back(ptr);
                 if (!allocation->reaches.empty())
-                    added.tables.push_back({allocation.get(), view.offsetBytes, view.lengthBytes});
+                    entry.tables.push_back({ptr, view.offsetBytes, view.lengthBytes});
             }
-            return added;
+            return entry;
         }
 
         // Makes the buffers of `allocations` the encoder has not declared for
@@ -1348,14 +1376,21 @@ struct MetalBackend::Impl {
         EncoderStamps &stamps_;
         uint64_t current_ = 0;
         std::span<const PreparedTable> tables_;
+        std::unordered_map<const std::vector<ReachedView> *, CachedReach> &reachCache_;
+        uint64_t reachGeneration_ = 0;
+        uint64_t detachCount_ = 0;
         __unsafe_unretained id<MTLComputeCommandEncoder> encoder_ = nil;
-        // A deque, so a Reach stays where reach() holds it while the reaches
-        // it follows are resolved.
-        std::deque<Reach> reaches_;
         std::vector<__unsafe_unretained id<MTLResource>> pending_;
     };
 
     EncoderStamps encoderStamps;
+    // Incremented on setTableReach, releaseMemory, and restoreMemory to
+    // invalidate cached AddressTable and TableReach residency metadata.
+    uint64_t reachGeneration = 1;
+    std::unordered_map<const std::vector<MetalBuffer> *, CachedAddressTable> addressTableCache_;
+    std::unordered_map<const std::vector<ReachedView> *, CachedReach> tableReachCache_;
+    PreparedCommand scratchPrepared_;
+    std::vector<const std::shared_ptr<MetalAllocation> *> scratchBound_;
 
     std::function<void()> operationGuard;
 
@@ -1465,10 +1500,12 @@ struct MetalBackend::Impl {
     LoadedLibrary library;
     // Looked up for every dispatch when its command is prepared, which the
     // GPU may be waiting for; a hit allocates nothing. Used only by the
-    // submitting thread.
-    std::unordered_map<PipelineKey, id<MTLComputePipelineState>,
+    // submitting thread. Maps (name, constants) -> 1-based PipelineHandle into
+    // `pipelineTable_`.
+    std::unordered_map<PipelineKey, PipelineHandle,
                        PipelineKeyHash, PipelineKeyEqual>
         pipelines;
+    std::vector<__strong id<MTLComputePipelineState>> pipelineTable_;
     // From Ready on (MetalBackend::beginServing), the pipelines created since.
     std::atomic<bool> serving{false};
     std::atomic<uint64_t> pipelinesWhileServing{0};
@@ -1536,19 +1573,29 @@ struct MetalBackend::Impl {
         // What the cache lacks, each once, in the order dispatches name it.
         std::vector<PipelineKeyView> missing;
         for (PreparedDispatch &item : dispatches) {
+            if (item.source->pipeline) {
+                const uint32_t id = item.source->pipeline.id;
+                if (id > pipelineTable_.size()) {
+                    throw MetalBackendError("Metal pipeline handle is out of range");
+                }
+                item.pipeline = pipelineTable_[id - 1];
+                continue;
+            }
             const PipelineKeyView key{item.source->pipelineName, item.source->constants};
             if (key.name.empty()) throw MetalBackendError("Metal pipeline name must not be empty");
             if (const auto cached = pipelines.find(key); cached != pipelines.end())
-                item.pipeline = cached->second;
+                item.pipeline = pipelineTable_[cached->second.id - 1];
             else if (std::ranges::none_of(missing, [&](PipelineKeyView known) { return PipelineKeyEqual{}(known, key); }))
                 missing.push_back(key);
         }
         if (!missing.empty()) {
             createPipelines(missing);
             for (PreparedDispatch &item : dispatches)
-                if (!item.pipeline)
-                    item.pipeline =
+                if (!item.pipeline) {
+                    const PipelineHandle handle =
                         pipelines.find(PipelineKeyView{item.source->pipelineName, item.source->constants})->second;
+                    item.pipeline = pipelineTable_[handle.id - 1];
+                }
         }
         for (const PreparedDispatch &item : dispatches)
             if (item.threadCount > item.pipeline.maxTotalThreadsPerThreadgroup)
@@ -1592,8 +1639,10 @@ struct MetalBackend::Impl {
         for (size_t index = 0; index < keys.size(); ++index) {
             if (!creations[index].pipeline) continue;
             const PipelineKeyView key = keys[index];
+            pipelineTable_.push_back(creations[index].pipeline);
+            const PipelineHandle handle{static_cast<uint32_t>(pipelineTable_.size())};
             pipelines.emplace(PipelineKey{std::string(key.name), {key.constants.begin(), key.constants.end()}},
-                              creations[index].pipeline);
+                              handle);
             noteCreated(key.name, key.constants, creations[index].milliseconds);
         }
         sampleDeviceMemory();
@@ -1656,12 +1705,17 @@ struct MetalBackend::Impl {
     // Validates `dispatches` and resolves them to their pipelines and address
     // tables. The beside dispatches of `events`' host steps use no line of the
     // buffers the step's work writes (EventStep::beside); events are in
-    // dispatch order (checkEvents).
-    PreparedCommand prepare(std::span<const ComputeDispatch> dispatches, std::span<const EventStep> events = {}) {
+    // dispatch order (checkEvents). Reuses `scratchPrepared_` and
+    // `scratchBound_` capacities across submissions.
+    PreparedCommand &prepare(std::span<const ComputeDispatch> dispatches, std::span<const EventStep> events = {}) {
         if (dispatches.empty()) {
             throw MetalBackendError("Metal command must contain a dispatch");
         }
-        PreparedCommand command;
+        if (addressTableCache_.size() > 512) addressTableCache_.clear();
+        PreparedCommand &command = scratchPrepared_;
+        command.dispatches.clear();
+        command.tables.clear();
+        command.retainedAllocations.clear();
         command.dispatches.reserve(dispatches.size());
         // A command has at most a table per dispatch: room for them all, so
         // the tables are allocated once.
@@ -1733,7 +1787,8 @@ struct MetalBackend::Impl {
                 claim(binding.index);
             }
             // An address table takes its entry as bytes do; its buffers are
-            // checked as bindings are, and resolved, once per command.
+            // checked as bindings are, and resolved, once per command (and
+            // cached across commands keyed by reachGeneration).
             if (const std::vector<MetalBuffer> *source = dispatch.addresses.buffers.get()) {
                 if (source->empty() || source->size() * sizeof(uint64_t) > kBytesArgumentLimit) {
                     std::ostringstream message;
@@ -1744,32 +1799,52 @@ struct MetalBackend::Impl {
                 const auto known = std::ranges::find(command.tables, source, &PreparedTable::source);
                 item.table = static_cast<size_t>(known - command.tables.begin());
                 if (known == command.tables.end()) {
+                    auto cacheIt = addressTableCache_.find(source);
+                    const bool cacheHit =
+                        cacheIt != addressTableCache_.end() &&
+                        cacheIt->second.generation == reachGeneration &&
+                        !cacheIt->second.owner.owner_before(dispatch.addresses.buffers) &&
+                        !dispatch.addresses.buffers.owner_before(cacheIt->second.owner);
+                    CachedAddressTable *cached = nullptr;
+                    if (cacheHit) {
+                        cached = &cacheIt->second;
+                    } else {
+                        CachedAddressTable resolved;
+                        resolved.owner = dispatch.addresses.buffers;
+                        resolved.generation = reachGeneration;
+                        resolved.addresses.reserve(source->size());
+                        for (size_t entry = 0; entry < source->size(); ++entry) {
+                            const MetalBuffer &buffer = (*source)[entry];
+                            if (!buffer.impl_) {
+                                std::ostringstream message;
+                                message << "compute dispatch '" << dispatch.pipelineName
+                                        << "' contains an empty buffer at address " << entry;
+                                throw MetalBackendError(message.str());
+                            }
+                            if (buffer.impl_->allocation->accounting.get() != accounting.get()) {
+                                throw MetalBackendError("compute dispatch buffer belongs to another backend");
+                            }
+                            if (!buffer.impl_->allocation->buffer) {
+                                std::ostringstream message;
+                                message << "compute dispatch '" << dispatch.pipelineName
+                                        << "' reaches released memory at address " << entry;
+                                throw MetalBackendError(message.str());
+                            }
+                            MetalAllocation *allocation = buffer.impl_->allocation.get();
+                            resolved.addresses.push_back(allocation->buffer.gpuAddress + buffer.impl_->offsetBytes);
+                            if (std::ranges::find(resolved.allocations, allocation) == resolved.allocations.end())
+                                resolved.allocations.push_back(allocation);
+                            if (!allocation->reaches.empty()) resolved.reaching.push_back(buffer.impl_.get());
+                        }
+                        auto &slot = addressTableCache_[source];
+                        slot = std::move(resolved);
+                        cached = &slot;
+                    }
                     PreparedTable &table = command.tables.emplace_back();
                     table.source = source;
-                    table.addresses.reserve(source->size());
-                    for (size_t entry = 0; entry < source->size(); ++entry) {
-                        const MetalBuffer &buffer = (*source)[entry];
-                        if (!buffer.impl_) {
-                            std::ostringstream message;
-                            message << "compute dispatch '" << dispatch.pipelineName
-                                    << "' contains an empty buffer at address " << entry;
-                            throw MetalBackendError(message.str());
-                        }
-                        if (buffer.impl_->allocation->accounting.get() != accounting.get()) {
-                            throw MetalBackendError("compute dispatch buffer belongs to another backend");
-                        }
-                        if (!buffer.impl_->allocation->buffer) {
-                            std::ostringstream message;
-                            message << "compute dispatch '" << dispatch.pipelineName
-                                    << "' reaches released memory at address " << entry;
-                            throw MetalBackendError(message.str());
-                        }
-                        MetalAllocation *allocation = buffer.impl_->allocation.get();
-                        table.addresses.push_back(allocation->buffer.gpuAddress + buffer.impl_->offsetBytes);
-                        if (std::ranges::find(table.allocations, allocation) == table.allocations.end())
-                            table.allocations.push_back(allocation);
-                        if (!allocation->reaches.empty()) table.reaching.push_back(buffer.impl_.get());
-                    }
+                    table.addresses = cached->addresses;
+                    table.allocations = cached->allocations;
+                    table.reaching = cached->reaching;
                     bindings += source->size();
                 }
                 claim(dispatch.addresses.index);
@@ -1808,28 +1883,28 @@ struct MetalBackend::Impl {
         resolvePipelines(command.dispatches);
 
         // Each allocation the command binds, once.
-        std::vector<const std::shared_ptr<MetalAllocation> *> bound;
-        bound.reserve(bindings);
+        scratchBound_.clear();
+        scratchBound_.reserve(bindings);
         for (const ComputeDispatch &dispatch : dispatches) {
             for (const BufferBinding &binding : dispatch.buffers)
-                bound.push_back(&binding.buffer.impl_->allocation);
+                scratchBound_.push_back(&binding.buffer.impl_->allocation);
             if (dispatch.indirectThreadgroups.buffer)
-                bound.push_back(
+                scratchBound_.push_back(
                     &dispatch.indirectThreadgroups.buffer.impl_->allocation);
         }
         for (const PreparedTable &table : command.tables) {
             for (const MetalBuffer &buffer : *table.source)
-                bound.push_back(&buffer.impl_->allocation);
+                scratchBound_.push_back(&buffer.impl_->allocation);
         }
         const auto allocation =
             [](const std::shared_ptr<MetalAllocation> *owner) {
                 return owner->get();
             };
-        std::ranges::sort(bound, {}, allocation);
-        const auto repeated = std::ranges::unique(bound, {}, allocation);
-        bound.erase(repeated.begin(), repeated.end());
-        command.retainedAllocations.reserve(bound.size());
-        for (const std::shared_ptr<MetalAllocation> *owner : bound)
+        std::ranges::sort(scratchBound_, {}, allocation);
+        const auto repeated = std::ranges::unique(scratchBound_, {}, allocation);
+        scratchBound_.erase(repeated.begin(), repeated.end());
+        command.retainedAllocations.reserve(scratchBound_.size());
+        for (const std::shared_ptr<MetalAllocation> *owner : scratchBound_)
             command.retainedAllocations.push_back(*owner);
         return command;
     }
@@ -2177,7 +2252,10 @@ struct MetalBackend::Impl {
                     // keep the buffers alive.
                     __unsafe_unretained id<MTLBuffer> buffers[kBufferArgumentEntries];
                     NSUInteger offsets[kBufferArgumentEntries];
-                    EncoderResidency encoderResidency(encoderStamps, tables);
+                    if (tableReachCache_.size() > 512) tableReachCache_.clear();
+                    EncoderResidency encoderResidency(
+                        encoderStamps, tables, tableReachCache_, reachGeneration,
+                        accounting->detachCount.load(std::memory_order_acquire));
                     for (size_t index = 0; index < dispatches.size(); ++index) {
                         encodeSteps(index);
                         const PreparedDispatch &item = dispatches[index];
@@ -2252,7 +2330,7 @@ struct MetalBackend::Impl {
                     // the submission throws the reason once that part ended
                     // (below), in place of the completion's notice.
                     Command second;
-                    std::optional<PreparedCommand> prepared;
+                    PreparedCommand *prepared = nullptr;
                     try {
                         second = rest();
                         [[maybe_unused]] const NSUInteger buffers =
@@ -2261,7 +2339,7 @@ struct MetalBackend::Impl {
                         lastCommandBuffers = buffers;
 #endif
                         prepareSteps(second.events);
-                        prepared = prepare(second.dispatches, second.events);
+                        prepared = &prepare(second.dispatches, second.events);
                     } catch (...) {
                         unbuilt = std::current_exception();
                         ticketState->completion = {};
@@ -2277,6 +2355,7 @@ struct MetalBackend::Impl {
                             ticketState->retainedAllocations.end(),
                             std::make_move_iterator(prepared->retainedAllocations.begin()),
                             std::make_move_iterator(prepared->retainedAllocations.end()));
+                        prepared->retainedAllocations.clear();
                         encode(prepared->dispatches, prepared->tables, second.events);
                         dispatchCount += second.dispatches.size();
                     }
@@ -2337,6 +2416,7 @@ struct MetalBackend::Impl {
         if (std::ranges::any_of(events, [](const EventStep &step) { return step.kind != EventStep::Kind::Host; }))
             throw MetalBackendError("dispatch profiling does not replay event steps");
         const PreparedCommand command = prepare(dispatches, events);
+        scratchPrepared_.retainedAllocations.clear();
         CommandTiming total;
         auto step = events.begin();
         const auto runSteps = [&](size_t before) {
@@ -2677,6 +2757,9 @@ void MetalBackend::releaseMemory(const MetalBuffer &buffer) {
         throw MetalBackendError(
             "Metal buffer memory is released while a command is in flight");
     allocation.detach();
+    ++impl_->reachGeneration;
+    impl_->addressTableCache_.clear();
+    impl_->tableReachCache_.clear();
     impl_->sampleDeviceMemory();
 }
 
@@ -2687,6 +2770,9 @@ void MetalBackend::restoreMemory(const MetalBuffer &buffer) {
         throw MetalBackendError("Metal buffer memory is not released");
     allocation.attach(impl_->newBuffer(allocation.length, allocation.storage,
                                        allocation.label));
+    ++impl_->reachGeneration;
+    impl_->addressTableCache_.clear();
+    impl_->tableReachCache_.clear();
     impl_->sampleDeviceMemory();
 }
 
@@ -2723,6 +2809,9 @@ void MetalBackend::setTableReach(const MetalBuffer &table, std::span<const Metal
     }
     if (!weak->empty()) kept.push_back({offset, length, std::move(weak)});
     allocation.reaches = std::move(kept);
+    ++impl_->reachGeneration;
+    impl_->addressTableCache_.clear();
+    impl_->tableReachCache_.clear();
 }
 
 MetalBuffer MetalBackend::view(const MetalBuffer &base,
@@ -2799,7 +2888,7 @@ CommandTicket MetalBackend::submitCommandAsync(const Command &command,
     if (impl_->dispatchProfiling)
         return impl_->submitProfiled(command.dispatches, command.events, std::move(completion));
 #endif
-    Impl::PreparedCommand prepared = impl_->prepare(command.dispatches, command.events);
+    Impl::PreparedCommand &prepared = impl_->prepare(command.dispatches, command.events);
     return impl_->commit(prepared.dispatches, prepared.tables, command.events,
                          std::move(prepared.retainedAllocations),
                          std::move(completion));
@@ -2822,7 +2911,7 @@ CommandTicket MetalBackend::submitCommandPartsAsync(const Command &first, const 
         return submitCommandAsync(Command{dispatches, events}, std::move(completion));
     }
 #endif
-    Impl::PreparedCommand prepared = impl_->prepare(first.dispatches);
+    Impl::PreparedCommand &prepared = impl_->prepare(first.dispatches);
     return impl_->commit(prepared.dispatches, prepared.tables, {}, std::move(prepared.retainedAllocations),
                          std::move(completion), rest);
 }
@@ -2830,7 +2919,22 @@ CommandTicket MetalBackend::submitCommandPartsAsync(const Command &first, const 
 void MetalBackend::preparePipelines(
     std::span<const ComputeDispatch> dispatches) {
     checkOperation();
-    static_cast<void>(impl_->prepare(dispatches));
+    Impl::PreparedCommand &prepared = impl_->prepare(dispatches);
+    prepared.retainedAllocations.clear();
+}
+
+PipelineHandle MetalBackend::resolvePipeline(
+    std::string_view name, std::span<const uint32_t> constants) {
+    checkOperation();
+    if (name.empty()) {
+        throw MetalBackendError("Metal pipeline name must not be empty");
+    }
+    const PipelineKeyView key{name, constants};
+    if (const auto cached = impl_->pipelines.find(key); cached != impl_->pipelines.end()) {
+        return cached->second;
+    }
+    impl_->createPipelines({&key, 1});
+    return impl_->pipelines.find(key)->second;
 }
 
 void MetalBackend::beginServing() noexcept {

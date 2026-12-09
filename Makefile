@@ -111,7 +111,7 @@ platform-check:
 		echo "error: Xcode with Metal tools is required" >&2; \
 		exit 1; \
 	}
-	@for tool in clang++ metal metallib; do \
+	@for tool in clang++ $(if $(filter 1,$(HAS_METAL_TOOLCHAIN)),metal metallib); do \
 		"$(XCRUN)" -sdk macosx -f "$$tool" >/dev/null 2>&1 || { \
 			echo "error: Xcode with Metal tools is required (missing $$tool)" >&2; \
 			exit 1; \

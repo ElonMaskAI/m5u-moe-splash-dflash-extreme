@@ -435,8 +435,8 @@ void memoryRates() {
       previous = rate;
     }
   }
-  require(DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple10, 64) == 2 * m5Max &&
-              DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple10, 80) == m5Max * 80 / 32 &&
+  require(DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple10, 64) == 960'000'000'000ULL &&
+              DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple10, 80) == 1'200'000'000'000ULL &&
               DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple10, 40) == m5Max * 40 / 32 &&
               DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple10, 24) == pro * 24 / 20 &&
               DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple10, 18) == pro &&

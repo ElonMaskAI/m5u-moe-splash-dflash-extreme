@@ -704,6 +704,100 @@ void narrowMoeSteps() {
   }
 }
 
+void ultraCalibrationHolds() {
+  // Memory rates: pre-Ultra classes stay identical; M5 Ultra 64c and 80c use
+  // their dedicated static rates.
+  constexpr uint64_t m4 = 109'553'136'383ULL, m6 = 161'859'877'733ULL, pro = 290'677'085'356ULL,
+                     m5Max = 450'935'564'252ULL;
+  test::require(DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple9, 10) == m4 &&
+                    DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple9, 40) == m4 * 4 &&
+                    DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple10, 16) == pro &&
+                    DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple10, 20) == pro &&
+                    DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple10, 32) == m5Max &&
+                    DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple10, 40) == m5Max * 40 / 32 &&
+                    DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple11, 12) == m6,
+                "pre-Ultra classMemoryBytesPerSecond regressed");
+  test::require(DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple10, 64) == 960'000'000'000ULL &&
+                    DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple10, 80) == 1'200'000'000'000ULL,
+                "M5 Ultra classMemoryBytesPerSecond mismatch");
+
+  const auto calOf = [](uint32_t family, uint32_t cores) {
+    DeviceCapabilities cap = device(family, cores);
+    cap.memoryBytesPerSecond = DeviceCapabilities::classMemoryBytesPerSecond(cap.gpuClass(), cores);
+    return KernelCalibration::of(cap);
+  };
+
+  // Apple9 (10c, 40c) zero regression.
+  for (const uint32_t cores : {10U, 40U}) {
+    const KernelCalibration c = calOf(9, cores);
+    test::require(c.attention.pagesPerSplit == (cores <= kApple9SmallGpuCores ? 64U : 32U) &&
+                      c.attention.sparseMinSplits == 32U && c.attention.sparseSplitBlocks == 48U &&
+                      c.moe.wideTileRoutes == kNever && c.moe.partitions.waves == 0U &&
+                      c.moe.narrowRows == kApple9MoeNarrowRows && !c.projection.prefillInt8 &&
+                      c.projection.narrowPrefillWaves == 0U,
+                  "Apple9 calibration regressed at " + std::to_string(cores) + " cores");
+  }
+
+  // Apple10 Pro (16c, 20c) and Max (32c, 40c) zero regression.
+  for (const uint32_t cores : {16U, 20U, 32U, 40U}) {
+    const KernelCalibration c = calOf(10, cores);
+    const bool pro = cores < kApple10LargeGpuCores;
+    const uint32_t expectedWideRoutes = cores == 16U ? 128U : cores == 20U ? 64U : kNever;
+    const uint32_t expectedFromWaves = pro ? 2U : 1U;
+    const uint32_t expectedWideSat = pro ? kApple10StagedLaw.wideSaturating : 4U;
+    const uint32_t expectedNarrowPrefill = pro ? 0U : kApple10LargeNarrowPrefillWaves;
+    test::require(c.attention.sparseMinSplits == 32U && c.attention.sparseSplitBlocks == 48U &&
+                      c.moe.wideTileRoutes == expectedWideRoutes && c.moe.partitions.fromWaves == expectedFromWaves &&
+                      c.moe.partitions.waves == 12U && c.moe.narrowRows == kApple10MoeNarrowRows &&
+                      c.projection.narrowPrefillWaves == expectedNarrowPrefill &&
+                      std::get<WaveLaw>(c.projection.stagedSplits).wideSaturating == expectedWideSat,
+                  "Apple10 pre-Ultra calibration regressed at " + std::to_string(cores) + " cores");
+  }
+
+  // Apple11 (12c) zero regression.
+  {
+    const KernelCalibration c = calOf(11, 12);
+    test::require(c.attention.sparseMinSplits == 32U && c.attention.sparseSplitBlocks == 48U &&
+                      c.moe.wideTileRoutes == kNever && c.moe.partitions.waves == 0U &&
+                      c.projection.sixteenRowWaves == 0U && c.projection.narrowPrefillWaves == 0U,
+                  "Apple11 calibration regressed at 12 cores");
+  }
+
+  // Apple10 M5 Ultra (64c, 80c) hits kApple10Ultra*.
+  for (const uint32_t cores : {64U, 80U}) {
+    const KernelCalibration c = calOf(10, cores);
+    test::require(c.attention.sparseMinSplits == 64U && c.attention.sparseSplitBlocks == 24U &&
+                      c.attention.pagesPerSplit == kApple10Attention.pagesPerSplit &&
+                      c.attention.int8QueriesFromPages == kApple10Attention.int8QueriesFromPages &&
+                      c.moe.wideTileRoutes == kNever && c.moe.partitions.fromWaves == 2U &&
+                      c.moe.partitions.waves == 12U &&
+                      c.moe.partitions.occupancy.resident == kApple10StagedLaw.tile.resident &&
+                      c.moe.narrowRows == kApple10MoeNarrowRows &&
+                      c.projection.narrowPrefillWaves == kApple10LargeNarrowPrefillWaves &&
+                      std::get<WaveLaw>(c.projection.stagedSplits).wideSaturating == 4U,
+                  "Apple10 Ultra calibration mismatch at " + std::to_string(cores) + " cores");
+
+    // Prefill never selects M64 on Ultra, and decode M8 uses fromWaves = 2.
+    const MoeShape shape{.hiddenSize = 4096,
+                         .experts = 128,
+                         .expertsPerToken = 8,
+                         .expertIntermediateSize = 2048,
+                         .sharedSlices = 1,
+                         .int8Experts = false};
+    const MoeConfig prefill =
+        selectMoe(c, Int8Activations::On, StepKind::Prefill, shape, QuantizedSegment::kFloat32, 2048);
+    test::require(prefill.expertTile == MoeExpertTile::M32,
+                  "Apple10 Ultra prefill must keep 32-row expert tiles at " + std::to_string(cores) + " cores");
+    // At 2 rows, tiles ~ 15.5 + 1 = 16.5; gateUp columns = 2048/32 = 64 ->
+    // perCore ~ 16.5 on 64c and ~ 13.2 on 80c (both in (10, 20]), so Ultra
+    // keeps 1 partition while fromWaves=1 would split to 2.
+    const MoeConfig decode =
+        selectMoe(c, Int8Activations::On, StepKind::Decode, shape, QuantizedSegment::kFloat32, 2);
+    test::require(decode.expertTile == MoeExpertTile::M8 && decode.gateUpPartitions == 1U,
+                  "Apple10 Ultra decode M8 must apply fromWaves = 2 at " + std::to_string(cores) + " cores");
+  }
+}
+
 std::string describe(const MoePlan &plan) {
   const MoeConfig c = plan.configuration();
   std::ostringstream line;
@@ -1638,6 +1732,9 @@ int main(int argc, char **argv) {
     std::cout << "PASS kernel selection: a MoE decode step of 9 to 16 rows reads them in place on 16-row tiles on "
                  "Apple10 and Apple11 and gathers them onto 8-row tiles on Apple9, on "
               << std::size(kDevices) << " devices\n";
+    ultraCalibrationHolds();
+    std::cout << "PASS kernel selection: M5 Ultra 64/80-core calibration hits kApple10Ultra* with zero regression on "
+                 "Apple9, Apple10 Pro/Max, and Apple11\n";
     std::vector<std::string> misses;
     for (const auto [family, cores] : kDevices)
       for (const Int8Activations int8 : {Int8Activations::On, Int8Activations::Off})

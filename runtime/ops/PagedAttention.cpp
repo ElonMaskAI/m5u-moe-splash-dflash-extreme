@@ -143,6 +143,8 @@ kv::AttentionParams everyRow(std::span<const kv::ChunkedPrefillParams> sequences
                              .trees = rows.tree ? 1U : 0U,
                              .last_rows = 0,
                              .kv = layer,
+                             .sparse_min_splits = 0,
+                             .sparse_split_blocks = 0,
                              .sequence = {}};
   for (size_t s = 0; s < sequences.size(); ++s) {
     params.sequence[s] = sequenceRows(sequences[s], command, s, 0);
@@ -261,28 +263,40 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   const bool sparse = selectsBlocks(layout);
   AttentionPlan plan(layout, queryHeads, sparse, kernel.sinks,
                      static_cast<uint32_t>(std::min<uint64_t>(slots, std::numeric_limits<uint32_t>::max())));
+  const uint32_t minSplits = std::clamp<uint32_t>(
+      calibration.sparseMinSplits ? calibration.sparseMinSplits : SPLASH_SPARSE_MINIMUM_SPLITS, 1U,
+      kv::kAttentionMaximumSplits);
+  const uint32_t splitBlocks =
+      calibration.sparseSplitBlocks ? calibration.sparseSplitBlocks : SPLASH_SPARSE_SPLIT_BLOCKS;
+  plan.sparseMinSplits_ = minSplits;
+  plan.sparseSplitBlocks_ = splitBlocks;
   uint64_t splitReads = 0;
   for (const kv::ChunkedPrefillParams &chunk : sequences) {
     const uint32_t tiles = kv::attentionTiles(chunk.chunk_tokens);
     // A sparse tile reads its list's blocks, a few thousand tokens whatever
-    // its history: a sequence of more than one tile keeps the shared splits
-    // (by its history it ran up to 47% slower: Qwen3.8-Flash-Next's 64-row
-    // chunk after 64K tokens), and a decode lane's one tile splits by its
-    // selected-block budget when known (otherwise its history, which caps how
-    // far a long list spreads).
+    // its history: a prefill chunk (more than two tiles, or more than one
+    // without a selected-block budget) keeps the shared splits (by its history
+    // it ran up to 47% slower: Qwen3.8-Flash-Next's 64-row chunk after 64K
+    // tokens), while a decode or verify lane of up to two tiles with a
+    // selected-block budget splits by that budget and the device's sparse
+    // split parameters.
     const uint64_t visible = uint64_t{chunk.committed_tokens} + chunk.chunk_tokens;
-    const uint64_t pages = sparse && tiles > 1 ? 0 : readPages(visible, variant.windowTokens);
+    const bool sparseVerify = sparse && tiles <= 2 && variant.selectedBlocks;
+    const uint64_t pages = sparse && tiles > 1 && !sparseVerify ? 0 : readPages(visible, variant.windowTokens);
     uint32_t splits = attentionSplits(tiles, pages, variant.windowTokens, calibration.pagesPerSplit);
-    if (sparse && tiles == 1 && variant.selectedBlocks) {
+    if (sparseVerify) {
       const uint64_t historyBlocks =
           (visible + SPLASH_ATTENTION_BLOCK_TOKENS - 1) / SPLASH_ATTENTION_BLOCK_TOKENS;
+      const uint64_t tileRows = std::min<uint32_t>(chunk.chunk_tokens, kv::kAttentionTileRows);
       const uint64_t blocks =
-          std::min<uint64_t>(historyBlocks, uint64_t{chunk.chunk_tokens} * (uint64_t{variant.selectedBlocks} + 1));
+          std::min<uint64_t>(historyBlocks, tileRows * (uint64_t{variant.selectedBlocks} + 1));
       const uint64_t units = (blocks + SPLASH_SPARSE_PARTITION_BLOCKS - 1) / SPLASH_SPARSE_PARTITION_BLOCKS;
       const uint64_t want = std::max<uint64_t>(
-          (blocks + SPLASH_SPARSE_SPLIT_BLOCKS - 1) / SPLASH_SPARSE_SPLIT_BLOCKS,
-          std::min<uint64_t>(SPLASH_SPARSE_MINIMUM_SPLITS, units));
-      splits = std::min(splits, static_cast<uint32_t>(std::clamp<uint64_t>(want, 1, kv::kAttentionMaximumSplits)));
+          (blocks + splitBlocks - 1) / splitBlocks,
+          std::min<uint64_t>(minSplits, units));
+      const uint32_t maxSplits = kv::kAttentionMaximumSplits / tiles;
+      const uint32_t cap = std::max(splits, std::min(minSplits, maxSplits));
+      splits = std::min(cap, static_cast<uint32_t>(std::clamp<uint64_t>(want, 1, maxSplits)));
     }
     splitReads = std::max(splitReads, (pages + splits - 1) / splits);
     plan.sequences_[plan.sequenceCount_++] = {chunk.chunk_tokens, chunk.committed_tokens, 0, splits};
@@ -427,6 +441,8 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
                                .trees = rows.tree ? 1U : 0U,
                                .last_rows = last ? 1U : 0U,
                                .kv = layer,
+                               .sparse_min_splits = plan.sparse ? plan.sparseMinSplits() : 0U,
+                               .sparse_split_blocks = plan.sparse ? plan.sparseSplitBlocks() : 0U,
                                .sequence = {}};
     std::array<metal::MetalBuffer, kMaximumSequences> tables;
     // The lists the dispatch binds: its listed sequences', which must be one

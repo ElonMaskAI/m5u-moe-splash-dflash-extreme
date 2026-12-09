@@ -102,6 +102,46 @@ public:
         std::move(grid), threads);
   }
 
+  // O(1) pre-resolved pipeline handle overloads: leave pipelineName empty
+  // (zero std::string allocation).
+  void add(PipelineHandle pipeline, BufferList buffers, DispatchSize groups,
+           DispatchSize threads = {kDefaultThreads, 1, 1}) {
+    push(pipeline, std::move(buffers), groups, threads);
+  }
+
+  template <class Params>
+  void add(PipelineHandle pipeline, BufferList buffers, const Params &params,
+           DispatchSize groups, DispatchSize threads = {kDefaultThreads, 1, 1}) {
+    push(pipeline, std::move(buffers), params, groups, threads);
+  }
+
+  template <class Params>
+  void add(PipelineHandle pipeline, BufferList buffers, const Params &params,
+           DispatchSize groups, IndirectGrid grid, DispatchSize threads) {
+    push(pipeline, std::move(buffers), params, groups, threads)
+        .indirectThreadgroups = std::move(grid);
+  }
+
+  template <BufferVector Buffers>
+  void add(PipelineHandle pipeline, Buffers &&buffers, DispatchSize groups,
+           DispatchSize threads = {kDefaultThreads, 1, 1}) {
+    add(pipeline, bufferList(std::forward<Buffers>(buffers)), groups, threads);
+  }
+
+  template <BufferVector Buffers, class Params>
+  void add(PipelineHandle pipeline, Buffers &&buffers, const Params &params,
+           DispatchSize groups, DispatchSize threads = {kDefaultThreads, 1, 1}) {
+    add(pipeline, bufferList(std::forward<Buffers>(buffers)), params, groups,
+        threads);
+  }
+
+  template <BufferVector Buffers, class Params>
+  void add(PipelineHandle pipeline, Buffers &&buffers, const Params &params,
+           DispatchSize groups, IndirectGrid grid, DispatchSize threads) {
+    add(pipeline, bufferList(std::forward<Buffers>(buffers)), params, groups,
+        std::move(grid), threads);
+  }
+
   // Gives the last dispatch the GPU addresses of `buffers` as a table at the
   // index after its parameter struct (ComputeDispatch::addresses), which it
   // reads, or reads and writes when `writes`.
@@ -118,6 +158,7 @@ public:
   void specialize(std::span<const uint32_t> constants) {
     if (dispatches_.empty()) throw std::logic_error("function constants need a dispatch");
     dispatches_.back().constants.assign(constants.begin(), constants.end());
+    dispatches_.back().pipeline = {};
   }
 
   // Marks a graph that is encoded only for its pipelines
@@ -136,6 +177,7 @@ public:
     if (dispatches_.empty()) throw std::logic_error("an alternate needs a dispatch");
     ComputeDispatch copy = dispatches_.back();
     copy.pipelineName = std::move(pipeline.value);
+    copy.pipeline = {};
     dispatches_.push_back(std::move(copy));
   }
 
@@ -184,6 +226,20 @@ public:
     openHost_.reset();
   }
 
+  // Clears recorded dispatches and events while retaining vector capacity and
+  // up to kMaxRetainedPayloadChunks payload chunks for zero-allocation reuse.
+  void reset() noexcept {
+    dispatches_.clear();
+    events_.clear();
+    openHost_.reset();
+    preparesAlternates_ = false;
+    while (payloadChunks_.size() > kMaxRetainedPayloadChunks) {
+      payloadChunks_.pop_back();
+    }
+    payloadChunkIndex_ = 0;
+    payloadUsed_ = 0;
+  }
+
   [[nodiscard]] bool empty() const noexcept { return dispatches_.empty(); }
   // The dispatches alone; command() has the event steps too.
   [[nodiscard]] std::span<const ComputeDispatch> dispatches() const noexcept {
@@ -196,6 +252,12 @@ public:
 private:
   // One chunk holds the parameter payloads of a few hundred dispatches.
   static constexpr size_t kPayloadChunkBytes = 16 * 1024;
+  static constexpr size_t kMaxRetainedPayloadChunks = 8;
+
+  struct PayloadChunk {
+    std::unique_ptr<std::byte[]> data;
+    size_t capacity = 0;
+  };
 
   template <BufferVector Buffers>
   static BufferList bufferList(Buffers &&buffers) {
@@ -239,17 +301,58 @@ private:
     return dispatch;
   }
 
-  // Returns size bytes aligned to alignment that stay at one address for the
-  // graph's lifetime: chunks are never resized or freed before the graph.
-  void *storePayload(size_t size, size_t alignment) {
-    size_t offset = (payloadUsed_ + alignment - 1) & ~(alignment - 1);
-    if (payloadChunks_.empty() || offset + size > payloadChunkBytes_) {
-      payloadChunkBytes_ = std::max(kPayloadChunkBytes, size);
-      payloadChunks_.push_back(std::make_unique_for_overwrite<std::byte[]>(payloadChunkBytes_));
-      offset = 0;
+  ComputeDispatch &push(PipelineHandle pipeline, BufferList &&buffers,
+                        DispatchSize groups, DispatchSize threads) {
+    ComputeDispatch &dispatch = dispatches_.emplace_back();
+    dispatch.pipeline = pipeline;
+    dispatch.threadgroups = groups;
+    dispatch.threadsPerThreadgroup = threads;
+    dispatch.buffers.reserve(buffers.size());
+    for (uint32_t index = 0; index < buffers.size(); ++index) {
+      dispatch.buffers.push_back({index, std::move(buffers[index])});
     }
-    payloadUsed_ = offset + size;
-    return payloadChunks_.back().get() + offset;
+    return dispatch;
+  }
+
+  template <class Params>
+  ComputeDispatch &push(PipelineHandle pipeline, BufferList &&buffers, const Params &params,
+                        DispatchSize groups, DispatchSize threads) {
+    static_assert(std::is_trivially_copyable_v<Params>,
+                  "dispatch parameters must be plain data");
+    static_assert(alignof(Params) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__,
+                  "dispatch parameters exceed the payload chunk alignment");
+    void *payload = storePayload(sizeof(Params), alignof(Params));
+    std::memcpy(payload, &params, sizeof(Params));
+    ComputeDispatch &dispatch = push(pipeline, std::move(buffers), groups, threads);
+    dispatch.bytes.push_back({static_cast<uint32_t>(dispatch.buffers.size()), payload, sizeof(Params)});
+    return dispatch;
+  }
+
+  // Returns size bytes aligned to alignment that stay at one address until
+  // reset() or destruction: chunks are never resized or freed while in use.
+  void *storePayload(size_t size, size_t alignment) {
+    if (payloadChunkIndex_ < payloadChunks_.size()) {
+      const size_t offset = (payloadUsed_ + alignment - 1) & ~(alignment - 1);
+      if (offset + size <= payloadChunks_[payloadChunkIndex_].capacity) {
+        payloadUsed_ = offset + size;
+        return payloadChunks_[payloadChunkIndex_].data.get() + offset;
+      }
+      ++payloadChunkIndex_;
+      payloadUsed_ = 0;
+      while (payloadChunkIndex_ < payloadChunks_.size()) {
+        if (size <= payloadChunks_[payloadChunkIndex_].capacity) {
+          payloadUsed_ = size;
+          return payloadChunks_[payloadChunkIndex_].data.get();
+        }
+        ++payloadChunkIndex_;
+      }
+    }
+    const size_t capacity = std::max(kPayloadChunkBytes, size);
+    payloadChunks_.push_back(
+        {std::make_unique_for_overwrite<std::byte[]>(capacity), capacity});
+    payloadChunkIndex_ = payloadChunks_.size() - 1;
+    payloadUsed_ = size;
+    return payloadChunks_.back().data.get();
   }
 
   void step(SharedEvent event, uint64_t value, EventStep::Kind kind) {
@@ -257,8 +360,8 @@ private:
     events_.push_back({dispatches_.size(), std::move(event), value, kind});
   }
 
-  std::vector<std::unique_ptr<std::byte[]>> payloadChunks_;
-  size_t payloadChunkBytes_ = 0;
+  std::vector<PayloadChunk> payloadChunks_;
+  size_t payloadChunkIndex_ = 0;
   size_t payloadUsed_ = 0;
   std::vector<ComputeDispatch> dispatches_;
   std::vector<EventStep> events_;

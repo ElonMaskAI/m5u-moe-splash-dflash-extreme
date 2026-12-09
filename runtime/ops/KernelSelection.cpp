@@ -535,10 +535,14 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   // E (1 - (1 - k / E)^rows) where its rows route independently (a verify
   // block's route fewer), and the shared slices' tiles.
   const MoePartitionLaw &law = calibration.moe.partitions;
-  if (step == StepKind::Decode && config.expertTile == MoeExpertTile::M8 && law.waves) {
+  const bool partitionedTile =
+      config.expertTile == MoeExpertTile::M8 ||
+      (calibration.cores >= kApple10UltraGpuCores && config.expertTile == MoeExpertTile::M16);
+  if (step == StepKind::Decode && partitionedTile && law.waves) {
+    const uint32_t tileSpan = uint32_t(config.expertTile);
     const double tiles =
         shape.experts * (1.0 - std::pow(1.0 - double(shape.expertsPerToken) / shape.experts, rows)) +
-        shape.sharedSlices * double((rows + 7) / 8);
+        shape.sharedSlices * double((rows + tileSpan - 1) / tileSpan);
     const auto partitions = [&](uint32_t columns) -> uint8_t {
       const double perCore = columns * tiles / calibration.cores;
       return perCore < law.occupancy.saturating ||

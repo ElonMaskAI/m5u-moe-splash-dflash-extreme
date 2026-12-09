@@ -948,8 +948,8 @@ void testContract() {
   static_assert(offsetof(SplashAttentionSequence, first_slot) == 32);
   static_assert(offsetof(SplashAttentionSequence, block_stride) == 36);
   static_assert(offsetof(SplashAttentionSequence, block_list) == 40);
-  static_assert(offsetof(SplashAttentionParams, kv) == 24 && offsetof(SplashAttentionParams, sequence) == 32 &&
-                sizeof(SplashAttentionParams) == 32 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH);
+  static_assert(offsetof(SplashAttentionParams, kv) == 24 && offsetof(SplashAttentionParams, sequence) == 40 &&
+                sizeof(SplashAttentionParams) == 40 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH);
   ChunkedPrefillParams params{129, 8, 32, 5};
   require(chunkedPrefillValidationError(params).empty(),
           "partial committed page must be a valid direct-Q8 input");

@@ -59,11 +59,11 @@ struct DeviceCapabilities {
     }
     // A class's memory rate: what five starts of its Mac read on a GPU held alone, at the nearest 1.05^n (the
     // higher of the M5 Max's two): a 10-core M4 109.6 GB/s, a 12-core M6 161.9, a 16- and a 20-core M5 Pro 290.7,
-    // a 32-core M5 Max 450.9. A core count its family does not list reads at the rate a core of the count listed
-    // nearest below it (the family's least, below them all) times its cores, but no faster than the count listed
-    // nearest above it: a GPU's DRAM grows with its dies and their cores, and a part of fewer cores keeps its
-    // die's (the 16-core M5 Pro reads the 20-core's rate). A 64-core M5 Ultra so reads 901.9 GB/s, twice the
-    // 32-core M5 Max. A device that reports no core count has none (0).
+    // a 32-core M5 Max 450.9, a 64-core M5 Ultra 960.0, and an 80-core M5 Ultra 1,200.0. A core count its family
+    // does not list reads at the rate a core of the count listed nearest below it (the family's least, below them
+    // all) times its cores, but no faster than the count listed nearest above it: a GPU's DRAM grows with its dies
+    // and their cores, and a part of fewer cores keeps its die's (the 16-core M5 Pro reads the 20-core's rate).
+    // A device that reports no core count has none (0).
     [[nodiscard]] static constexpr uint64_t classMemoryBytesPerSecond(GpuClass gpu, uint32_t gpuCores) noexcept {
         struct Class {
             GpuClass gpu;
@@ -72,8 +72,9 @@ struct DeviceCapabilities {
         };
         // Sorted by family and count, a family's rates never falling: the lookup takes the family's last count at
         // or below a GPU's as the one listed nearest below it, and its first count past it as the nearest above.
-        constexpr Class kClasses[] = {{GpuClass::Apple9, 10, 109'553'136'383},  {GpuClass::Apple10, 16, 290'677'085'356},
-                                      {GpuClass::Apple10, 20, 290'677'085'356}, {GpuClass::Apple10, 32, 450'935'564'252},
+        constexpr Class kClasses[] = {{GpuClass::Apple9, 10, 109'553'136'383},   {GpuClass::Apple10, 16, 290'677'085'356},
+                                      {GpuClass::Apple10, 20, 290'677'085'356},  {GpuClass::Apple10, 32, 450'935'564'252},
+                                      {GpuClass::Apple10, 64, 960'000'000'000},  {GpuClass::Apple10, 80, 1'200'000'000'000},
                                       {GpuClass::Apple11, 12, 161'859'877'733}};
         static_assert(
             [](const auto &classes) {

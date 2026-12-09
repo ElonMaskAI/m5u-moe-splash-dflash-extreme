@@ -58,6 +58,7 @@ using splash::metal::HostStepTiming;
 using splash::metal::IndirectGrid;
 using splash::metal::MetalBackend;
 using splash::metal::MetalBackendError;
+using splash::metal::PipelineHandle;
 using splash::metal::SharedEvent;
 using splash::test::EncoderUses;
 using splash::test::MethodReplacement;
@@ -3334,7 +3335,11 @@ void run(const std::string &metallibPath) {
                       splash::DeviceCapabilities::classMemoryBytesPerSecond(splash::GpuClass::Apple9, 10) ==
                           109'553'136'383ULL &&
                       splash::DeviceCapabilities::classMemoryBytesPerSecond(splash::GpuClass::Apple10, 64) ==
-                          2 * 450'935'564'252ULL &&
+                          960'000'000'000ULL &&
+                      splash::DeviceCapabilities::classMemoryBytesPerSecond(splash::GpuClass::Apple10, 80) ==
+                          1'200'000'000'000ULL &&
+                      splash::DeviceCapabilities::classMemoryBytesPerSecond(splash::GpuClass::Apple10, 40) ==
+                          450'935'564'252ULL * 40 / 32 &&
                       splash::DeviceCapabilities::classMemoryBytesPerSecond(splash::GpuClass::Apple11, 0) == 0,
                   "a listed class has its rate, another count its family's scaled, and no count none");
     require(backend.healthy(), "new backend is unhealthy");
@@ -3577,6 +3582,276 @@ void testACommandOutOfMemoryIsClassed() {
     std::cout << "PASS a command out of GPU memory is classed\n";
 }
 
+// PipelineHandle resolves a pipeline once for O(1) dispatch without string
+// allocation or hashing, throws when out of range, and is invalidated by
+// CommandGraph::specialize() and alternate().
+void pipelineHandleDispatchAndValidation(const std::string &metallibPath) {
+    MetalBackend backend(metallibPath);
+    MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
+    auto *value = static_cast<uint32_t *>(buffer.contents());
+    *value = 0;
+
+    const PipelineHandle addHandle = backend.resolvePipeline("test_add_u32");
+    require(static_cast<bool>(addHandle) && addHandle.id == 1,
+            "resolvePipeline did not return a valid 1-based handle");
+    const PipelineHandle addHandleAgain = backend.resolvePipeline("test_add_u32");
+    require(addHandle == addHandleAgain && BackendInstrumentation::cachedPipelines(backend) == 1,
+            "resolvePipeline did not reuse the cached handle");
+
+    const uint32_t count = 1, increment = 5;
+    {
+        CommandGraph graph;
+        graph.add(addHandle, {buffer}, count, {1, 1, 1}, {1, 1, 1});
+        require(graph.dispatches().size() == 1 &&
+                    graph.dispatches()[0].pipelineName.empty() &&
+                    graph.dispatches()[0].pipeline == addHandle,
+                "CommandGraph::add(PipelineHandle) did not preserve handle with empty name");
+        // test_add_u32 takes count at index 1 and increment at index 2; use ComputeDispatch directly
+        // and also test CommandGraph::add(handle) with test_add_constant_u32 below.
+        ComputeDispatch direct;
+        direct.pipeline = addHandle;
+        direct.buffers = {{0, buffer}};
+        direct.bytes = {{1, &count, sizeof(count)}, {2, &increment, sizeof(increment)}};
+        direct.threadgroups = {1, 1, 1};
+        direct.threadsPerThreadgroup = {1, 1, 1};
+        (void)backend.submit(direct);
+        require(*value == 5 && BackendInstrumentation::cachedPipelines(backend) == 1,
+                "PipelineHandle O(1) dispatch did not execute or recompiled the pipeline");
+    }
+
+    // Specialized handles via resolvePipeline(name, constants).
+    const std::array<uint32_t, 1> c3{3u};
+    const std::array<uint32_t, 1> c7{7u};
+    const PipelineHandle h3 = backend.resolvePipeline("test_add_constant_u32", c3);
+    const PipelineHandle h7 = backend.resolvePipeline("test_add_constant_u32", c7);
+    const PipelineHandle h3Again = backend.resolvePipeline("test_add_constant_u32", c3);
+    require(h3 && h7 && h3 != h7 && h3 == h3Again &&
+                BackendInstrumentation::cachedPipelines(backend) == 3,
+            "specialized resolvePipeline handles did not distinguish constants");
+    {
+        CommandGraph graph;
+        graph.add(h3, {buffer}, {1, 1, 1}, {1, 1, 1});
+        graph.add(h7, {buffer}, {1, 1, 1}, {1, 1, 1});
+        require(graph.dispatches()[0].pipelineName.empty() &&
+                    graph.dispatches()[1].pipelineName.empty(),
+                "CommandGraph::add(PipelineHandle) allocated a pipelineName");
+        (void)backend.submitCommandAsync(graph.dispatches()).wait();
+        require(*value == 15 && BackendInstrumentation::cachedPipelines(backend) == 3,
+                "specialized PipelineHandle graph dispatches produced wrong result");
+    }
+
+    // Out-of-range and empty handles must throw and leave backend healthy.
+    {
+        ComputeDispatch invalid;
+        invalid.pipeline = PipelineHandle{999};
+        invalid.buffers = {{0, buffer}};
+        invalid.threadgroups = {1, 1, 1};
+        invalid.threadsPerThreadgroup = {1, 1, 1};
+        rejects([&] { (void)backend.submit(invalid); },
+                "out of range", "out-of-range PipelineHandle was accepted");
+        invalid.pipeline = PipelineHandle{};
+        rejects([&] { (void)backend.submit(invalid); },
+                "must not be empty", "zero PipelineHandle with empty name was accepted");
+        rejects([&] { (void)backend.resolvePipeline(""); },
+                "must not be empty", "resolvePipeline accepted an empty name");
+        require(backend.healthy(), "invalid PipelineHandle poisoned the backend");
+    }
+
+    // CommandGraph::specialize() must immediately clear the handle so it never
+    // silently dispatches the unspecialized pipeline.
+    {
+        CommandGraph graph;
+        graph.add(h3, {buffer}, {1, 1, 1}, {1, 1, 1});
+        require(static_cast<bool>(graph.dispatches().back().pipeline),
+                "handle was not set before specialize()");
+        const std::array<uint32_t, 1> c11{11u};
+        graph.specialize(c11);
+        require(!graph.dispatches().back().pipeline &&
+                    graph.dispatches().back().constants == std::vector<uint32_t>{11u},
+                "CommandGraph::specialize() did not clear PipelineHandle");
+        rejects([&] { (void)backend.submitCommandAsync(graph.dispatches()); },
+                "must not be empty",
+                "specialize() on a handle-only dispatch silently ran the old handle");
+
+        // Alternate on a handle dispatch must also clear the handle.
+        CommandGraph alt;
+        alt.prepareAlternates();
+        alt.add(h3, {buffer}, {1, 1, 1}, {1, 1, 1});
+        alt.alternate("test_add_constant_u32");
+        require(!alt.dispatches().back().pipeline &&
+                    alt.dispatches().back().pipelineName == "test_add_constant_u32",
+                "CommandGraph::alternate() did not clear PipelineHandle");
+        require(backend.healthy(), "specialize() validation poisoned the backend");
+    }
+    std::cout << "PASS PipelineHandle O(1) dispatch, bounds check, and specialize invalidation\n";
+}
+
+// CommandGraph::reset() clears dispatches, events, and flags while reusing up
+// to 8 allocated payload chunks across 1000 cycles without reallocating.
+void commandGraphResetReusesStorage(const std::string &metallibPath) {
+    MetalBackend backend(metallibPath);
+    MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
+    auto *value = static_cast<uint32_t *>(buffer.contents());
+    *value = 0;
+
+    const std::array<uint32_t, 1> c1{1u};
+    const PipelineHandle h1 = backend.resolvePipeline("test_add_constant_u32", c1);
+    struct alignas(16) CycleParams {
+        uint32_t cycle;
+        uint32_t tag;
+        uint64_t padding;
+    };
+
+    CommandGraph graph(8);
+    const void *firstPayloadAddr = nullptr;
+    uint32_t expectedValue = 0;
+    for (uint32_t cycle = 0; cycle < 1000; ++cycle) {
+        graph.reset();
+        require(graph.empty() && graph.command().events.empty() && !graph.preparesAlternates(),
+                "CommandGraph::reset() did not clear graph state");
+        graph.add(h1, {buffer}, CycleParams{cycle, 0xCAFEu, 0}, {1, 1, 1}, {1, 1, 1});
+        const void *addr = graph.dispatches()[0].bytes[0].data;
+        if (cycle == 0) {
+            firstPayloadAddr = addr;
+        } else {
+            require(addr == firstPayloadAddr,
+                    "CommandGraph::reset() did not reuse the first payload chunk on cycle " +
+                        std::to_string(cycle));
+        }
+        CycleParams stored{};
+        std::memcpy(&stored, addr, sizeof(stored));
+        require(stored.cycle == cycle && stored.tag == 0xCAFEu,
+                "CommandGraph::reset() corrupted reused payload storage");
+        if (cycle % 250 == 0 || cycle == 999) {
+            // Submit a clean handle dispatch without extra params byte binding.
+            graph.reset();
+            graph.add(h1, {buffer}, {1, 1, 1}, {1, 1, 1});
+            (void)backend.submitCommandAsync(graph.dispatches()).wait();
+            ++expectedValue;
+        }
+    }
+    require(*value == expectedValue,
+            "1000-cycle CommandGraph::reset() GPU submissions produced wrong result");
+
+    // Exceed 8 payload chunks (> 128 KiB), reset, and verify subsequent reuse works.
+    struct BigPayload {
+        uint8_t bytes[4096];
+    };
+    graph.reset();
+    graph.prepareAlternates();
+    BigPayload big{};
+    for (uint32_t i = 0; i < 40; ++i) {
+        big.bytes[0] = static_cast<uint8_t>(i);
+        graph.add("test_add_u32", {buffer}, big, {1, 1, 1}, {1, 1, 1});
+    }
+    graph.reset();
+    require(graph.empty() && !graph.preparesAlternates(),
+            "CommandGraph::reset() did not clear preparesAlternates after multi-chunk cycle");
+    graph.add(h1, {buffer}, CycleParams{1234u, 5678u, 0}, {1, 1, 1}, {1, 1, 1});
+    CycleParams afterTrim{};
+    std::memcpy(&afterTrim, graph.dispatches()[0].bytes[0].data, sizeof(afterTrim));
+    require(afterTrim.cycle == 1234u && afterTrim.tag == 5678u,
+            "CommandGraph::reset() corrupted payload after trimming excess chunks");
+    std::cout << "PASS CommandGraph::reset() 1000-cycle reuse\n";
+}
+
+// Static AddressTable and TableReach residency caches speed up repeated
+// submissions and invalidate immediately on releaseMemory, restoreMemory, and
+// setTableReach.
+void residencyCacheInvalidatesOnReleaseRestoreAndReach(const std::string &metallibPath) {
+    EncoderUses recorded;
+    MetalBackend backend(metallibPath);
+    constexpr uint32_t kBuffers = 4, kWords = 256;
+    constexpr uint64_t kBytes = uint64_t{kWords} * sizeof(uint32_t);
+    std::vector<MetalBuffer> buffers;
+    auto table = std::make_shared<std::vector<MetalBuffer>>();
+    for (uint32_t i = 0; i < kBuffers; ++i) {
+        buffers.push_back(sharedBuffer(backend, kBytes));
+        table->push_back(buffers.back());
+    }
+    MetalBuffer mismatches = sharedBuffer(backend, sizeof(uint32_t));
+    struct TableParams {
+        uint32_t words;
+        uint32_t seed;
+    };
+    const auto runTable = [&](uint32_t seed) {
+        *static_cast<uint32_t *>(mismatches.contents()) = 0;
+        recorded.uses.clear();
+        CommandGraph graph;
+        const TableParams params{kWords, seed};
+        graph.add("address_table_write_u32", {}, params, {kWords / 256, kBuffers, 1}, {256, 1, 1});
+        graph.addresses(table, true);
+        graph.add("address_table_check_u32", {mismatches}, params, {kWords / 256, kBuffers, 1}, {256, 1, 1});
+        graph.addresses(table);
+        (void)backend.submitCommandAsync(graph.dispatches()).wait();
+        require(*static_cast<uint32_t *>(mismatches.contents()) == 0,
+                "cached AddressTable submission read mismatched data");
+        require(recorded.uses.size() == 2 &&
+                    recorded.uses[0].count == kBuffers &&
+                    recorded.uses[1].count == kBuffers,
+                "cached AddressTable submission did not declare all table buffers");
+    };
+
+    // 1st run populates addressTableCache_; 2nd run hits cache.
+    runTable(0x1111u);
+    runTable(0x2222u);
+
+    // releaseMemory must immediately invalidate the cache.
+    backend.releaseMemory(buffers[1]);
+    {
+        CommandGraph graph;
+        const TableParams params{kWords, 0x3333u};
+        graph.add("address_table_write_u32", {}, params, {kWords / 256, kBuffers, 1}, {256, 1, 1});
+        graph.addresses(table, true);
+        rejects([&] { (void)backend.submitCommandAsync(graph.dispatches()); },
+                "reaches released memory at address 1",
+                "AddressTable residency cache served stale entry after releaseMemory");
+    }
+
+    // restoreMemory allocates a new MTLBuffer with a new GPU address; cache
+    // must be invalidated so the restored buffer is used and verified.
+    backend.restoreMemory(buffers[1]);
+    runTable(0x4444u);
+    for (uint32_t i = 0; i < kBuffers; ++i) {
+        const auto *words = static_cast<const uint32_t *>(buffers[i].contents());
+        require(words && words[0] == (0x4444u ^ (i * 131071u)),
+                "restored buffer did not receive writes after residency cache invalidation");
+    }
+
+    // setTableReach update must invalidate tableReachCache_.
+    MetalBuffer leafA = backend.allocateBuffer(kBytes, BufferStorage::Shared, "leafA", BufferReach::Addressed);
+    MetalBuffer leafB = backend.allocateBuffer(kBytes, BufferStorage::Shared, "leafB", BufferReach::Addressed);
+    MetalBuffer outer = backend.allocateBuffer(kBytes, BufferStorage::Shared, "reachOuter");
+    const auto declared = [&](const char *label) {
+        size_t count = 0;
+        for (const EncoderUses::Use &use : recorded.uses)
+            count += std::count(use.labels.begin(), use.labels.end(), std::string(label));
+        return count;
+    };
+    const MetalBuffer entry = backend.view(outer, 0, sizeof(uint64_t));
+    *static_cast<uint64_t *>(outer.contents()) = leafA.gpuAddress();
+    backend.setTableReach(entry, std::span(&leafA, 1));
+    const uint32_t words = kWords, seed = 0;
+    const ComputeDispatch check{"addressed_check_u32", {{0, outer}, {3, mismatches}},
+                                {{1, &words, sizeof(words)}, {2, &seed, sizeof(seed)}},
+                                {1, 1, 1}, {kWords, 1, 1}};
+    // Warm and hit tableReachCache_ with leafA.
+    for (int round = 0; round < 2; ++round) {
+        recorded.uses.clear();
+        (void)backend.submit(check);
+        require(declared("leafA") == 1 && declared("leafB") == 0,
+                "tableReachCache did not declare leafA");
+    }
+    // Rebind table reach to leafB; cache must invalidate immediately.
+    *static_cast<uint64_t *>(outer.contents()) = leafB.gpuAddress();
+    backend.setTableReach(entry, std::span(&leafB, 1));
+    recorded.uses.clear();
+    (void)backend.submit(check);
+    require(declared("leafA") == 0 && declared("leafB") == 1,
+            "setTableReach did not invalidate tableReachCache");
+    std::cout << "PASS residency cache invalidates on releaseMemory, restoreMemory, and setTableReach\n";
+}
+
 // The test library every test loads: main's first argument.
 std::string metallib;
 
@@ -3638,6 +3913,9 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"addressTables", [] { addressTables(metallib); }},
         {"tablesBringWhatTheyReach", [] { tablesBringWhatTheyReach(metallib); }},
         {"encodersDeclareEachUseOnce", [] { encodersDeclareEachUseOnce(metallib); }},
+        {"pipelineHandleDispatchAndValidation", [] { pipelineHandleDispatchAndValidation(metallib); }},
+        {"commandGraphResetReusesStorage", [] { commandGraphResetReusesStorage(metallib); }},
+        {"residencyCacheInvalidatesOnReleaseRestoreAndReach", [] { residencyCacheInvalidatesOnReleaseRestoreAndReach(metallib); }},
         {"run", [] { run(metallib); }},
     };
     return kTests;

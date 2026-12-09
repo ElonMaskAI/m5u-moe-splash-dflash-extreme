@@ -162,6 +162,12 @@ struct AddressTable {
   bool writes = false;
 };
 
+struct PipelineHandle final {
+  uint32_t id = 0;
+  [[nodiscard]] explicit operator bool() const noexcept { return id != 0; }
+  bool operator==(const PipelineHandle &) const = default;
+};
+
 struct ComputeDispatch {
   std::string pipelineName;
   InlineVector<BufferBinding, kInlineBufferBindings> buffers;
@@ -175,6 +181,9 @@ struct ComputeDispatch {
   // The values of the function's uint function constants at indices 0 up,
   // which specialize its pipeline: a pipeline per name and values.
   std::vector<uint32_t> constants = {};
+  // Optional pre-resolved pipeline handle from MetalBackend::resolvePipeline;
+  // bypasses name/constant hashing on submission.
+  PipelineHandle pipeline{};
 };
 
 // A host step's round trip on the host clock (AwakeClock, the time base of
@@ -523,6 +532,11 @@ public:
   // dispatches would compile. Validates them as submission does and throws
   // as it would, but encodes and commits nothing.
   void preparePipelines(std::span<const ComputeDispatch> dispatches);
+  // Resolves (and compiles if not yet cached) a single pipeline into an O(1)
+  // handle valid for this backend instance.
+  [[nodiscard]] PipelineHandle
+  resolvePipeline(std::string_view name,
+                  std::span<const uint32_t> constants = {});
   // The engine is Ready. A pipeline is created the first time a dispatch
   // names it, a command's new ones together, and the submitting thread waits
   // while Metal compiles them if the shader cache is cold: 19 s for the 27B's

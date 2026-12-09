@@ -221,6 +221,8 @@ public:
     return located ? locatedSplitPipeline_ : splitPipeline_;
   }
   [[nodiscard]] const std::string &reducePipeline() const noexcept { return reducePipeline_; }
+  [[nodiscard]] uint32_t sparseMinSplits() const noexcept { return sparseMinSplits_; }
+  [[nodiscard]] uint32_t sparseSplitBlocks() const noexcept { return sparseSplitBlocks_; }
   [[nodiscard]] metal::DispatchSize splitGroups(const Dispatch &dispatch) const noexcept;
   [[nodiscard]] metal::DispatchSize reduceGroups(const Dispatch &dispatch) const noexcept;
 
@@ -232,6 +234,8 @@ private:
   uint32_t sequenceCount_ = 0;
   std::array<Dispatch, SPLASH_MAXIMUM_BATCH_WIDTH> dispatches_{};
   uint32_t dispatchCount_ = 0;
+  uint32_t sparseMinSplits_ = SPLASH_SPARSE_MINIMUM_SPLITS;
+  uint32_t sparseSplitBlocks_ = SPLASH_SPARSE_SPLIT_BLOCKS;
   std::string splitPipeline_;
   std::string locatedSplitPipeline_;
   std::string reducePipeline_;

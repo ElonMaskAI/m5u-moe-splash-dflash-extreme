@@ -112,6 +112,39 @@ void testContract() {
   ++finalCycle.committed_tokens;
   require(chunkedPrefillValidationError(finalCycle) == "context_out_of_range",
           "physical KV scratch exceeded its fixed fifteen-row allowance");
+  const Layout sparseLayout{.attentionLayers = 1,
+                            .kvHeads = 2,
+                            .headDimension = kHeadDimension,
+                            .valuesTokenMajor = true,
+                            .reads = Reads::SelectedBlocks};
+  const auto sparsePlan = [&](uint32_t history, uint32_t rows, uint32_t minSplits, uint32_t splitBlocks,
+                              uint32_t selectedBlocks) {
+    splash::ops::AttentionCalibration cal = splash::ops::kApple10Attention;
+    cal.sparseMinSplits = minSplits;
+    cal.sparseSplitBlocks = splitBlocks;
+    const uint32_t stride = std::max(kStride, (rows + kPageTokens - 1) / kPageTokens * kPageTokens);
+    const std::array seq{splash::ops::PagedAttention::chunkParams(
+        history, rows, stride, (history + rows + kPageTokens - 1) / kPageTokens)};
+    return splash::ops::PagedAttention::plan(
+        seq, 16, sparseLayout, cal, splash::ops::Int8Activations::On,
+        splash::ops::PagedAttention::workspace(splash::ops::kAttentionSequenceSplits, 16, sparseLayout),
+        {.selectedBlocks = selectedBlocks});
+  };
+  const auto zeroFallback = sparsePlan(4096, 8, 0, 0, 512);
+  require(zeroFallback.sparseMinSplits() == SPLASH_SPARSE_MINIMUM_SPLITS &&
+              zeroFallback.sparseSplitBlocks() == SPLASH_SPARSE_SPLIT_BLOCKS,
+          "zero sparse split parameters did not fall back to ABI defaults");
+  const auto highCoreTile1 = sparsePlan(4096, 8, 64, 24, 512);
+  require(highCoreTile1.sparseMinSplits() == 64 && highCoreTile1.sparseSplitBlocks() == 24 &&
+              highCoreTile1.sequences()[0].splits == 64,
+          "sparse tile=1 plan did not apply high-core sparse split parameters");
+  const auto highCoreTile2 = sparsePlan(4096, 16, 64, 24, 512);
+  require(highCoreTile2.sparseMinSplits() == 64 && highCoreTile2.sparseSplitBlocks() == 24 &&
+              highCoreTile2.sequences()[0].splits == 64,
+          "sparse tile=2 verify plan did not preserve full splits");
+  const auto prefillChunk = sparsePlan(4096, 24, 64, 24, 512);
+  require(prefillChunk.sequences()[0].splits == 10,
+          "sparse prefill chunk (tiles > 2) did not keep shared splits");
 }
 
 id<MTLBuffer> makeBuffer(id<MTLDevice> device, uint64_t bytes) {
@@ -237,6 +270,9 @@ struct Case {
   std::vector<uint32_t> queryRows;
   // The factor of the rows' queries over their pattern (queryPattern).
   float queryGain = 1.0f;
+  // Optional sparse split parameters passed in SplashAttentionParams (0 -> ABI defaults).
+  uint32_t sparseMinSplits = 0;
+  uint32_t sparseSplitBlocks = 0;
 
   uint32_t token(uint32_t slot) const { return tokens.empty() ? slot : tokens[slot]; }
   uint32_t queryRow(uint32_t row) const { return queryRows.empty() ? row : queryRows[row]; }
@@ -326,6 +362,8 @@ Case oneExtentCopy(id<MTLDevice> device, const Case &data) {
   result.maskWords = data.maskWords;
   result.tree = data.tree;
   result.rowMasks = data.rowMasks;
+  result.sparseMinSplits = data.sparseMinSplits;
+  result.sparseSplitBlocks = data.sparseSplitBlocks;
   return result;
 }
 
@@ -336,24 +374,27 @@ constexpr uint32_t kQsaTopBlocks = 40;
 // after them, which a tile reading another list than its own would attend.
 constexpr uint32_t kQsaJunkLists = 3;
 
-// The case's block list (metal/abi/PagedAttention.h): each block of its
-// rows' history that one of them attends, with their bits.
-std::vector<uint32_t> blockList(const Case &data) {
+// Tile `tile`'s block list of the case (metal/abi/PagedAttention.h): each
+// block of its rows' history that one of them attends, with their bits.
+std::vector<uint32_t> blockList(const Case &data, uint32_t tile = 0) {
   constexpr uint32_t kBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
-  const uint32_t history = (data.params.committed_tokens + data.params.row_bound + kBlockTokens - 1) / kBlockTokens;
+  const uint32_t firstRow = tile * kRows;
+  const uint32_t tileRows = std::min(kRows, data.params.row_bound - firstRow);
+  const uint32_t history =
+      (data.params.committed_tokens + firstRow + tileRows + kBlockTokens - 1) / kBlockTokens;
   std::vector<uint32_t> result;
   for (uint32_t block = 0; block < history; ++block) {
     uint32_t rows = 0;
-    for (uint32_t row = 0; row < data.params.row_bound; ++row)
-      rows |= uint32_t(data.attends(row, block * kBlockTokens)) << row;
+    for (uint32_t row = 0; row < tileRows; ++row)
+      rows |= uint32_t(data.attends(firstRow + row, block * kBlockTokens)) << row;
     if (rows) result.push_back(block << SPLASH_ATTENTION_BLOCK_ROW_BITS | rows);
   }
   return result;
 }
 
 // A dispatch's block lists and their counts: kQsaJunkLists lists, then
-// `copies` copies of the case's (one per verify lane), then kQsaJunkLists
-// more; `stride` entries each.
+// `copies` copies of the case's tiles (one run per verify lane), then
+// kQsaJunkLists more; `stride` entries each.
 struct BlockLists {
   id<MTLBuffer> lists;
   id<MTLBuffer> counts;
@@ -361,22 +402,29 @@ struct BlockLists {
 };
 
 BlockLists qsaBlockLists(id<MTLDevice> device, const Case &data, uint32_t copies) {
-  const std::vector<uint32_t> list = blockList(data);
   constexpr uint32_t kBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
+  const uint32_t laneTiles = (data.params.row_bound + kRows - 1) / kRows;
+  std::vector<std::vector<uint32_t>> tileLists;
+  tileLists.reserve(laneTiles);
+  for (uint32_t tile = 0; tile < laneTiles; ++tile)
+    tileLists.push_back(blockList(data, tile));
   const uint32_t history = (data.params.committed_tokens + data.params.row_bound + kBlockTokens - 1) / kBlockTokens;
-  const uint32_t total = copies + 2 * kQsaJunkLists;
+  const uint32_t total = copies * laneTiles + 2 * kQsaJunkLists;
   BlockLists result{makeBuffer(device, uint64_t{total} * history * 4), makeBuffer(device, total * 4), history};
   auto *entries = static_cast<uint32_t *>(result.lists.contents);
   auto *counts = static_cast<uint32_t *>(result.counts.contents);
   for (uint32_t index = 0; index < total; ++index) {
     uint32_t *out = entries + uint64_t{index} * history;
-    const bool junk = index < kQsaJunkLists || index >= kQsaJunkLists + copies;
-    if (junk)
+    const bool junk = index < kQsaJunkLists || index >= kQsaJunkLists + copies * laneTiles;
+    if (junk) {
       for (uint32_t block = 0; block < history; ++block)
         out[block] = block << SPLASH_ATTENTION_BLOCK_ROW_BITS | ((1u << kRows) - 1u);
-    else
+      counts[index] = history;
+    } else {
+      const std::vector<uint32_t> &list = tileLists[(index - kQsaJunkLists) % laneTiles];
       std::copy(list.begin(), list.end(), out);
-    counts[index] = junk ? history : uint32_t(list.size());
+      counts[index] = uint32_t(list.size());
+    }
   }
   return result;
 }
@@ -598,8 +646,8 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
   uint64_t rows = 0;
   for (const DispatchLane &lane : lanes) {
     require(lane.rows <= bound, "a dispatch's lane holds more rows than its bound");
-    require(!data.maskWords || (laneTiles == 1 && lane.rows == bound),
-            "a dispatch's QSA lanes are its case's rows, a tile each");
+    require(!data.maskWords || lane.rows == bound,
+            "a dispatch's QSA lanes are its case's rows");
     first.push_back(uint32_t(rows));
     rows += lane.rows;
   }
@@ -640,7 +688,10 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
   }
   SplashAttentionParams params{.sequences = width, .first_sequence = 0, .rows = uint32_t(rows),
                                .tiles = width * laneTiles, .trees = trees ? 1U : 0U, .last_rows = 0,
-                               .kv = data.pool->layer(kLayer), .sequence = {}};
+                               .kv = data.pool->layer(kLayer),
+                               .sparse_min_splits = data.sparseMinSplits,
+                               .sparse_split_blocks = data.sparseSplitBlocks,
+                               .sequence = {}};
   // Each lane's rows of the command, after the lanes before it.
   id<MTLBuffer> layout = makeBuffer(device, width * sizeof(SplashLaneRows));
   for (uint32_t lane = 0; lane < width; ++lane) {
@@ -651,7 +702,7 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
     sequence.first_tile = lane * laneTiles;
     sequence.first_slot = lane * laneTiles * shape.kvHeads * splits;
     sequence.block_stride = blocks.stride;
-    sequence.block_list = blocks.stride ? kQsaJunkLists + lane : 0;
+    sequence.block_list = blocks.stride ? kQsaJunkLists + lane * laneTiles : 0;
   }
   id<MTLCommandBuffer> command = [queue commandBuffer];
   id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
@@ -1163,7 +1214,8 @@ void checkReduce(id<MTLDevice> device, id<MTLCommandQueue> queue,
   const uint32_t committed = splits * splitTokens - activeRows;
   const uint32_t pages = splits * splitTokens / 32;
   SplashAttentionParams params{.sequences = 1, .first_sequence = 0, .rows = activeRows, .tiles = 1, .trees = 0,
-                               .last_rows = 0, .kv = {1, 0}, .sequence = {}};
+                               .last_rows = 0, .kv = {1, 0},
+                               .sparse_min_splits = 0, .sparse_split_blocks = 0, .sequence = {}};
   params.sequence[0] = {.committed_tokens = committed,
                         .row_bound = activeRows,
                         .layout_row = 0,
@@ -1176,6 +1228,41 @@ void checkReduce(id<MTLDevice> device, id<MTLCommandQueue> queue,
                         .block_stride = 0,
                         .block_list = 0};
   check(reduce(params));
+}
+
+// Sparse split parameterization: {0, 0} must be bitwise-identical to {32, 48},
+// and high-core {64, 24} must pass accuracy and repeat determinism for both
+// tiles=1 (8 rows) and tiles=2 (16 rows).
+void testSparseSplitParams(id<MTLDevice> device, id<MTLCommandQueue> queue,
+                           const Pipelines &pipelines, Shape shape) {
+  for (const uint32_t activeRows : {kRows, uint32_t{SPLASH_TARGET_VERIFY_ROWS}}) {
+    Case zero = makeCase(device, shape, 4'093, activeRows, 64);
+    fill(zero);
+    setQsaMask(zero);
+    zero.sparseMinSplits = 0;
+    zero.sparseSplitBlocks = 0;
+
+    Case explicitDefault = oneExtentCopy(device, zero);
+    explicitDefault.sparseMinSplits = SPLASH_SPARSE_MINIMUM_SPLITS;
+    explicitDefault.sparseSplitBlocks = SPLASH_SPARSE_SPLIT_BLOCKS;
+
+    const Dispatch zeroRun = dispatch(device, queue, pipelines.split, pipelines.reduce, zero, 1);
+    const Dispatch defaultRun = dispatch(device, queue, pipelines.split, pipelines.reduce, explicitDefault, 1);
+    const std::string tileTag = "_t" + std::to_string(activeRows / kRows);
+    requireIdentical(pipelines.splitName + "_sparse_fallback" + tileTag, zero, 1, zeroRun, defaultRun,
+                     "sparse {32, 48} vs {0, 0}");
+
+    zero.sparseMinSplits = 64;
+    zero.sparseSplitBlocks = 24;
+    const std::vector<BFloat16Bits> expectedQ8 = cpuReference(zero, true);
+    const std::vector<BFloat16Bits> expectedBf16 = cpuReference(zero, false);
+    const Dispatch highCore = dispatch(device, queue, pipelines.split, pipelines.reduce, zero, 1);
+    checkOutput(zero, 1, expectedQ8, expectedBf16, highCore.output, false,
+                pipelines.splitName + "_sparse_64_24" + tileTag);
+    const Dispatch highCoreRepeat = dispatch(device, queue, pipelines.split, pipelines.reduce, zero, 1);
+    requireIdentical(pipelines.splitName + "_sparse_64_24" + tileTag, zero, 1, highCore, highCoreRepeat,
+                     "sparse {64, 24} repeat");
+  }
 }
 
 void run(const char *libraryPath) {
@@ -1277,6 +1364,8 @@ void run(const char *libraryPath) {
       runCase(device, queue, pipelines, shape, 131'072, 8, 2, false, kAttentionMaximumSplits, true);
       runCase(device, queue, pipelines, shape, 65'536, 8, 1, false, kAttentionMaximumSplits);
     }
+    if (shape.sparse())
+      testSparseSplitParams(device, queue, pipelines, shape);
   }
   std::cout << "q8_flash_attention_metal_test: ok\n";
 }

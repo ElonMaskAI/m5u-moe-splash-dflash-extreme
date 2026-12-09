@@ -168,7 +168,7 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
             ? row_masks + rows.first +                                         \
                   (tile.first_position - sequence.committed_tokens)            \
             : nullptr,                                                         \
-        thread_index);
+        thread_index, params.sparse_min_splits, params.sparse_split_blocks);
 
 #define SPARSE_SPLIT(Name, Heads, Group, HeadDim, CacheElement)                \
   kernel void Name(                                                            \
@@ -271,8 +271,10 @@ SPARSE_LOCATED_SPLIT(attention_nvfp4_sparse_located_kv2_g8_vt, 2, 8, 256, Splash
         tile.first_position, tile.active_rows);                                \
     const bfloat value = splash_attention_combine_splits<Group, Rows, HeadDim>( \
         partials, statistics, tile.active_rows,                                \
-        splash_sparse_written_splits(count, tile.splits), tile.first_slot,     \
-        fused_row, thread_index, weights, group_values);                       \
+        splash_sparse_written_splits(count, tile.splits,                       \
+                                     params.sparse_min_splits,                 \
+                                     params.sparse_split_blocks),              \
+        tile.first_slot, fused_row, thread_index, weights, group_values);      \
     const SplashAttentionOutput place = splash_attention_output(               \
         params, s, rows,                                                       \
         tile.first_position - sequence.committed_tokens + fused_row / Group);  \

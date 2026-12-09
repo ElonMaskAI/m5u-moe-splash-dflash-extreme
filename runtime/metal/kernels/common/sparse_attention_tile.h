@@ -52,22 +52,28 @@ static_assert(SplashKvPageTokens % SplashSparseBlockTokens == 0,
 
 // The entries one split takes of a list of `count`, of at most `splits`
 // splits: an equal share in whole partition units, of at least
-// SplashSparseSplitBlocks entries, over at least SplashSparseMinimumSplits
-// splits where the list has as many units. It depends on the list alone, so
-// a lane's partition is its own whatever lanes run with it. Every split past
-// the written ones takes none.
-inline uint splash_sparse_split_entries(uint count, uint splits) {
+// `split_blocks` entries (0 -> SplashSparseSplitBlocks), over at least
+// `min_splits` splits (0 -> SplashSparseMinimumSplits) where the list has as
+// many units. It depends on the list alone, so a lane's partition is its own
+// whatever lanes run with it. Every split past the written ones takes none.
+inline uint splash_sparse_split_entries(uint count, uint splits,
+                                        uint min_splits = SplashSparseMinimumSplits,
+                                        uint split_blocks = SplashSparseSplitBlocks) {
+  const uint effective_min_splits = min_splits ? min_splits : SplashSparseMinimumSplits;
+  const uint effective_split_blocks = split_blocks ? split_blocks : SplashSparseSplitBlocks;
   const uint units = (count + SplashSparsePartitionBlocks - 1) / SplashSparsePartitionBlocks;
-  const uint used = clamp(max((count + SplashSparseSplitBlocks - 1) / SplashSparseSplitBlocks,
-                              min(SplashSparseMinimumSplits, units)),
+  const uint used = clamp(max((count + effective_split_blocks - 1) / effective_split_blocks,
+                              min(effective_min_splits, units)),
                           1u, splits);
   const uint share = (count + used - 1) / used;
   return (share + SplashSparsePartitionBlocks - 1) / SplashSparsePartitionBlocks *
          SplashSparsePartitionBlocks;
 }
 
-inline uint splash_sparse_written_splits(uint count, uint splits) {
-  const uint per_split = splash_sparse_split_entries(count, splits);
+inline uint splash_sparse_written_splits(uint count, uint splits,
+                                         uint min_splits = SplashSparseMinimumSplits,
+                                         uint split_blocks = SplashSparseSplitBlocks) {
+  const uint per_split = splash_sparse_split_entries(count, splits, min_splits, split_blocks);
   return per_split ? (count + per_split - 1) / per_split : 0;
 }
 
@@ -277,7 +283,8 @@ inline void splash_sparse_attention_tile(
     device const SplashKvPage *location_pages, threadgroup uint *places, uint splits,
     uint split, device float *partials, device float *statistics, ulong slot,
     threadgroup SplashSparseScratch<CacheElement, RowsPerTile * QueryHeadsPerKVHead, HeadDim> &scratch,
-    SplashAttentionTree tree, device const uint *attended, uint thread_index) {
+    SplashAttentionTree tree, device const uint *attended, uint thread_index,
+    uint min_splits = SplashSparseMinimumSplits, uint split_blocks = SplashSparseSplitBlocks) {
   constexpr ushort M = RowsPerTile * QueryHeadsPerKVHead;
   constexpr ushort N = SplashSparseStep<CacheElement>::Tokens;
   constexpr uint Blocks = SplashSparseStep<CacheElement>::Blocks;
@@ -286,7 +293,7 @@ inline void splash_sparse_attention_tile(
   using Staged = typename SplashKvFormat<CacheElement>::Staged;
   constexpr uint AllRows = (1u << RowsPerTile) - 1u;
   static_assert(RowsPerTile <= SPLASH_ATTENTION_BLOCK_ROW_BITS, "an entry has a bit per row");
-  const uint per_split = splash_sparse_split_entries(count, splits);
+  const uint per_split = splash_sparse_split_entries(count, splits, min_splits, split_blocks);
   const uint begin = split * per_split;
   if (begin >= count)
     return;

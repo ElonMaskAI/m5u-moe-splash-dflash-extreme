@@ -220,6 +220,10 @@ struct AttentionCalibration final {
   // alone.
   uint32_t decodeThreadgroupsPerFourCores;
   uint32_t decodeWideThreadgroupsPerFourCores;
+  // Sparse decode attention split policy: minimum split count and block
+  // granularity per split (defaults preserve all pre-Ultra rows).
+  uint32_t sparseMinSplits = 32;
+  uint32_t sparseSplitBlocks = 48;
   // The device's GPU cores (KernelCalibration::cores), which a decode step's
   // relative attention fills (RelativeAttention::decodeSplits); 0 in a row
   // no device made.
@@ -531,6 +535,10 @@ inline constexpr ProjectionCalibration kApple10LargeProjection = [] {
   return row;
 }();
 
+// M5 Ultra (Apple10, 64 and 80 cores): inherits the large Apple10 projection row.
+inline constexpr uint32_t kApple10UltraGpuCores = 64;
+inline constexpr ProjectionCalibration kApple10UltraProjection = kApple10LargeProjection;
+
 // Apple11 takes Apple10's row but for the 16-row lane from 4.5 bits: the M6's
 // 16-row tile takes as long a wave as its 8-row tile there (5120-input Q4_K,
 // 12-core M6), so its lanes keep 8 rows; 16 took 10% more on the 27B
@@ -617,6 +625,15 @@ inline constexpr AttentionCalibration kApple10Attention{.pagesPerSplit = 32,
                                                         .decodeThreadgroupsPerFourCores = 19,
                                                         .decodeWideThreadgroupsPerFourCores = 14};
 
+// M5 Ultra (Apple10, 64 and 80 cores): finer sparse decode attention splits
+// across the wider core count (64 minimum splits, 24 blocks per split).
+inline constexpr AttentionCalibration kApple10UltraAttention = [] {
+  AttentionCalibration row = kApple10Attention;
+  row.sparseMinSplits = 64;
+  row.sparseSplitBlocks = 24;
+  return row;
+}();
+
 // No Apple9 GPU scores INT8 queries: on a 10-core M4 they took 8-12% longer,
 // its matrix operations sharing the FP32 pipe. Its relative attention runs
 // direct tiles of 16 rows, which took a 2,048-row chunk's sliding layer 10%
@@ -689,6 +706,9 @@ inline constexpr uint32_t kApple10ProMoeFromCores = 20;
 inline constexpr MoeCalibration kApple10ProMoe{.wideTileRoutes = 64};
 inline constexpr MoeCalibration kApple10SixteenCoreMoe{.wideTileRoutes = 128};
 inline constexpr MoeCalibration kThirtyTwoRowMoe{.wideTileRoutes = kNever};
+// M5 Ultra (80-core measured): 64-row expert tiles ran 1.01-1.086x slower than
+// 32-row tiles on both 35B Q6_K and Flash-Next Q4_K, so Ultra keeps 32-row tiles.
+inline constexpr MoeCalibration kApple10UltraMoe = kThirtyTwoRowMoe;
 // The expert passes' K partitions follow the staged tile's wave law (they are
 // staged tiles of the same 64 threads a column pair): a pass splits K where its
 // grid holds fewer than `saturating` (6) threadgroups a core, which stream
@@ -729,6 +749,10 @@ inline constexpr MoePartitionLaw kApple10MoePartitions{kApple10StagedLaw.tile, 1
 // M5 Ultra, whose 15 GB/s a core (1.2 TB/s over 80 cores) is the Pros' rather
 // than the Max's. 1.7.5: derive the edge per core.
 inline constexpr MoePartitionLaw kApple10ProMoePartitions{kApple10StagedLaw.tile, 2, 12};
+// M5 Ultra (80-core measured): fromWaves = 2 beat fromWaves = 1 by 5.1-13.1%
+// on both 35B Q6_K and Flash-Next Q4_K, matching the M5 Pro's 15 GB/s per-core
+// regime rather than the M5 Max's.
+inline constexpr MoePartitionLaw kApple10UltraMoePartitions{kApple10StagedLaw.tile, 2, 12};
 
 // A step of at most MoeCalibration::narrowRows rows reads its rows in place,
 // each staged expert tile multiplying all of them (16 at 9 to 16 rows) however
@@ -763,22 +787,30 @@ inline constexpr DraftKernelCalibration kApple10Draft{.topThreadgroupsPerFourCor
 inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device) noexcept {
   const uint32_t cores = device.plannedGpuCores();
   const GpuClass gpu = device.gpuClass();
+  const bool ultra = gpu == GpuClass::Apple10 && cores >= kApple10UltraGpuCores;
   AttentionCalibration attention =
-      gpu != GpuClass::Apple9 ? kApple10Attention
-                              : cores <= kApple9SmallGpuCores ? kApple9SmallAttention : kApple9Attention;
+      ultra                           ? kApple10UltraAttention
+      : gpu != GpuClass::Apple9       ? kApple10Attention
+      : cores <= kApple9SmallGpuCores ? kApple9SmallAttention
+                                      : kApple9Attention;
   attention.cores = cores;
   attention.memoryBytesPerSecond = device.memoryBytesPerSecond;
   const bool pro = gpu == GpuClass::Apple10 && cores >= kApple10ProGpuCores && cores < kApple10LargeGpuCores;
-  MoeCalibration moe = !pro                              ? kThirtyTwoRowMoe
+  MoeCalibration moe = ultra                             ? kApple10UltraMoe
+                       : !pro                            ? kThirtyTwoRowMoe
                        : cores < kApple10ProMoeFromCores ? kApple10SixteenCoreMoe
                                                          : kApple10ProMoe;
-  if (gpu == GpuClass::Apple10) moe.partitions = pro ? kApple10ProMoePartitions : kApple10MoePartitions;
+  if (gpu == GpuClass::Apple10)
+    moe.partitions = ultra ? kApple10UltraMoePartitions
+                     : pro ? kApple10ProMoePartitions
+                           : kApple10MoePartitions;
   moe.narrowRows = gpu == GpuClass::Apple9 ? kApple9MoeNarrowRows : kApple10MoeNarrowRows;
   if (gpu != GpuClass::Apple9)
     return {cores,
-            gpu == GpuClass::Apple11            ? kApple11Projection
+            gpu == GpuClass::Apple11         ? kApple11Projection
+            : ultra                          ? kApple10UltraProjection
             : cores >= kApple10LargeGpuCores ? kApple10LargeProjection
-                                              : kApple10Projection,
+                                             : kApple10Projection,
             kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, device.memoryBytesPerSecond};
   return {cores, kApple9Projection, kApple9FloatTile, kApple9DenseTile, attention, moe, kApple10Draft,
           device.memoryBytesPerSecond};

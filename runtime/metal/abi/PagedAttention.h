@@ -163,6 +163,9 @@ static_assert(sizeof(SplashAttentionSequence) == 44,
 // `last_rows` nonzero one row a sequence, its last (ops::AttentionOutput::
 // Last), the command's sequence first_sequence + s's as output row
 // first_sequence + s; without, every row as its packed row.
+// `sparse_min_splits` and `sparse_split_blocks` parameterize the sparse split
+// and reduce partition rule (0 falls back to SPLASH_SPARSE_MINIMUM_SPLITS and
+// SPLASH_SPARSE_SPLIT_BLOCKS).
 struct SplashAttentionParams {
   uint32_t sequences;
   uint32_t first_sequence;
@@ -171,10 +174,12 @@ struct SplashAttentionParams {
   uint32_t trees;
   uint32_t last_rows;
   SplashKvLayer kv;
+  uint32_t sparse_min_splits;
+  uint32_t sparse_split_blocks;
   SplashAttentionSequence sequence[SPLASH_MAXIMUM_BATCH_WIDTH];
 };
 
-static_assert(sizeof(SplashAttentionParams) == 32 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(SplashAttentionParams) == 40 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Attention parameters are the same size on both sides");
 
 // The commit of each lane's accepted path after a decode step
