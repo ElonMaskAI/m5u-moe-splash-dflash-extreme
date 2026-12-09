@@ -50,9 +50,16 @@ namespace splash::model {
 class StepCosts final {
 public:
   static constexpr uint32_t kLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
+  // Total packed verify rows budget across all active lanes in a decode step.
+  static constexpr uint32_t kMaxBatchVerifyRows = SPLASH_MAXIMUM_STEP_ROWS;
   // The narrow lane cap, a draft's block, and the wide one, a verify block.
   static constexpr uint32_t kNarrowCap = ops::kNarrowLaneRows;
   static constexpr uint32_t kWideCap = SPLASH_TARGET_VERIFY_ROWS;
+  // Dynamic per-lane verify row cap so sum(verifyRows) <= kMaxBatchVerifyRows.
+  [[nodiscard]] static constexpr uint32_t maxLaneCap(uint32_t lanes) noexcept {
+    const uint32_t bound = kMaxBatchVerifyRows / (lanes ? lanes : 1u);
+    return bound < kWideCap ? bound : kWideCap;
+  }
   // A point's cost is the median of three replays of its step, each from the
   // lanes' prompts anew: one replay that another app's rendering slowed
   // cannot move it. Qwen3.6-35B-A3B's consecutive cycles at one step differ

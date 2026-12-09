@@ -332,27 +332,24 @@ void invalidInputs() {
 // most cap - 1 rows, by brute force.
 std::vector<double> bestAssignments(const std::vector<std::vector<float>> &curves, uint32_t cap) {
   const size_t lanes = curves.size();
-  std::vector<uint32_t> taken(lanes, 0);
-  std::vector<double> best(lanes * cap + 1, 0.0);
-  for (bool more = true; more;) {
-    uint32_t total = 0;
-    double expected = 0.0;
-    for (size_t lane = 0; lane < lanes; ++lane) {
-      total += taken[lane];
-      for (uint32_t row = 0; row < taken[lane]; ++row)
-        expected += curves[lane][row];
+  std::vector<double> best(lanes * cap + 1, -1.0);
+  best[0] = 0.0;
+  size_t maxTotal = 0;
+  for (size_t lane = 0; lane < lanes; ++lane) {
+    const size_t limit = std::min<size_t>(curves[lane].size(), cap - 1);
+    std::vector<double> prefix(limit + 1, 0.0);
+    for (size_t row = 0; row < limit; ++row) prefix[row + 1] = prefix[row] + curves[lane][row];
+    std::vector<double> next(lanes * cap + 1, -1.0);
+    for (size_t total = 0; total <= maxTotal; ++total) {
+      if (best[total] < 0.0) continue;
+      for (size_t take = 0; take <= limit; ++take)
+        next[total + take] = std::max(next[total + take], best[total] + prefix[take]);
     }
-    best[total] = std::max(best[total], expected);
-    more = false;
-    for (size_t lane = 0; lane < lanes && !more; ++lane) {
-      if (taken[lane] < std::min<size_t>(curves[lane].size(), cap - 1)) {
-        ++taken[lane];
-        more = true;
-      } else {
-        taken[lane] = 0;
-      }
-    }
+    best = std::move(next);
+    maxTotal += limit;
   }
+  for (double &v : best)
+    if (v < 0.0) v = 0.0;
   for (size_t extra = 1; extra < best.size(); ++extra)
     best[extra] = std::max(best[extra], best[extra - 1]);
   return best;
@@ -479,13 +476,15 @@ void choiceOverTheTable() {
       auto [at, fresh] = table.try_emplace({laneCount, last});
       if (fresh)
         at->second = {10.0 + 0.2 * last + (trial % 2 ? 6.0 * unit(random) : 0.0), 0.4 * unit(random) - 0.2};
-      return at->second.first + (cap == kBlock ? at->second.second : 0.0);
+      return at->second.first + (cap > kNarrow ? at->second.second : 0.0);
     };
     const StepCosts costs = measuredTable(kClasses, mostRows, rising, [&](uint32_t laneCount, const StepCosts::Point &p) {
       return cost(laneCount, p.last, p.cap);
     });
     const StepCosts::Choice got = costs.choose(spansOf(curves));
-    const uint32_t most = std::min(lanes * kBlock, mostRows), narrow = std::min(lanes * kNarrow, most);
+    const uint32_t laneWideCap = StepCosts::maxLaneCap(lanes);
+    const uint32_t most = std::min({lanes * laneWideCap, mostRows, StepCosts::kMaxBatchVerifyRows}),
+                   narrow = std::min(lanes * kNarrow, most);
     std::vector<uint32_t> starts(std::begin(kClasses), std::end(kClasses));
     starts.push_back(narrow + 1);
     std::ranges::sort(starts);
@@ -518,10 +517,12 @@ void choiceOverTheTable() {
     // The pooled chances, largest first, and the lanes' rows of each T.
     std::vector<std::pair<float, uint32_t>> pooled;
     for (uint32_t lane = 0; lane < lanes; ++lane)
-      for (const float chance : curves[lane]) pooled.push_back({chance, lane});
+      for (size_t i = 0; i < std::min<size_t>(curves[lane].size(), laneWideCap - 1); ++i)
+        pooled.push_back({curves[lane][i], lane});
     std::ranges::sort(pooled, std::greater<>());
-    const std::vector<double> assigned = bestAssignments(curves, kBlock);
-    const double wider = std::max(cost(lanes, narrow, kBlock) - cost(lanes, narrow, kNarrow), 0.0);
+    const std::vector<double> assigned = bestAssignments(curves, laneWideCap);
+    const double wider =
+        laneWideCap > kNarrow ? std::max(cost(lanes, narrow, laneWideCap) - cost(lanes, narrow, kNarrow), 0.0) : 0.0;
     double best = 0.0;
     std::vector<uint32_t> held(lanes, 1);
     std::map<uint32_t, std::pair<uint32_t, double>> steps;
@@ -531,9 +532,9 @@ void choiceOverTheTable() {
       const uint32_t last = lastOf(rows);
       if (last == lanes)
         continue;
-      const uint32_t cap = *std::ranges::max_element(held) > kNarrow ? kBlock : kNarrow;
+      const uint32_t cap = *std::ranges::max_element(held) > kNarrow ? laneWideCap : kNarrow;
       const double milliseconds =
-          classCost(rows, last > narrow ? kBlock : kNarrow) + (last <= narrow && cap == kBlock ? wider : 0.0);
+          classCost(rows, last > narrow ? laneWideCap : kNarrow) + (last <= narrow && cap > kNarrow ? wider : 0.0);
       steps[rows] = {cap, milliseconds};
       best = std::max(best, (lanes + assigned[rows - lanes]) / milliseconds);
     }
@@ -775,7 +776,7 @@ void unmeasuredAndBounds() {
     require(block.step.rows == std::min(8 * lanes, 32U) && block.step.laneCap == StepCosts::kNarrowCap &&
                 block.milliseconds == 0.0,
             "an unmeasured table did not take a draft's block a lane at " + std::to_string(lanes) + " lanes");
-    require(unmeasured.choose(spansOf(three)).step.rows == 4 * lanes,
+    require(unmeasured.choose(spansOf(three)).step.rows == std::min(4 * lanes, 32U),
             "an unmeasured table took rows the lanes' chances do not fill");
     require(unmeasured.choose(spansOf(none)).step.rows == lanes, "lanes of no chance took more than their anchors");
     for (const StepCosts::Point &point : unmeasured.points(lanes))
@@ -969,8 +970,13 @@ void costLineChoosesItsSteps() {
     // Before a sample, at the seed's floor: certain chances take a draft's
     // block a lane, and chances of 0.05 or none a draft's block of rows.
     const auto seedFloor = static_cast<float>(costs.floor(lanes, false));
+    const uint32_t anchorRows = [&] {
+      const uint32_t minRows = std::max(lanes, kNarrow);
+      const auto next = std::ranges::upper_bound(kStreamedClasses, minRows);
+      return next != std::end(kStreamedClasses) ? std::min(block.rows, *next - 1) : block.rows;
+    }();
     for (const auto &[chances, rows] :
-         {std::pair{curves(1.0F), block.rows}, std::pair{curves(0.05F), kNarrow}, std::pair{none, kNarrow}}) {
+         {std::pair{curves(1.0F), block.rows}, std::pair{curves(0.05F), anchorRows}, std::pair{none, anchorRows}}) {
       const StepCosts::Choice first = costs.choose(spansOf(chances), holds, false);
       require(first.step.lanes == lanes && first.step.rows == rows && first.step.laneCap == kNarrow &&
                   first.floor == seedFloor && seedFloor > 0.05F && first.expected == 0.0 && first.milliseconds == 0.0,
@@ -987,7 +993,7 @@ void costLineChoosesItsSteps() {
     for (uint32_t cycle = 0; cycle < 30; ++cycle)
       cycleOf(lanes + cycle % (lanes * (kNarrow - 1) + 1));
     const float floor = costs.choose(spansOf(none), holds, false).floor;
-    require(floor > 0.0F && floor < 0.05F && std::fabs(floor - samples.floor(lanes)) <= 1e-6 * samples.floor(lanes),
+    require(floor > 0.0F && floor < 0.1F && std::fabs(floor - samples.floor(lanes)) <= 1e-6 * samples.floor(lanes),
             label + "the step's floor is not its line's");
     // A draft's block of rows where no chance reaches the floor. Past it,
     // among lanes that hold a verify block's rows, a chance at the floor
@@ -995,10 +1001,10 @@ void costLineChoosesItsSteps() {
     // chances that with the anchors make a draft's block of rows, and one
     // more in another lane.
     const float under = std::nextafter(floor, 0.0F);
-    require(costs.choose(spansOf(none), holds, false).step.rows == kNarrow &&
-                costs.choose(spansOf(curves(under)), holds, false).step.rows == kNarrow,
-            label + "chances under the floor did not leave the step a draft's block of rows in all");
-    if (lanes > 1) {
+    require(costs.choose(spansOf(none), holds, false).step.rows == anchorRows &&
+                costs.choose(spansOf(curves(under)), holds, false).step.rows == anchorRows,
+            label + "chances under the floor did not leave the step at the anchor class");
+    if (lanes > 1 && lanes <= kNarrow) {
       const std::vector<uint32_t> full(lanes, StepCosts::kWideCap);
       std::vector<std::vector<float>> edge(lanes);
       edge.front().assign(kNarrow - lanes, 1.0F);

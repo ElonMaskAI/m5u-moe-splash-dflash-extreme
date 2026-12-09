@@ -166,8 +166,8 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
 std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
                                                        std::optional<std::pair<MoeShape, uint32_t>> moe,
                                                        DecodeRowKernels kernels, uint32_t lanes) const {
-  if (mostRows > SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS)
-    throw std::invalid_argument("a decode step holds at most a verify block of each of the most lanes");
+  if (mostRows > SPLASH_MAXIMUM_STEP_ROWS)
+    throw std::invalid_argument("a decode step holds at most the maximum step rows");
   if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH)
     throw std::invalid_argument("a decode step takes one to the most lanes");
   const FloatTileCalibration &floats = calibration().floatTile;
@@ -262,8 +262,10 @@ uint64_t ExecutionPlans::gateUpWorkspace(ProjectionShape shape, uint32_t maximum
   uint32_t storage = 0;
   for (uint32_t rows = 1; rows <= maximumRows; ++rows) {
     const LinearEpilogue epilogue = rows <= kMaximumDecodeTileRows ? LinearEpilogue::GateUp : LinearEpilogue::UpWithGate;
-    storage = std::max({storage, stagedStorageRows(rows, true),
-                        decodeLinear_.plan({{shape.outputSize, shape.inputSize}, rows, epilogue}).storageRows()});
+    const LinearWorkload workload{{shape.outputSize, shape.inputSize}, rows, epilogue};
+    storage = std::max({storage, stagedStorageRows(rows, true), stagedStorageRows(rows, false, true),
+                        matrixStorageRows(rows), decodeLinear_.plan(workload).storageRows(),
+                        draftLinear_.plan(workload).storageRows()});
   }
   return uint64_t{storage} * shape.outputSize * 2;
 }

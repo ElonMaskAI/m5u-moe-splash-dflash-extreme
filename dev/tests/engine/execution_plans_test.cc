@@ -31,8 +31,8 @@ constexpr std::array draftShapes{
     DraftAttentionShape{5120, 1280, 6144, 4096, 32, 8, 128},
     DraftAttentionShape{2048, 512, 6144, 4096, 32, 8, 128}};
 constexpr MoeShape routedShape{2048, 256, 8, 512};
-// A decode step's most rows: the most lanes of a verify block's most.
-constexpr uint32_t kStepRows = SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS;
+// A decode step's most rows: capped at SPLASH_MAXIMUM_STEP_ROWS (128).
+constexpr uint32_t kStepRows = SPLASH_MAXIMUM_STEP_ROWS;
 // A MoE target of F32 routers.
 constexpr uint32_t kRouterFormat = QuantizedSegment::kFloat32;
 constexpr std::array moeShapes{
@@ -552,12 +552,20 @@ void draftGateUpScratch() {
         const Projection up = planes(matrix);
         for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
           const uint64_t bound = plans.gateUpWorkspace(gateUp(matrix), lanes * SPLASH_DRAFT_QUERY_ROWS);
-          // No more than the staged tile of the lanes' rows, 16 at the fewest.
-          require(bound == uint64_t{stagedStorageRows(lanes * SPLASH_DRAFT_QUERY_ROWS, true)} * matrix.outputSize * 2,
+          const uint32_t maxRows = lanes * SPLASH_DRAFT_QUERY_ROWS;
+          const uint32_t minExpectedRows =
+              std::max({stagedStorageRows(maxRows, true), stagedStorageRows(maxRows, false, true),
+                        matrixStorageRows(maxRows)});
+          // Holds at least the staged/matrix rows of the draft's lanes (and
+          // prefill tile rounding past kMaximumDecodeTileRows).
+          require(bound >= uint64_t{minExpectedRows} * matrix.outputSize * 2 &&
+                      (maxRows > kMaximumDecodeTileRows || bound == uint64_t{minExpectedRows} * matrix.outputSize * 2),
                   "the gate/up workspace is not the staged tile's rows of a draft's lanes");
           for (uint32_t step = 1; step <= lanes; ++step) {
             const uint32_t rows = step * SPLASH_DRAFT_QUERY_ROWS;
-            const LinearPlan pair = plans.draftLinear().plan(up, rows, LinearEpilogue::GateUp, &up);
+            const LinearPlan pair = rows <= kMaximumDecodeTileRows
+                                        ? plans.draftLinear().plan(up, rows, LinearEpilogue::GateUp, &up)
+                                        : plans.draftLinear().plan(up, rows, LinearEpilogue::UpWithGate);
             require(bound >= pair.gateScratchBytes(),
                     "the gate/up workspace is below a draft's pair on its formats' tile");
             tallerTile |= pair.gateScratchBytes() && pair.storageRows() > rows;

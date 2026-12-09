@@ -345,12 +345,22 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
         {buffers.normalized, buffers.dynamic, weights.mlpConvolution,
          buffers.residual, buffers.convolved},
         attentionPlan, ops::DraftConvolutionStage::Prepare);
-    linear.add(graph,
-               {.input = buffers.convolved, .output = buffers.intermediate, .gateScratch = buffers.gateScratch,
-                .scratch = scratch},
-               weights.upProjection,
-               linear.plan(weights.upProjection, rows, ops::LinearEpilogue::GateUp, &weights.gateProjection),
-               &weights.gateProjection);
+    if (rows <= ops::kMaximumDecodeTileRows) {
+      linear.add(graph,
+                 {.input = buffers.convolved, .output = buffers.intermediate, .gateScratch = buffers.gateScratch,
+                  .scratch = scratch},
+                 weights.upProjection,
+                 linear.plan(weights.upProjection, rows, ops::LinearEpilogue::GateUp, &weights.gateProjection),
+                 &weights.gateProjection);
+    } else {
+      const ops::PreparedInput gatePrepared = linear.add(
+          graph, {.input = buffers.convolved, .output = buffers.gateScratch, .scratch = scratch},
+          weights.gateProjection, linear.plan(weights.gateProjection, rows, ops::LinearEpilogue::None));
+      linear.add(graph,
+                 {.input = buffers.convolved, .output = buffers.intermediate, .gateScratch = buffers.gateScratch,
+                  .scratch = scratch, .prepared = gatePrepared},
+                 weights.upProjection, linear.plan(weights.upProjection, rows, ops::LinearEpilogue::UpWithGate));
+    }
     linear.add(graph, {.input = buffers.intermediate, .output = buffers.projected, .scratch = scratch},
                weights.downProjection, linear.plan(weights.downProjection, rows));
     ops::DraftAttention::addConvolution(

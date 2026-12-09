@@ -325,16 +325,34 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
         (budget.dynamicBudgetBytes -
          uint64_t{kvPool.runwayPages()} * budget.kvPageBytes) /
             budget.laneStateBytes));
+    bool memoryLimited = false;
     for (uint32_t width = 1; width <= budget.maximumBatchWidth; ++width) {
       WarmupStepStatus &status = report.warmup.decodeBatches[width - 1];
-      if (width > affordableWidth ||
-          (width > 1 && report.warmup.decodeBatches[width - 2] ==
-                            WarmupStepStatus::MemoryLimited)) {
+      const bool gpuWarmup = (width & (width - 1)) == 0 || width == budget.maximumBatchWidth;
+      if (!gpuWarmup) {
+        // Non-power-of-2 intermediate widths prepare their decode pipelines
+        // without running a full GPU warmup step, keeping startup warmup fast
+        // as batch width scales up to 16 lanes.
+        try {
+          static_cast<void>(modelRuntime.prepareDecodeBatch(width));
+        } catch (const std::exception &error) {
+          logWarning("The decode pipelines of ", width, " lanes were not created at the start: ", error.what());
+        }
+        status = (width > affordableWidth || memoryLimited)
+                     ? WarmupStepStatus::MemoryLimited
+                     : WarmupStepStatus::Complete;
+        ended();
+        continue;
+      }
+      if (width > affordableWidth || memoryLimited) {
         status = WarmupStepStatus::MemoryLimited;
+        memoryLimited = true;
         ended();
       } else {
         run(RuntimeBootstrapStage::DecodeWarmup, status,
             [&] { return modelRuntime.warmupDecodeBatch(width); }, width > 1);
+        if (status == WarmupStepStatus::MemoryLimited)
+          memoryLimited = true;
       }
       // The engine still admits a width memory kept from its warmup, whose
       // first cycle would create its kernels while its requests waited (a

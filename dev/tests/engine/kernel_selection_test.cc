@@ -447,7 +447,7 @@ void projections(Golden &golden, const std::string &name, const ExecutionPlans &
       for (uint32_t lanes = SPLASH_DEFAULT_LANES + 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
         for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
           step.add(planned("lanes " + std::to_string(lanes),
-                           {{c.n, c.k}, lanes * SPLASH_TARGET_VERIFY_ROWS, epilogue}, plans.decodeLinear()));
+                           {{c.n, c.k}, model::ExecutionLimits::stepRows(lanes), epilogue}, plans.decodeLinear()));
       // The decode tiles' plans past a decode step of four lanes of 8, up to their 64 rows.
       for (const uint32_t rows : kWideDecodeRows)
         for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::GateUp})
@@ -834,7 +834,10 @@ void moePlans(Golden &golden, const std::string &name, const ExecutionPlans &pla
       Group &step = golden.group(name, "moe-decode-step", f);
       for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
         step.add(set.name + " lanes " + std::to_string(lanes) + ": " +
-                 attempt([&] { return describe(plans.moe(shape, routerFormat, lanes * 16, StepKind::Decode)); }));
+                 attempt([&] {
+                   return describe(plans.moe(shape, routerFormat, model::ExecutionLimits::stepRows(lanes),
+                                             StepKind::Decode));
+                 }));
       for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; rows += rows < 128 ? 1 : 16)
         prefill.add(set.name + " rows " + std::to_string(rows) + ": " +
                     attempt([&] { return describe(plans.moe(shape, routerFormat, rows, StepKind::Prefill)); }));
@@ -1458,7 +1461,7 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
 // runway its start measures them on. Adds each class that holds a change,
 // and each start whose runway does not hold them, to `misses`.
 void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std::vector<std::string> &misses) {
-  constexpr uint32_t most = SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS;
+  constexpr uint32_t most = SPLASH_MAXIMUM_STEP_ROWS;
   const auto check = [&](const std::string &what, std::span<const uint32_t> classes, const auto &select) {
     for (size_t i = 0; i < classes.size(); ++i) {
       const uint32_t last = i + 1 < classes.size() ? classes[i + 1] - 1 : most;

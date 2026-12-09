@@ -2246,13 +2246,16 @@ struct Runtime::Impl {
   // them, every kernel a step of any rows and cap within mostStepRows runs,
   // so that no cycle --verify-rows auto chooses creates one while serving.
   [[nodiscard]] std::vector<ops::StepRows> preparedSteps(uint32_t lanes) const {
-    const uint32_t most = std::min(mostStepRows, lanes * kDecodeRows);
+    const uint32_t laneWideCap = StepCosts::maxLaneCap(lanes);
+    const uint32_t most = std::min({mostStepRows, lanes * laneWideCap, ExecutionLimits::maximumStepRows});
     std::vector<ops::StepRows> steps;
     for (uint32_t rows = lanes; rows <= most; ++rows)
-      if (rows == most || rows == lanes * kDraftRows || std::ranges::binary_search(stepClasses[lanes - 1], rows + 1))
-        for (const uint32_t cap : {kDraftRows, kDecodeRows})
-          if (rows <= lanes * cap)
-            steps.push_back({lanes, rows, cap});
+      if (rows == most || rows == lanes * kDraftRows || std::ranges::binary_search(stepClasses[lanes - 1], rows + 1)) {
+        if (rows <= lanes * kDraftRows)
+          steps.push_back({lanes, rows, kDraftRows});
+        if (laneWideCap > kDraftRows && rows <= lanes * laneWideCap)
+          steps.push_back({lanes, rows, laneWideCap});
+      }
     return steps;
   }
 

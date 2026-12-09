@@ -85,8 +85,8 @@ struct MessageGateBuffers final {
 };
 
 struct MessageGate final {
-  // The most rows the fused gates take: a decode step's at the widest batch.
-  static constexpr uint32_t kFusedRows = SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS;
+  // The most rows the fused gates take: a decode step's maximum packed rows.
+  static constexpr uint32_t kFusedRows = SPLASH_MAXIMUM_STEP_ROWS;
   // The most gates a call takes: a layer's q, k and v inputs'.
   static constexpr uint32_t kMaximumGates = MESSAGE_GATE_MAXIMUM_GATES;
   // The counters of the fused gates of the most gates and rows, one a group

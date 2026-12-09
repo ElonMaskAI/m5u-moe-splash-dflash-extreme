@@ -742,7 +742,19 @@ struct ExecutionLimits final {
   // unit's plan stores fewer than 16 rows (one or two rows on the column
   // tile, three to eight split: a lone lane's short step, a head's short last
   // pass), which keeps bf16 activations.
-  [[nodiscard]] static constexpr uint32_t stepRows(uint32_t lanes) noexcept { return lanes * targetVerifyRows; }
+  // The most rows of a single decode step, decoupled from
+  // maximumBatchWidth * targetVerifyRows so wide batches (9..16 lanes) stay
+  // within the 128-row staged decode tiles and arenas.
+  static constexpr uint32_t maximumStepRows = SPLASH_MAXIMUM_STEP_ROWS;
+  [[nodiscard]] static constexpr uint32_t stepRows(uint32_t lanes) noexcept {
+    return std::min(lanes * targetVerifyRows, maximumStepRows);
+  }
+  // Dynamic per-lane verify row cap so sum(verifyRows) <= maxBatchVerifyRows
+  // (16 rows/lane for 1..8 lanes, scaling down to 8 rows/lane at 16 lanes).
+  [[nodiscard]] static constexpr uint32_t
+  maxVerifyRowsPerLane(uint32_t lanes, uint32_t maxBatchVerifyRows = maximumStepRows) noexcept {
+    return std::min(targetVerifyRows, maxBatchVerifyRows / std::max(lanes, 1u));
+  }
   static constexpr uint32_t draftQueryRows = SPLASH_DRAFT_QUERY_ROWS;
   static constexpr uint32_t draftProposalTokens = SPLASH_DRAFT_PROPOSAL_TOKENS;
   // The most rows of a lane's verify block, which every target kernel takes.

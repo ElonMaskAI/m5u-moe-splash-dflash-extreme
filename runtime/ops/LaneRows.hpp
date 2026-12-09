@@ -62,7 +62,8 @@ struct StepRows final {
 inline void requireStepRows(const StepRows &step) {
   if (!step.lanes || step.lanes > SPLASH_MAXIMUM_BATCH_WIDTH || !step.laneCap ||
       step.laneCap > SPLASH_TARGET_VERIFY_ROWS || step.rows < step.lanes ||
-      step.rows > uint64_t{step.lanes} * step.laneCap)
+      step.rows > uint64_t{step.lanes} * step.laneCap ||
+      step.rows > SPLASH_MAXIMUM_STEP_ROWS)
     throw std::invalid_argument("invalid decode step rows");
 }
 
