@@ -308,7 +308,26 @@ NSString *checkedNSString(std::string_view value, std::string_view field) {
     return result;
 }
 
-id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string &metallibPath) {
+struct LoadedLibrary {
+    __strong id<MTLLibrary> single = nil;
+    std::vector<__strong id<MTLLibrary>> bundleLibs;
+    std::unordered_map<std::string, __strong id<MTLLibrary>> byFunction;
+
+    [[nodiscard]] id<MTLLibrary> libraryFor(std::string_view name) const {
+        if (single) return single;
+        auto it = byFunction.find(std::string(name));
+        return it == byFunction.end() ? nil : it->second;
+    }
+
+    [[nodiscard]] bool hasFunction(std::string_view name) const {
+        if (single) {
+            return [single.functionNames containsObject:checkedNSString(name, "function name")];
+        }
+        return byFunction.find(std::string(name)) != byFunction.end();
+    }
+};
+
+LoadedLibrary loadLibrary(id<MTLDevice> device, const std::string &metallibPath) {
     NSString *path = checkedNSString(metallibPath, "metallib path");
     NSError *error = nil;
     NSData *fileData = [NSData dataWithContentsOfFile:path
@@ -318,6 +337,76 @@ id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string &metallibPath
         throw MetalBackendError(
             "unable to read metallib " + metallibPath + ": " +
             errorDescription(error));
+    }
+    constexpr std::string_view kBundleMagic = "SPLASH_MSL_BUNDLE_V1\n";
+    if (fileData.length >= kBundleMagic.size() &&
+        std::memcmp(fileData.bytes, kBundleMagic.data(), kBundleMagic.size()) == 0) {
+        const auto *bytes = static_cast<const uint8_t *>(fileData.bytes);
+        size_t pos = kBundleMagic.size();
+        if (pos + 4 > fileData.length) {
+            throw MetalBackendError("truncated MSL bundle header: " + metallibPath);
+        }
+        uint32_t count = 0;
+        std::memcpy(&count, bytes + pos, sizeof(count));
+        pos += 4;
+        struct Entry {
+            std::string name;
+            std::string source;
+        };
+        std::vector<Entry> entries;
+        entries.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (pos + 8 > fileData.length) {
+                throw MetalBackendError("truncated MSL bundle entry: " + metallibPath);
+            }
+            uint32_t nlen = 0;
+            uint32_t slen = 0;
+            std::memcpy(&nlen, bytes + pos, sizeof(nlen));
+            std::memcpy(&slen, bytes + pos + 4, sizeof(slen));
+            pos += 8;
+            if (pos + nlen + slen > fileData.length) {
+                throw MetalBackendError("truncated MSL bundle payload: " + metallibPath);
+            }
+            Entry e;
+            e.name.assign(reinterpret_cast<const char *>(bytes + pos), nlen);
+            pos += nlen;
+            e.source.assign(reinterpret_cast<const char *>(bytes + pos), slen);
+            pos += slen;
+            entries.push_back(std::move(e));
+        }
+        LoadedLibrary out;
+        out.bundleLibs.resize(entries.size(), nil);
+        std::vector<std::string> errors(entries.size());
+        auto *libsData = out.bundleLibs.data();
+        auto *errsData = errors.data();
+        const auto *entriesData = entries.data();
+        dispatch_apply(entries.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                       ^(size_t idx) {
+                           @autoreleasepool {
+                               MTLCompileOptions *opts = [MTLCompileOptions new];
+                               opts.languageVersion = MTLLanguageVersion4_0;
+                               NSString *src = [[NSString alloc] initWithBytes:entriesData[idx].source.data()
+                                                                        length:entriesData[idx].source.size()
+                                                                      encoding:NSUTF8StringEncoding];
+                               NSError *compileErr = nil;
+                               id<MTLLibrary> lib = [device newLibraryWithSource:src
+                                                                         options:opts
+                                                                           error:&compileErr];
+                               if (!lib) {
+                                   errsData[idx] = "unable to compile Metal source " + entriesData[idx].name + ": " +
+                                                   errorDescription(compileErr);
+                               } else {
+                                   libsData[idx] = lib;
+                               }
+                           }
+                       });
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (!errors[i].empty()) throw MetalBackendError(errors[i]);
+            for (NSString *fn in out.bundleLibs[i].functionNames) {
+                out.byFunction[fn.UTF8String] = out.bundleLibs[i];
+            }
+        }
+        return out;
     }
     // The library keeps the bytes read here, whatever later replaces the
     // path; the dispatch data retains them rather than copying them.
@@ -330,7 +419,9 @@ id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string &metallibPath
             "unable to load metallib " + metallibPath + ": " +
             errorDescription(error));
     }
-    return library;
+    LoadedLibrary out;
+    out.single = library;
+    return out;
 }
 
 // The pipeline of function `name` of `source` at these function constants,
@@ -338,9 +429,13 @@ id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string &metallibPath
 // BackendInstrumentation::stageExpertTiles) kMoeStagedOnly true where the
 // function declares it. It touches no backend state, and Metal's device and
 // library are thread-safe, so any thread may create one.
-id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> source,
+id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, const LoadedLibrary &loaded,
                                            std::string_view name, std::span<const uint32_t> constants,
                                            [[maybe_unused]] bool stagedExpertTiles) {
+    id<MTLLibrary> source = loaded.libraryFor(name);
+    if (!source) {
+        throw MetalBackendError("missing Metal function: " + std::string(name));
+    }
     NSString *key = checkedNSString(name, "pipeline name");
     NSError *error = nil;
     id<MTLFunction> function = nil;
@@ -1367,7 +1462,7 @@ struct MetalBackend::Impl {
     __strong MTLSharedEventListener *eventListener = nil;
     // Allocations hold it weakly: they may outlive the backend.
     std::shared_ptr<Residency> residency;
-    __strong id<MTLLibrary> library = nil;
+    LoadedLibrary library;
     // Looked up for every dispatch when its command is prepared, which the
     // GPU may be waiting for; a hit allocates nothing. Used only by the
     // submitting thread.
@@ -1532,7 +1627,7 @@ struct MetalBackend::Impl {
 
     // A pipeline the backend dispatches itself, of no function constants and
     // outside the cache.
-    id<MTLComputePipelineState> newPipeline(id<MTLLibrary> source, std::string_view name) {
+    id<MTLComputePipelineState> newPipeline(const LoadedLibrary &source, std::string_view name) {
         const auto started = AwakeClock::now();
         id<MTLComputePipelineState> result = createPipeline(device, source, name, {}, false);
         noteCreated(name, {}, millisecondsSince(started));
@@ -2821,7 +2916,7 @@ void BackendInstrumentation::stageExpertTiles(MetalBackend &backend) {
 }
 
 bool BackendInstrumentation::hasFunction(const MetalBackend &backend, std::string_view name) {
-    return [backend.impl_->library.functionNames containsObject:checkedNSString(name, "function name")];
+    return backend.impl_->library.hasFunction(name);
 }
 
 uint64_t BackendInstrumentation::lastCommandBuffers(const MetalBackend &backend) {

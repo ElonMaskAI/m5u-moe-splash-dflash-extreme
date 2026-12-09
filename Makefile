@@ -1,7 +1,13 @@
 XCRUN := xcrun
 CXX := $(XCRUN) -sdk macosx clang++
+HAS_METAL_TOOLCHAIN := $(shell $(XCRUN) -sdk macosx -f metal >/dev/null 2>&1 && echo 1 || echo 0)
+ifeq ($(HAS_METAL_TOOLCHAIN),1)
 METAL := $(XCRUN) -sdk macosx metal
 METALLIB := $(XCRUN) -sdk macosx metallib
+else
+METAL := python3 dev/tools/metal_shim.py compile
+METALLIB := python3 dev/tools/metal_shim.py link
+endif
 AR := $(XCRUN) -sdk macosx ar
 SYSTEM_NAME := $(shell uname -s)
 SYSTEM_ARCH := $(shell uname -m)
