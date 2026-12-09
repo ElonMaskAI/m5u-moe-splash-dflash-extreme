@@ -1529,12 +1529,17 @@ class MultiplexedRuntime:
             return
 
         def complete(completed) -> None:
+            masks = None
             try:
                 if call.end_requested or call.done:
+                    if not completed.cancelled() and completed.exception() is None:
+                        result = completed.result()
+                        if isinstance(result, tuple) and result:
+                            masks = result[0]
                     return
                 masks, forced = completed.result()
                 expected = 4 * event.words_per_mask * event.mask_rows
-                if not isinstance(masks, bytes):
+                if not isinstance(masks, (bytes, bytearray, memoryview)):
                     raise ValueError(
                         f"mask provider returned {type(masks).__name__}; "
                         f"expected {expected} bytes"
@@ -1548,6 +1553,9 @@ class MultiplexedRuntime:
                     call.request_id, event.mask_request_id, masks, forced
                 )
                 encoded = wire.serialize_message(response)
+                if isinstance(masks, memoryview):
+                    masks.release()
+                    masks = None
                 if call.end_requested or call.done:
                     return
                 self._write_bytes(encoded, call.generation, call=call)
@@ -1561,6 +1569,8 @@ class MultiplexedRuntime:
                     failure = MaskComputationFailed(f"mask computation failed: {error}")
                 self._mask_failed(call, failure)
             finally:
+                if isinstance(masks, memoryview):
+                    masks.release()
                 self._mask_slots.release()
 
         future.add_done_callback(complete)

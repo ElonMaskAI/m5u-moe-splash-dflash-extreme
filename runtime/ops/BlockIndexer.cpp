@@ -13,9 +13,6 @@
 
 namespace splash::ops {
 
-// The kernels bind each lane's buffers, eight (metal/kernels/common/lane_bindings.h).
-static_assert(SPLASH_MAXIMUM_BATCH_WIDTH == 8, "the lane bindings name eight lanes");
-
 namespace {
 
 constexpr uint64_t kKeyBytes = BLOCK_INDEXER_DIMENSION * sizeof(uint16_t);
@@ -165,12 +162,11 @@ void BlockIndexer::addTreePool(metal::CommandGraph &graph, const IndexerBlocks &
   }
   requireBytes(blocks.keys, uint64_t{rows.rows} * kKeyBytes, "indexer keys");
   requireBytes(blockKeys, uint64_t{rows.rows} * kKeyBytes, "indexer block keys");
-  const auto pending = laneBindings(blocks.pending);
   graph.add("block_indexer_pool_tree",
-            {blocks.records, blocks.keys, rows.tree, rows.laneRows, pending[0], pending[1], pending[2], pending[3],
-             pending[4], pending[5], pending[6], pending[7], keyNorm.buffer, std::move(inverseFrequencies),
+            {blocks.records, blocks.keys, rows.tree, rows.laneRows, keyNorm.buffer, std::move(inverseFrequencies),
              std::move(blockKeys)},
             params, {rows.laneCap, params.lanes, 1}, {BLOCK_INDEXER_DIMENSION, 1, 1});
+  graph.addresses(laneAddressTable(blocks.pending), /*writes=*/false);
 }
 
 namespace {
@@ -197,15 +193,14 @@ void BlockIndexer::addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer 
                "indexer queries");
   requireBytes(blockKeys, uint64_t{rows.rows} * kKeyBytes, "indexer block keys");
   requireBytes(scores, uint64_t{rows.rows} * rows.scoreStride * sizeof(float), "indexer score");
-  const auto tables = laneBindings(rows.index.tables);
   // The history's tiles, then each row of tiles' last, the step's own blocks.
   graph.add("block_indexer_score_tree",
-            {std::move(queries), std::move(blockKeys), rows.tree, rows.laneRows,
-             tables[0], tables[1], tables[2], tables[3], tables[4], tables[5], tables[6], tables[7], scores},
+            {std::move(queries), std::move(blockKeys), rows.tree, rows.laneRows, scores},
             params,
             {(history + BLOCK_INDEXER_SCORE_BLOCKS - 1) / BLOCK_INDEXER_SCORE_BLOCKS + 1,
              (rows.laneCap + BLOCK_INDEXER_SCORE_ROWS - 1) / BLOCK_INDEXER_SCORE_ROWS, params.lanes},
             {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
+  graph.addresses(laneAddressTable(rows.index.tables), /*writes=*/false);
   addTreeRank(graph, std::move(scores), std::move(mask), std::move(rowMasks), rows, std::move(selectScratch));
 }
 
@@ -280,18 +275,14 @@ void addPathCommit(metal::CommandGraph &graph, const IndexerCommit &commit, uint
                                   .fold_rows = foldRows,
                                   .first_position = {}};
   std::ranges::copy(commit.anchors, std::begin(params.first_position));
-  const auto in = laneBindings(commit.pendingIn), out = laneBindings(commit.pendingOut);
-  // A fold binds the keys in place of the index tables, of which it reads
+  // A fold passes the keys in place of the index tables, of which it reads
   // nothing.
-  const auto tables = laneBindings(foldRows ? std::span(&commit.keys, 1) : commit.indexTables);
-  static_assert(4 + 3 * SPLASH_MAXIMUM_BATCH_WIDTH <= metal::kInlineBufferBindings,
-                "block indexer commit bindings outgrow the inline binding capacity");
   graph.add("block_indexer_commit",
-            {commit.keys, commit.blockKeys, commit.paths, commit.laneRows,
-             in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7],
-             out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7],
-             tables[0], tables[1], tables[2], tables[3], tables[4], tables[5], tables[6], tables[7]},
+            {commit.keys, commit.blockKeys, commit.paths, commit.laneRows},
             params, {commit.layers, lanes, 1}, {BLOCK_INDEXER_DIMENSION, 1, 1});
+  graph.addresses(laneAddressTable(commit.pendingIn, commit.pendingOut,
+                                   foldRows ? std::span(&commit.keys, 1) : commit.indexTables),
+                  /*writes=*/true);
 }
 
 } // namespace

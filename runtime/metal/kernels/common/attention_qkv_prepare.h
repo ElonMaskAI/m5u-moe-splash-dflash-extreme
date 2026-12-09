@@ -20,7 +20,7 @@
 // With no pairs (NoPE) the head is kept as normalized, and no table is read.
 // A query head is staged at the sequence's staging rows for the attention; a
 // K head's key and its V head's value go to the row's page slot through the
-// sequence's page table (`page_table`, its binding, SPLASH_LANE_BINDING), as
+// sequence's page table (`page_table`, from splash_lane_const_ptr), as
 // the layer's pages store them (splash_store_kv_slot), before any tile of
 // the attention reads them.
 template <uint QHeads, uint KHeads, uint HeadDim, uint RotaryPairs, bool Gated, class W, typename CacheElement,

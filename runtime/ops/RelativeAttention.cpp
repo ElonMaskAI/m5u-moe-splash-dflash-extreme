@@ -252,14 +252,12 @@ void RelativeAttention::addProjection(metal::CommandGraph &graph, const Relative
   requireBytes(weights.relativeScale, uint64_t{kQueryHeads} * kStates * sizeof(float), "attention relative scale");
   requireStaging(staging, command, command.last.chunk_tokens);
   for (size_t s = 0; s < sequences.size(); ++s) requirePageTable(pageTables[s], sequences[s]);
-  std::vector<metal::MetalBuffer> bindings{layerRows.projection, layerRows.keys,  layerRows.values,
-                                           weights.queryScale,   weights.relativeScale, staging.queries,
-                                           staging.states,       staging.sinks};
-  const auto tables = laneBindings(pageTables);
-  bindings.insert(bindings.end(), tables.begin(), tables.end());
   // Without tree rows the prepare binds another buffer of the dispatch for
   // them, of which it reads nothing.
-  bindings.insert(bindings.end(), {rows.tree ? rows.tree : layerRows.projection, rows.layout});
+  std::vector<metal::MetalBuffer> bindings{layerRows.projection, layerRows.keys,  layerRows.values,
+                                           weights.queryScale,   weights.relativeScale, staging.queries,
+                                           staging.states,       staging.sinks,
+                                           rows.tree ? rows.tree : layerRows.projection, rows.layout};
   kv::AttentionParams params{.sequences = static_cast<uint32_t>(sequences.size()),
                              .first_sequence = 0,
                              .rows = rows.rows,
@@ -277,6 +275,7 @@ void RelativeAttention::addProjection(metal::CommandGraph &graph, const Relative
             {kQueryHeads + kKvHeads, (command.mostRows + SPLASH_TARGET_KV_BLOCK_TOKENS - 1) / SPLASH_TARGET_KV_BLOCK_TOKENS,
              sequences.size()},
             {256, 1, 1});
+  graph.addresses(laneAddressTable(pageTables), /*writes=*/true);
 }
 
 PreparedInput RelativeAttention::addAttention(metal::CommandGraph &graph, const RelativeAttentionPlan &plan,
@@ -358,10 +357,8 @@ PreparedInput RelativeAttention::addAttention(metal::CommandGraph &graph, const 
       slot += tiles * kKvHeads * sequence.splits;
       tables[d] = histories[s].pageTable;
     }
-    const auto bound = laneBindings(std::span(tables).first(dispatch.sequences));
     std::vector<metal::MetalBuffer> split{staging.queries, partials};
     if (!direct) split.push_back(statistics);
-    split.insert(split.end(), bound.begin(), bound.end());
     // Without tree rows a split binds another buffer of the dispatch for
     // them, of which it reads nothing.
     split.insert(split.end(), {rows.tree ? rows.tree : partials, rows.layout, staging.states, weights.bias});
@@ -372,9 +369,11 @@ PreparedInput RelativeAttention::addAttention(metal::CommandGraph &graph, const 
       if (table) throw std::invalid_argument("the direct relative attention writes no out-projection table");
       split.insert(split.end(), {output.packed, output.hidden, tableInput, tableSums, staging.sinks});
       graph.add(plan.directPipeline(), std::move(split), params, plan.directGroups(dispatch));
+      graph.addresses(laneAddressTable(std::span(tables).first(dispatch.sequences)), /*writes=*/false);
       return slot;
     }
     graph.add(plan.splitPipeline(), std::move(split), params, plan.splitGroups(dispatch));
+    graph.addresses(laneAddressTable(std::span(tables).first(dispatch.sequences)), /*writes=*/false);
     graph.add(reducePipeline,
               {partials, statistics, output.packed, output.hidden, tableInput, tableSums, rows.layout, staging.sinks},
               params, plan.reduceGroups(dispatch), {kHeadDimension, 1, 1});
@@ -460,18 +459,17 @@ PreparedInput RelativeAttention::addDecode(metal::CommandGraph &graph, const Rel
       slot += 2 * kv::attentionTiles(planned[s].rows) * kKvHeads * planned[s].splits;
       tables[d] = pageTables[s];
     }
-    const auto bound = laneBindings(std::span(tables).first(dispatch.sequences));
+    // Without tree rows the single pass binds another buffer of the dispatch
+    // for them, of which it reads nothing.
     std::vector<metal::MetalBuffer> bindings{layerRows.projection, layerRows.keys,       layerRows.values,
                                              weights.queryScale,   weights.relativeScale, weights.bias,
                                              workspace.partials,   workspace.statistics,  workspace.counters,
                                              output.hidden,        table ? output.scratch.input : output.hidden,
-                                             table ? output.scratch.sums : output.hidden};
-    bindings.insert(bindings.end(), bound.begin(), bound.end());
-    // Without tree rows the single pass binds another buffer of the dispatch
-    // for them, of which it reads nothing.
-    bindings.insert(bindings.end(), {rows.tree ? rows.tree : layerRows.projection, rows.layout});
+                                             table ? output.scratch.sums : output.hidden,
+                                             rows.tree ? rows.tree : layerRows.projection, rows.layout};
     graph.add(plan.decodePipeline() + tableSuffix(output.input), std::move(bindings), params,
               plan.splitGroups(dispatch));
+    graph.addresses(laneAddressTable(std::span(tables).first(dispatch.sequences)), /*writes=*/true);
   }
   return table ? PreparedInput{output.hidden, output.input} : PreparedInput{};
 }

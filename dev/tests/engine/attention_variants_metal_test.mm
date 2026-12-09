@@ -781,10 +781,9 @@ void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8
                                  .block_list = 0};
       metal::CommandGraph graph;
       // Without tree rows the split binds another buffer in their place.
-      std::vector<metal::MetalBuffer> split{staging.queries, partials, statistics};
-      split.insert(split.end(), data.tables.begin(), data.tables.end());
-      split.insert(split.end(), {partials, staging.layout});
-      graph.add(plan.splitPipeline(), std::move(split), params, {kKvHeads, data.lanes, splits});
+      graph.add(plan.splitPipeline(), {staging.queries, partials, statistics, partials, staging.layout}, params,
+                {kKvHeads, data.lanes, splits});
+      graph.addresses(ops::laneAddressTable(data.tables), /*writes=*/false);
       // The ungated plain reduce reads no packed row and writes no table, so
       // the output rows take those bindings too.
       graph.add(plan.reducePipeline(),
@@ -986,7 +985,10 @@ void checkProjection(metal::MetalBackend &backend, kv::Format format, bool rotat
                              (rotated ? "" : "_nope") + (float32 ? "_f32" : "");
   require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == kernel &&
               graph.dispatches()[0].threadsPerThreadgroup.x == kHeadDimension &&
-              graph.dispatches()[0].buffers.size() == (rotated ? 7U : 5U) + SPLASH_MAXIMUM_BATCH_WIDTH,
+              graph.dispatches()[0].buffers.size() == (rotated ? 7U : 5U) &&
+              graph.dispatches()[0].addresses.buffers &&
+              graph.dispatches()[0].addresses.buffers->size() == SPLASH_MAXIMUM_BATCH_WIDTH &&
+              graph.dispatches()[0].addresses.writes,
           "the projection runs another kernel or binds tables it does not read");
   // A row's stored element of a K/V tensor: a BF16 page's value, or an INT8
   // page's code times its row's scale, and the scale.

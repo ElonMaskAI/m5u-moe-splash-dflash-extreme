@@ -81,6 +81,8 @@ from .thinking import ThinkingCodec, ThinkingKeyError, load_thinking_key
 # --max-request-size) bytes, so two of the largest requests always fit.
 DEFAULT_REQUEST_BODY_BUDGET = 512 * 1024 * 1024
 HTTP_IO_TIMEOUT = 30.0
+HTTP_KEEPALIVE_TIMEOUT = 12.0
+HTTP_KEEPALIVE_MAX_REQUESTS = 100
 HTTP_UPLOAD_BYTES_PER_SECOND = 512 * 1024
 # Native events wake a waiting request at once; this only bounds how late a
 # client disconnect is noticed.
@@ -240,6 +242,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         self._unread_body = 0
         # The native job submitted last, which a failure cancels.
         self._submitted = None
+        self._requests_on_connection = 0
         self._last_sse_write = time.monotonic()
         # A UNIX socket's peer is a process on this Mac, whose end closes the
         # connection, and macOS refuses the TCP options on one.
@@ -284,6 +287,64 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 self._unread_body -= len(chunk)
         except OSError:
             pass
+
+    def handle_one_request(self):
+        # Reset per-request state so CORS origins, error guards, unread body
+        # counts, and submitted jobs never leak across keep-alive requests.
+        self.response_started = False
+        self._allow_origin = None
+        self._unread_body = 0
+        self._submitted = None
+        try:
+            if self._requests_on_connection > 0:
+                if not self.server.connections.mark_idle_keepalive(self.connection):
+                    self.close_connection = True
+                    return
+                self.connection.settimeout(HTTP_KEEPALIVE_TIMEOUT)
+                try:
+                    self.raw_requestline = self.rfile.readline(65537)
+                except (TimeoutError, OSError):
+                    self.close_connection = True
+                    return
+                if not self.raw_requestline:
+                    self.close_connection = True
+                    return
+                if not self.server.connections.resume_keepalive(self.connection):
+                    self.close_connection = True
+                    return
+                self.connection.settimeout(HTTP_IO_TIMEOUT)
+            else:
+                self.raw_requestline = self.rfile.readline(65537)
+                if not self.raw_requestline:
+                    self.close_connection = True
+                    return
+            self._requests_on_connection += 1
+            if len(self.raw_requestline) > 65536:
+                self.requestline = ""
+                self.request_version = ""
+                self.command = ""
+                self.close_connection = True
+                self.send_error(HTTPStatus.REQUEST_URI_TOO_LONG)
+                return
+            if not self.parse_request():
+                self.close_connection = True
+                return
+            mname = "do_" + self.command
+            if not hasattr(self, mname):
+                self.close_connection = True
+                self.send_error(
+                    HTTPStatus.NOT_IMPLEMENTED,
+                    f"Unsupported method ({self.command!r})",
+                )
+                return
+            method = getattr(self, mname)
+            method()
+            self.wfile.flush()
+            if self._unread_body:
+                self.close_connection = True
+        except TimeoutError:
+            self.close_connection = True
+            return
 
     def log_message(self, format, *args):
         pass
@@ -368,6 +429,28 @@ class FrontendHandler(BaseHTTPRequestHandler):
             )
         super().end_headers()
 
+    def _should_keep_alive(self, status: int) -> bool:
+        if self.request_version != "HTTP/1.1":
+            return False
+        if status >= 400:
+            return False
+        if self._unread_body != 0:
+            return False
+        if self.close_connection:
+            return False
+        if self._requests_on_connection >= HTTP_KEEPALIVE_MAX_REQUESTS:
+            return False
+        headers = getattr(self, "headers", None)
+        if headers is not None:
+            conn_values = (
+                headers.get_all("Connection", [])
+                if hasattr(headers, "get_all")
+                else [headers.get("Connection") or ""]
+            )
+            if any("close" in value.lower() for value in conn_values):
+                return False
+        return self.server.connections.can_keep_alive()
+
     def _send(self, status, data, content_type, retry_after=1):
         self.send_response(status)
         if status in RETRY_STATUSES:
@@ -376,7 +459,16 @@ class FrontendHandler(BaseHTTPRequestHandler):
             self.send_header("WWW-Authenticate", "Bearer")
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Connection", "close")
+        if self._should_keep_alive(status):
+            remaining = HTTP_KEEPALIVE_MAX_REQUESTS - self._requests_on_connection
+            self.send_header("Connection", "keep-alive")
+            self.send_header(
+                "Keep-Alive",
+                f"timeout={int(HTTP_KEEPALIVE_TIMEOUT)}, max={remaining}",
+            )
+        else:
+            self.send_header("Connection", "close")
+            self.close_connection = True
         route, _ = find_route(self.route)
         if route is not None and route.request_id_header is not None:
             self.send_header(route.request_id_header, f"req_{secrets.token_hex(12)}")
@@ -513,6 +605,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Max-Age", "600")
         self.send_header("Content-Length", "0")
         self.send_header("Connection", "close")
+        self.close_connection = True
         self.end_headers()
 
     def version_string(self):
@@ -788,10 +881,10 @@ class FrontendHandler(BaseHTTPRequestHandler):
         poller = select.poll()
         poller.register(self.connection, select.POLLIN)
         try:
-            # The body is already consumed and every response closes the
-            # connection. Drain unexpected trailing bytes so they cannot hide EOF.
+            # Peek without consuming so a pipelined or next keep-alive
+            # request's bytes stay intact in the kernel receive buffer.
             return bool(poller.poll(0)) and not self.connection.recv(
-                65536, socket.MSG_DONTWAIT
+                1, socket.MSG_PEEK | socket.MSG_DONTWAIT
             )
         except BlockingIOError:
             return False
@@ -940,6 +1033,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "close")
+        self.close_connection = True
         self.end_headers()
         self.response_started = True
 

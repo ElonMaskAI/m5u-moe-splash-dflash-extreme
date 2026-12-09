@@ -8,9 +8,9 @@ using namespace metal;
 
 // A dispatch's sequences (SplashAttentionParams) are in tile order: the one
 // that holds the dispatch's tile `tile` is the last whose first tile is at
-// most it. A sequence's place among them names its page table among the
-// dispatch's bindings (SPLASH_LANE_BINDING) and its entry of the command's
-// layout. The lookup is seven selects over every entry, not a loop to
+// most it. A sequence's place among them names its page table in the
+// dispatch's address table (splash_lane_const_ptr) and its entry of the
+// command's layout. The lookup is selects over every entry, not a loop to
 // params.sequences: a tile whose sequence such a loop found ran its page loop
 // up to a quarter slower (the 64-fused-row tiles of two KV heads).
 inline uint splash_attention_sequence_of_tile(constant SplashAttentionParams &params, uint tile) {

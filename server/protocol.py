@@ -362,7 +362,7 @@ class MaskResponseFrame:
     request_id: int
     mask_request_id: int
     # Little-endian uint32 words, words_per_mask per mask row.
-    mask_words: bytes
+    mask_words: bytes | bytearray | memoryview
     # Pairs of a mask row and a token the grammar forces after the row's
     # path, the rows ascending and each row's tokens in order, at most as
     # many a row as a request simulates (Ready's mask_rows less one), which
@@ -1025,7 +1025,10 @@ def _validated_request(
 
 
 def _mask_payload(values):
-    if not isinstance(values, bytes):
+    if isinstance(values, memoryview):
+        if not values.c_contiguous or values.itemsize != 1 or values.ndim != 1:
+            raise ValueError("mask words memoryview must be 1D contiguous bytes")
+    elif not isinstance(values, (bytes, bytearray)):
         raise ValueError("mask words must be bytes")
     if len(values) % 4:
         raise ValueError("mask bytes must contain complete uint32 words")
@@ -1153,8 +1156,13 @@ def _mask_response_frame(response: MaskResponseFrame) -> bytearray:
         len(forced) // 4,
     )
     start = FRAME_HEADER_BYTES + _MASK_RESPONSE.size
-    frame[start : start + len(mask)] = mask
-    frame[start + len(mask) :] = forced
+    with memoryview(frame) as view:
+        view[start : start + len(mask)] = (
+            mask
+            if not isinstance(mask, memoryview) or mask.format == "B"
+            else mask.cast("B")
+        )
+        view[start + len(mask) :] = forced
     return frame
 
 

@@ -385,6 +385,8 @@ class ConnectionSlots:
     WAITING = "waiting for its request"
     SERVING = "serving"
     DRAINING = "draining"
+    IDLE_KEEPALIVE = "idle keep-alive"
+    KEEPALIVE_IDLE_RATIO_LIMIT = 0.5
 
     def __init__(self, capacity, serve, answered_capacity, linger):
         self.capacity = capacity
@@ -405,17 +407,28 @@ class ConnectionSlots:
         has arrived."""
         with self.lock:
             if len(self.holders) >= self.capacity:
-                # One still waiting whose head has arrived, which the waiting
-                # thread has yet to look at, keeps its slot.
+                # Preempt the oldest idle keep-alive connection first so idle
+                # keep-alive connections never starve new requests or cause 503.
                 giving_way = next(
                     (
                         held
                         for held, state in self.holders.items()
-                        if state == self.DRAINING
-                        or (state == self.WAITING and not _ready(held))
+                        if state == self.IDLE_KEEPALIVE
                     ),
                     None,
                 )
+                if giving_way is None:
+                    # One still waiting whose head has arrived, which the waiting
+                    # thread has yet to look at, keeps its slot.
+                    giving_way = next(
+                        (
+                            held
+                            for held, state in self.holders.items()
+                            if state == self.DRAINING
+                            or (state == self.WAITING and not _ready(held))
+                        ),
+                        None,
+                    )
                 if giving_way is None:
                     return False
                 if self.holders.pop(giving_way) == self.WAITING:
@@ -460,6 +473,36 @@ class ConnectionSlots:
                 self.idle.set()
             return True
 
+    def can_keep_alive(self) -> bool:
+        """Whether another connection may stay open in idle keep-alive without
+        exceeding KEEPALIVE_IDLE_RATIO_LIMIT of total capacity."""
+        with self.lock:
+            idle_limit = int(self.capacity * self.KEEPALIVE_IDLE_RATIO_LIMIT)
+            if idle_limit <= 0:
+                return False
+            idle_count = sum(
+                1 for state in self.holders.values() if state == self.IDLE_KEEPALIVE
+            )
+            return idle_count < idle_limit
+
+    def mark_idle_keepalive(self, connection):
+        """`connection`, between keep-alive requests, waits on its client,
+        last in line for preemption; False once it has lost its slot."""
+        with self.lock:
+            if self.holders.pop(connection, None) is None:
+                return False
+            self.holders[connection] = self.IDLE_KEEPALIVE
+            return True
+
+    def resume_keepalive(self, connection):
+        """`connection`, whose next keep-alive request has begun, returns to
+        serving; False once it has given its slot away."""
+        with self.lock:
+            if connection not in self.holders:
+                return False
+            self.holders[connection] = self.SERVING
+            return True
+
     def draining(self, connection):
         """`connection`, answered, drains an upload refused unread: it waits
         on its client again, last in line."""
@@ -482,8 +525,16 @@ class ConnectionSlots:
         self.waiting.close(connection)
 
     def stop(self):
-        """Close every connection held without a thread, and end each worker
-        once the connections handed to it are served."""
+        """Close every connection held without a thread, shut down idle
+        keep-alive connections, and end each worker once the connections
+        handed to it are served."""
+        with self.lock:
+            for held, state in list(self.holders.items()):
+                if state == self.IDLE_KEEPALIVE:
+                    try:
+                        held.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
         self.waiting.stop()
         self.workers.stop()
 

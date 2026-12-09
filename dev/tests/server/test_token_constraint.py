@@ -74,7 +74,8 @@ class TokenConstraintTest(unittest.TestCase):
 
     def rows(self, payload):
         """The allowed token IDs of each mask row."""
-        words = array.array("I", payload)
+        words = array.array("I")
+        words.frombytes(payload)
         return [
             [
                 index * 32 + bit

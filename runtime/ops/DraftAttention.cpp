@@ -225,16 +225,13 @@ void DraftAttention::addDecode(
   DraftAttentionBatchParams params{kWindow, lanes, plan.splits(), {}};
   std::copy(cacheLengths.begin(), cacheLengths.end(),
             std::begin(params.cache_length));
-  metal::BufferList bindings{buffers.groupedQueries};
-  appendLaneBindings(bindings, buffers.persistentKeys,
-                     buffers.persistentValues);
-  bindings.push_back(buffers.queryKeys);
-  bindings.push_back(buffers.queryValues);
   // A grid of the query groups, each four query heads of one KV head.
   const uint32_t groups = draft_query_groups(shape.queryHeads);
-  graph.add(kernelName("draft_attention_bf16_split", shape) + (shape.causal ? "_causal" : ""), std::move(bindings),
+  graph.add(kernelName("draft_attention_bf16_split", shape) + (shape.causal ? "_causal" : ""),
+            {buffers.groupedQueries, buffers.queryKeys, buffers.queryValues},
             params,
             {groups, lanes, plan.splits()});
+  graph.addresses(laneAddressTable(buffers.persistentKeys, buffers.persistentValues), /*writes=*/false);
   graph.add(kernelName("draft_attention_bf16_reduce", shape), {buffers.groupedQueries}, params,
             {groups, lanes, 1});
 }
@@ -287,14 +284,11 @@ void DraftAttention::addContextCommit(
   DraftContextBatchParams params{};
   std::copy(startPositions.begin(), startPositions.end(),
             std::begin(params.start_position));
-  metal::BufferList bindings{
-      std::move(contextKv), std::move(keyNorm), std::move(ropeCos),
-      std::move(ropeSin)};
-  appendLaneBindings(bindings, persistentKeys, persistentValues);
-  bindings.push_back(std::move(retainedRows));
-  bindings.push_back(std::move(laneRows));
-  graph.add(kernelName("draft_context_kv_commit", shape, true), std::move(bindings), params,
-            {uint64_t{step.laneCap} * shape.kvHeads, lanes, 1});
+  graph.add(kernelName("draft_context_kv_commit", shape, true),
+            {std::move(contextKv), std::move(keyNorm), std::move(ropeCos), std::move(ropeSin),
+             std::move(retainedRows), std::move(laneRows)},
+            params, {uint64_t{step.laneCap} * shape.kvHeads, lanes, 1});
+  graph.addresses(laneAddressTable(persistentKeys, persistentValues), /*writes=*/true);
 }
 
 uint64_t DraftAttention::contextWindowBytes(uint32_t width) {

@@ -1,0 +1,404 @@
+import contextlib
+import http.client
+import json
+import socket
+import threading
+import time
+import unittest
+from unittest import mock
+
+from server import connections, serve_options
+from server import server as api
+
+
+class _FakeBackend:
+    def __init__(self, ready=True):
+        self._ready = ready
+
+    def is_ready(self):
+        return self._ready
+
+    def refusal(self):
+        return None
+
+
+class _FakeLatencies:
+    def observe(self, *_args, **_kwargs):
+        pass
+
+    @contextlib.contextmanager
+    def measure(self, *_args, **_kwargs):
+        yield
+
+
+class _FakeApp:
+    def __init__(self, ready=True):
+        self.backend = _FakeBackend(ready=ready)
+        self.latencies = _FakeLatencies()
+        self.request_timeout = 30.0
+
+
+class _ServerFixture:
+    def __init__(
+        self,
+        *,
+        ready=True,
+        request_capacity=4,
+        control_connection_capacity=4,
+        allowed_origins=(),
+        api_key=None,
+    ):
+        self.app = _FakeApp(ready=ready)
+
+        class _BoundedFrontendServer(api.FrontendServer):
+            pass
+
+        _BoundedFrontendServer.control_connection_capacity = control_connection_capacity
+        self.server = _BoundedFrontendServer(
+            ("127.0.0.1", 0),
+            self.app,
+            request_capacity=request_capacity,
+            allowed_origins=allowed_origins,
+            api_key=api_key,
+        )
+        self.thread = threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
+        self.thread.start()
+
+    @property
+    def address(self):
+        return self.server.server_address
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+
+def _read_http_response(sock):
+    """Read one HTTP/1.x response with Content-Length or EOF termination."""
+    buf = bytearray()
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf.extend(chunk)
+    header_bytes, sep, rest = bytes(buf).partition(b"\r\n\r\n")
+    if not sep:
+        return None, {}, b""
+    lines = header_bytes.decode("iso-8859-1").split("\r\n")
+    status = int(lines[0].split()[1])
+    headers = {}
+    for line in lines[1:]:
+        name, _, value = line.partition(":")
+        headers[name.strip().lower()] = value.strip()
+    body = bytearray(rest)
+    if "content-length" in headers:
+        expected = int(headers["content-length"])
+        while len(body) < expected:
+            chunk = sock.recv(min(4096, expected - len(body)))
+            if not chunk:
+                break
+            body.extend(chunk)
+    else:
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            body.extend(chunk)
+    return status, headers, bytes(body)
+
+
+def _wait_until(predicate, timeout=2.0, step=0.01):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(step)
+    return predicate()
+
+
+class KeepAliveTests(unittest.TestCase):
+    def _start_server(self, **kwargs):
+        fixture = _ServerFixture(**kwargs)
+        self.addCleanup(fixture.close)
+        return fixture
+
+    def test_five_sequential_requests_reuse_one_tcp_connection_and_101st_closes(self):
+        fixture = self._start_server()
+        conn = http.client.HTTPConnection(*fixture.address, timeout=5)
+        self.addCleanup(conn.close)
+
+        first_fileno = None
+        for index in range(1, 6):
+            conn.request("GET", "/health")
+            resp = conn.getresponse()
+            body = json.loads(resp.read())
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(body, {"status": "ok"})
+            self.assertEqual(resp.getheader("Connection"), "keep-alive")
+            self.assertEqual(
+                resp.getheader("Keep-Alive"),
+                f"timeout={int(api.HTTP_KEEPALIVE_TIMEOUT)}, "
+                f"max={api.HTTP_KEEPALIVE_MAX_REQUESTS - index}",
+            )
+            if first_fileno is None:
+                first_fileno = conn.sock.fileno()
+            else:
+                self.assertEqual(conn.sock.fileno(), first_fileno)
+
+        # Continue on the same TCP connection up to HTTP_KEEPALIVE_MAX_REQUESTS (100).
+        for index in range(6, api.HTTP_KEEPALIVE_MAX_REQUESTS + 1):
+            conn.request("GET", "/health")
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 200)
+            if index < api.HTTP_KEEPALIVE_MAX_REQUESTS:
+                self.assertEqual(resp.getheader("Connection"), "keep-alive")
+                self.assertEqual(conn.sock.fileno(), first_fileno)
+            else:
+                # 100th request is the final allowed request; server closes.
+                self.assertEqual(resp.getheader("Connection"), "close")
+                self.assertIsNone(resp.getheader("Keep-Alive"))
+
+        # Verify on a raw socket that after 100 requests, a 101st request cannot reuse it.
+        raw = socket.create_connection(fixture.address, timeout=5)
+        self.addCleanup(raw.close)
+        req = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        for index in range(1, api.HTTP_KEEPALIVE_MAX_REQUESTS + 1):
+            raw.sendall(req)
+            status, headers, _ = _read_http_response(raw)
+            self.assertEqual(status, 200)
+            if index < api.HTTP_KEEPALIVE_MAX_REQUESTS:
+                self.assertEqual(headers.get("connection"), "keep-alive")
+            else:
+                self.assertEqual(headers.get("connection"), "close")
+        # Server closed the connection after request 100; 101st sees EOF or error.
+        try:
+            raw.sendall(req)
+            tail = raw.recv(4096)
+            self.assertEqual(tail, b"")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def test_http10_connection_close_4xx_5xx_sse_and_unread_body_force_close(self):
+        # 1. HTTP/1.0 (even with Connection: keep-alive) forces close.
+        fixture = self._start_server(ready=False)
+        with socket.create_connection(fixture.address, timeout=5) as sock:
+            sock.sendall(
+                b"GET /health HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+            )
+            status, headers, _ = _read_http_response(sock)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers.get("connection"), "close")
+            self.assertEqual(sock.recv(1024), b"")
+
+        # 2. HTTP/1.1 with Connection: close forces close.
+        with socket.create_connection(fixture.address, timeout=5) as sock:
+            sock.sendall(
+                b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            status, headers, _ = _read_http_response(sock)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers.get("connection"), "close")
+            self.assertEqual(sock.recv(1024), b"")
+
+        # 3. 4xx response forces close.
+        with socket.create_connection(fixture.address, timeout=5) as sock:
+            sock.sendall(b"GET /does-not-exist HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            status, headers, _ = _read_http_response(sock)
+            self.assertEqual(status, 404)
+            self.assertEqual(headers.get("connection"), "close")
+            self.assertEqual(sock.recv(1024), b"")
+
+        # 4. 5xx response (/ready when not ready -> 503) forces close.
+        with socket.create_connection(fixture.address, timeout=5) as sock:
+            sock.sendall(b"GET /ready HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            status, headers, _ = _read_http_response(sock)
+            self.assertEqual(status, 503)
+            self.assertEqual(headers.get("connection"), "close")
+            self.assertEqual(sock.recv(1024), b"")
+
+        # 5. Unread body (POST refused with 415 before body is read) forces close
+        #    and preserves half-close unread-body draining so client reads the 415.
+        with socket.create_connection(fixture.address, timeout=5) as sock:
+            body = b"x" * 1024
+            sock.sendall(
+                b"POST /v1/chat/completions HTTP/1.1\r\n"
+                b"Host: localhost\r\n"
+                b"Content-Type: text/plain\r\n"
+                + f"Content-Length: {len(body)}\r\n\r\n".encode()
+                + body
+            )
+            status, headers, _ = _read_http_response(sock)
+            self.assertEqual(status, 415)
+            self.assertEqual(headers.get("connection"), "close")
+            self.assertEqual(sock.recv(1024), b"")
+
+        # 6. SSE (start_event_stream) forces Connection: close and close_connection=True.
+        sse_route = api.Route(
+            lambda handler: (handler.start_event_stream(), handler.sse({"ok": True})),
+            public=True,
+        )
+        with mock.patch.dict(api.ROUTES, {("GET", "/_test_sse"): sse_route}):
+            with socket.create_connection(fixture.address, timeout=5) as sock:
+                sock.sendall(b"GET /_test_sse HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                status, headers, body = _read_http_response(sock)
+                self.assertEqual(status, 200)
+                self.assertEqual(headers.get("content-type"), "text/event-stream")
+                self.assertEqual(headers.get("connection"), "close")
+                self.assertIn(b'data: {"ok":true}\n\n', body)
+                self.assertEqual(sock.recv(1024), b"")
+
+    def test_idle_keepalive_preempted_under_full_slots_returns_200_not_503(self):
+        # Total connection capacity = request_capacity (2) + control_connection_capacity (2) = 4.
+        # KEEPALIVE_IDLE_RATIO_LIMIT = 0.5 -> at most 2 idle keep-alive connections.
+        fixture = self._start_server(request_capacity=2, control_connection_capacity=2)
+        self.assertEqual(fixture.server.connections.capacity, 4)
+
+        # Open 2 keep-alive connections and complete 1 request on each so both enter IDLE_KEEPALIVE.
+        idle_sockets = []
+        for _ in range(2):
+            sock = socket.create_connection(fixture.address, timeout=5)
+            self.addCleanup(sock.close)
+            sock.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            status, headers, _ = _read_http_response(sock)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers.get("connection"), "keep-alive")
+            idle_sockets.append(sock)
+
+        self.assertTrue(
+            _wait_until(
+                lambda: sum(
+                    1
+                    for state in fixture.server.connections.holders.values()
+                    if state == connections.ConnectionSlots.IDLE_KEEPALIVE
+                )
+                == 2
+            ),
+            "expected 2 connections to enter IDLE_KEEPALIVE",
+        )
+        self.assertFalse(fixture.server.connections.can_keep_alive())
+
+        # Occupy the remaining 2 slots with active requests blocked on a gate.
+        entered = threading.Event()
+        entered_count = 0
+        entered_lock = threading.Lock()
+        release = threading.Event()
+
+        def _slow_handler(handler):
+            nonlocal entered_count
+            with entered_lock:
+                entered_count += 1
+                if entered_count == 2:
+                    entered.set()
+            release.wait(timeout=5)
+            handler.send_json(200, {"slow": True})
+
+        slow_route = api.Route(_slow_handler, public=True)
+        with mock.patch.dict(api.ROUTES, {("GET", "/_test_slow"): slow_route}):
+            active_sockets = []
+            for _ in range(2):
+                sock = socket.create_connection(fixture.address, timeout=5)
+                self.addCleanup(sock.close)
+                sock.sendall(b"GET /_test_slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                active_sockets.append(sock)
+
+            self.assertTrue(entered.wait(timeout=5), "2 active requests did not start")
+            # All 4 slots are now occupied: 2 IDLE_KEEPALIVE + 2 SERVING.
+            self.assertEqual(fixture.server.connections.stats()["active"], 4)
+
+            # A 5th request arrives: must preempt the oldest IDLE_KEEPALIVE connection
+            # (idle_sockets[0]) without sending 503, and return 200!
+            burst = socket.create_connection(fixture.address, timeout=5)
+            self.addCleanup(burst.close)
+            burst.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            status, _, body = _read_http_response(burst)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), {"status": "ok"})
+
+            # The oldest idle keep-alive socket must have been closed without 503.
+            idle_sockets[0].settimeout(2)
+            evicted_data = idle_sockets[0].recv(4096)
+            self.assertEqual(evicted_data, b"")
+
+            release.set()
+            for sock in active_sockets:
+                status, _, _ = _read_http_response(sock)
+                self.assertEqual(status, 200)
+
+    def test_no_cors_origin_leakage_across_keepalive_requests(self):
+        fixture = self._start_server(
+            allowed_origins=(
+                serve_options.parse_allowed_origin("https://allowed.example"),
+                serve_options.parse_allowed_origin("https://other.example"),
+            )
+        )
+        conn = http.client.HTTPConnection(*fixture.address, timeout=5)
+        self.addCleanup(conn.close)
+
+        sequence = [
+            ({"Origin": "https://allowed.example"}, "https://allowed.example"),
+            ({}, None),
+            ({"Origin": "https://other.example"}, "https://other.example"),
+            ({}, None),
+            ({"Origin": "https://allowed.example"}, "https://allowed.example"),
+        ]
+        first_fileno = None
+        for req_headers, expected_origin in sequence:
+            conn.request("GET", "/health", headers=req_headers)
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.getheader("Connection"), "keep-alive")
+            self.assertEqual(
+                resp.getheader("Access-Control-Allow-Origin"), expected_origin
+            )
+            if first_fileno is None:
+                first_fileno = conn.sock.fileno()
+            else:
+                self.assertEqual(conn.sock.fileno(), first_fileno)
+
+    def test_client_disconnected_does_not_consume_pipelined_bytes(self):
+        local, peer = socket.socketpair()
+        self.addCleanup(local.close)
+        self.addCleanup(peer.close)
+        handler = object.__new__(api.FrontendHandler)
+        handler.connection = local
+
+        # Still open with no data -> not disconnected.
+        self.assertFalse(handler.client_disconnected())
+
+        # Pipelined next HTTP request arrives -> must NOT be consumed!
+        pipelined = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        peer.sendall(pipelined)
+        self.assertFalse(handler.client_disconnected())
+        self.assertFalse(handler.client_disconnected())
+        self.assertEqual(local.recv(len(pipelined)), pipelined)
+
+        # Peer closes cleanly with no buffered bytes -> disconnected.
+        peer.close()
+        self.assertTrue(handler.client_disconnected())
+
+    def test_idle_keepalive_connection_closes_cleanly_on_timeout(self):
+        fixture = self._start_server()
+        with mock.patch.object(api, "HTTP_KEEPALIVE_TIMEOUT", 0.15):
+            with socket.create_connection(fixture.address, timeout=5) as sock:
+                sock.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                status, headers, _ = _read_http_response(sock)
+                self.assertEqual(status, 200)
+                self.assertEqual(headers.get("connection"), "keep-alive")
+                # Wait for idle timeout; server closes cleanly with EOF (no 408).
+                sock.settimeout(2.0)
+                self.assertEqual(sock.recv(4096), b"")
+        self.assertTrue(
+            _wait_until(lambda: fixture.server.connections.stats()["active"] == 0),
+            "timed-out keep-alive connection did not release its slot",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

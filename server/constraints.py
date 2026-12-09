@@ -82,12 +82,17 @@ class TokenConstraint:
         if simulation_tokens:
             walker = self.matcher.deep_copy()
             self._walk(walker, 0, simulation_tokens, children, reached, forced)
-        # A parent's row comes before its children's.
-        for row in range(1, rows):
-            if not reached[row]:
-                self.bitmask[row] = self.bitmask[follows[row - 1]]
-        if not self.bitmask[:rows].any(axis=1).all():
+        if not self.bitmask[0].any():
             raise ConstraintError("output grammar has no valid token")
+        # A parent's row comes before its children's; unreached rows copy
+        # from an already-validated ancestor, so only reached rows need a
+        # non-empty scan.
+        for row in range(1, rows):
+            if reached[row]:
+                if not self.bitmask[row].any():
+                    raise ConstraintError("output grammar has no valid token")
+            else:
+                self.bitmask[row] = self.bitmask[follows[row - 1]]
         # The forced tokens as the mask response carries them: pairs of a
         # row and a token.
         pairs = tuple(
@@ -96,7 +101,7 @@ class TokenConstraint:
             for token in tokens
             for value in (row, token)
         )
-        return self.bitmask[:rows].tobytes(), pairs
+        return memoryview(self.bitmask[:rows]).cast("B"), pairs
 
     def _reach(self, matcher, row, reached, forced):
         """Mask row `row` of the matcher's state and, where the engine reads
