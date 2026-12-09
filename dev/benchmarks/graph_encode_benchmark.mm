@@ -61,32 +61,34 @@ struct Params {
 
 using Buffers = std::array<MetalBuffer, kMostBindings>;
 
-template <size_t... Index>
-void addDispatch(CommandGraph &graph, const Buffers &buffers, const Params &params,
-                 std::index_sequence<Index...>) {
-  graph.add(kPipeline, {buffers[Index]...}, params, kGroups);
+template <class Pipeline, size_t... Index>
+void addDispatch(CommandGraph &graph, const Pipeline &pipeline, const Buffers &buffers,
+                 const Params &params, std::index_sequence<Index...>) {
+  graph.add(pipeline, {buffers[Index]...}, params, kGroups);
 }
 
-template <size_t Bindings>
-void addDispatches(CommandGraph &graph, const Buffers &buffers, uint32_t dispatches) {
+template <size_t Bindings, class Pipeline>
+void addDispatches(CommandGraph &graph, const Pipeline &pipeline, const Buffers &buffers,
+                   uint32_t dispatches) {
   Params params;
   for (uint32_t dispatch = 0; dispatch < dispatches; ++dispatch) {
     params.values[0] = dispatch;
-    addDispatch(graph, buffers, params, std::make_index_sequence<Bindings>{});
+    addDispatch(graph, pipeline, buffers, params, std::make_index_sequence<Bindings>{});
   }
 }
 
-void addDispatches(uint32_t bindings, CommandGraph &graph, const Buffers &buffers,
-                   uint32_t dispatches) {
+template <class Pipeline>
+void addDispatches(uint32_t bindings, CommandGraph &graph, const Pipeline &pipeline,
+                   const Buffers &buffers, uint32_t dispatches) {
   switch (bindings) {
-  case 3: return addDispatches<3>(graph, buffers, dispatches);
-  case 6: return addDispatches<6>(graph, buffers, dispatches);
-  case 9: return addDispatches<9>(graph, buffers, dispatches);
-  case 12: return addDispatches<12>(graph, buffers, dispatches);
-  case 18: return addDispatches<18>(graph, buffers, dispatches);
-  case 22: return addDispatches<22>(graph, buffers, dispatches);
-  case 25: return addDispatches<25>(graph, buffers, dispatches);
-  case 28: return addDispatches<28>(graph, buffers, dispatches);
+  case 3: return addDispatches<3>(graph, pipeline, buffers, dispatches);
+  case 6: return addDispatches<6>(graph, pipeline, buffers, dispatches);
+  case 9: return addDispatches<9>(graph, pipeline, buffers, dispatches);
+  case 12: return addDispatches<12>(graph, pipeline, buffers, dispatches);
+  case 18: return addDispatches<18>(graph, pipeline, buffers, dispatches);
+  case 22: return addDispatches<22>(graph, pipeline, buffers, dispatches);
+  case 25: return addDispatches<25>(graph, pipeline, buffers, dispatches);
+  case 28: return addDispatches<28>(graph, pipeline, buffers, dispatches);
   default: throw std::logic_error("untimed binding count");
   }
 }
@@ -111,7 +113,7 @@ GraphFigures timeGraphs(metal::MetalBackend &backend, const Buffers &buffers, ui
     const Clock::time_point start = Clock::now();
     // Sized as the runtime sizes a graph at a site it built before.
     auto graph = std::make_unique<CommandGraph>(dispatches);
-    addDispatches(bindings, *graph, buffers, dispatches);
+    addDispatches(bindings, *graph, kPipeline, buffers, dispatches);
     const Clock::time_point built = Clock::now();
     metal::CommandTicket ticket = backend.submitCommandAsync(graph->dispatches());
     const Clock::time_point submitted = Clock::now();
@@ -126,6 +128,30 @@ GraphFigures timeGraphs(metal::MetalBackend &backend, const Buffers &buffers, ui
     destroy.push_back(nanoseconds(destroyed - released) / dispatches);
   }
   return {median(build), median(submit), median(destroy)};
+}
+
+GraphFigures timeReusedHandleGraphs(metal::MetalBackend &backend, metal::PipelineHandle pipeline,
+                                    const Buffers &buffers, uint32_t bindings, uint32_t dispatches,
+                                    uint32_t repeat) {
+  std::vector<double> build, submit, reset;
+  CommandGraph graph(dispatches);
+  for (uint32_t graphIndex = 0; graphIndex < kWarmupGraphs + repeat; ++graphIndex) {
+    const Clock::time_point start = Clock::now();
+    addDispatches(bindings, graph, pipeline, buffers, dispatches);
+    const Clock::time_point built = Clock::now();
+    metal::CommandTicket ticket = backend.submitCommandAsync(graph.dispatches());
+    const Clock::time_point submitted = Clock::now();
+    static_cast<void>(ticket.wait());
+    const Clock::time_point released = Clock::now();
+    graph.reset();
+    const Clock::time_point cleared = Clock::now();
+    if (graphIndex < kWarmupGraphs)
+      continue;
+    build.push_back(nanoseconds(built - start) / dispatches);
+    submit.push_back(nanoseconds(submitted - built) / dispatches);
+    reset.push_back(nanoseconds(cleared - released) / dispatches);
+  }
+  return {median(build), median(submit), median(reset)};
 }
 
 model::RuntimeGeometry qwen27bGeometry() {
@@ -210,6 +236,17 @@ int main(int argc, const char *argv[]) {
                 << figures.build + figures.submit + figures.destroy << '\n';
     }
     std::cout << "batchSlice " << timeBatchSlices(backend, repeat) << " ns per call\n";
+    const metal::PipelineHandle pipeline = backend.resolvePipeline(kPipeline);
+    std::cout << "\nPipelineHandle + CommandGraph::reset() reuse, " << dispatches
+              << " dispatches a graph, median of " << repeat << " graphs, ns per dispatch\n"
+              << "bindings     build    submit     reset     total\n";
+    for (const uint32_t bindings : kBindingCounts) {
+      const GraphFigures figures =
+          timeReusedHandleGraphs(backend, pipeline, buffers, bindings, dispatches, repeat);
+      std::cout << std::setw(8) << bindings << std::setw(10) << figures.build << std::setw(10)
+                << figures.submit << std::setw(10) << figures.destroy << std::setw(10)
+                << figures.build + figures.submit + figures.destroy << '\n';
+    }
     return 0;
   } catch (const std::exception &error) {
     std::cerr << "graph-encode-benchmark: " << error.what() << '\n';

@@ -569,10 +569,10 @@ struct Runtime::Impl {
   ModelTelemetry counters;
   // Each place that builds a step's command graph; graphs from one site
   // share a shape.
-  enum class GraphSite : uint8_t { Prefill, DecodeDraft, DecodeTarget, VerifyForward, VerifyCommit, Count };
-  // The dispatch count of the last graph each site built. The next graph at
-  // a site reserves that many, so a steady shape never regrows its dispatch
-  // list, which would move every dispatch's inline bindings.
+  enum class GraphSite : uint8_t { Prefill, Count };
+  // The dispatch count of the last graph each site built. Prefill graphs may
+  // be moved into a deferred submission when image encodes precede them, so
+  // each prefill allocates its own graph pre-sized to the steady shape.
   std::array<std::atomic<uint32_t>, static_cast<size_t>(GraphSite::Count)> graphSizes{};
   [[nodiscard]] CommandGraph newGraph(GraphSite site) const {
     return CommandGraph{graphSizes[static_cast<size_t>(site)].load(std::memory_order_relaxed)};
@@ -581,6 +581,27 @@ struct Runtime::Impl {
     graphSizes[static_cast<size_t>(site)].store(static_cast<uint32_t>(graph.dispatches().size()),
                                                 std::memory_order_relaxed);
   }
+  // Reusable command graphs for decode steps (single command in flight).
+  // Reused via CommandGraph::reset() after submitCommandAsync /
+  // submitCommandPartsAsync returns so vector capacity and payload chunks stay
+  // warm across decode cycles while releasing all buffer/event references.
+  CommandGraph decodeDraftGraph;
+  CommandGraph decodeTargetGraph;
+  CommandGraph verifyForwardGraph;
+  CommandGraph verifyCommitGraph;
+  class ScopedGraph final {
+  public:
+    explicit ScopedGraph(CommandGraph &graph) noexcept : graph_(graph) {
+      graph_.reset();
+    }
+    ~ScopedGraph() noexcept { graph_.reset(); }
+    ScopedGraph(const ScopedGraph &) = delete;
+    ScopedGraph &operator=(const ScopedGraph &) = delete;
+    [[nodiscard]] CommandGraph &get() noexcept { return graph_; }
+
+  private:
+    CommandGraph &graph_;
+  };
   ops::Sampling sampling;
   std::unique_ptr<QwenTarget> targetModel;
   DFlashDraft draftModel;
@@ -3572,14 +3593,14 @@ struct Runtime::Impl {
           }
         }
 
-        CommandGraph target = impl_.newGraph(GraphSite::VerifyForward);
+        ScopedGraph targetGuard(impl_.verifyForwardGraph);
+        CommandGraph &target = targetGuard.get();
         const uint32_t width = static_cast<uint32_t>(lanes_.size());
         impl_.encodeBatchVerifyInput(target, step_,
                                      anchorPositions(std::span(entries).first(lanes_.size()), items_));
         impl_.encodeBatchEmbedding(target, DecodeTensor::InputTokens,
                                    impl_.decodeArena->lanesRows(TargetTensor::Hidden0, width), width, step_.rows);
         impl_.encodeTargetDecodeForward(target, {entries.data(), lanes_.size()}, items_, step_, *reads_);
-        impl_.recordGraph(GraphSite::VerifyForward, target);
         submit(target);
         stage_ = Stage::TargetForward;
       }
@@ -3618,10 +3639,10 @@ struct Runtime::Impl {
               impl_.uploadConstraintMasks(lane, entry.maskWords);
           }
 
-          CommandGraph commit = impl_.newGraph(GraphSite::VerifyCommit);
+          ScopedGraph commitGuard(impl_.verifyCommitGraph);
+          CommandGraph &commit = commitGuard.get();
           impl_.encodeVerifyCommit(commit, {entries.data(), lanes_.size()}, items_,
                                    {maximumRetained.data(), lanes_.size()}, step_);
-          impl_.recordGraph(GraphSite::VerifyCommit, commit);
           submit(commit);
           stage_ = Stage::Commit;
         }
@@ -4338,7 +4359,8 @@ Runtime::decodeAsync(const BatchPlan &plan,
   }
 
   const std::span<Impl::Request *const> entries(requests.data(), width);
-  CommandGraph draft = impl_->newGraph(Impl::GraphSite::DecodeDraft);
+  Impl::ScopedGraph draftGuard(impl_->decodeDraftGraph);
+  CommandGraph &draft = draftGuard.get();
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
   // A plain step runs no draft: the host lays its rows out.
   if (impl_->plainRows) {
@@ -4359,7 +4381,6 @@ Runtime::decodeAsync(const BatchPlan &plan,
     impl_->draftModel.addMaskRows(draft, impl_->decodeArena->batchSlice(DecodeTensor::DraftHidden0, width), width);
     impl_->encodeDraftBatchGraph(draft, entries, {logicalPositions.data(), width}, {depths.data(), width},
                                  std::span(proposals).first(width), step, choice.floor);
-    impl_->recordGraph(Impl::GraphSite::DecodeDraft, draft);
   }
   std::shared_ptr<SpilledKvReads> reads = impl_->decodeReads(items);
   // The weights it reads on demand and the spilled K/V its reads bring.
@@ -4383,7 +4404,8 @@ Runtime::decodeAsync(const BatchPlan &plan,
   // above (prepareDecodeLane), before the draft's part goes. Where it cannot
   // be built the draft's part has run alone, which wrote the cycle's own
   // rows of the decode arena and nothing a lane keeps.
-  CommandGraph target = impl_->newGraph(Impl::GraphSite::DecodeTarget);
+  Impl::ScopedGraph targetGuard(impl_->decodeTargetGraph);
+  CommandGraph &target = targetGuard.get();
   const auto targetPart = [&] {
     impl_->targetModel->startVerifyReads();
     impl_->encodeBatchVerifyInput(target, step, Impl::anchorPositions(entries, items));
@@ -4391,7 +4413,6 @@ Runtime::decodeAsync(const BatchPlan &plan,
                                 impl_->decodeArena->lanesRows(TargetTensor::Hidden0, width), width, step.rows);
     impl_->encodeTargetDecodeForward(target, entries, items, step, *reads);
     impl_->encodeVerifyCommit(target, entries, items, {maximumRetained.data(), width}, step);
-    impl_->recordGraph(Impl::GraphSite::DecodeTarget, target);
     return target.command();
   };
 
