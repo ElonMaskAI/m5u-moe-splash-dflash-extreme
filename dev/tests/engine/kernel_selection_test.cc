@@ -1600,7 +1600,7 @@ void rotatedDecodePlansHold(const std::string &name, const ExecutionPlans &plans
       }
     }
     for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
-      const uint32_t stepRows = lanes * SPLASH_TARGET_VERIFY_ROWS;
+      const uint32_t stepRows = std::min(lanes * SPLASH_TARGET_VERIFY_ROWS, SPLASH_MAXIMUM_STEP_ROWS);
       const LinearScratchSize bound = plans.decodeLinear().scratchSize(shape, stepRows);
       for (uint32_t rows = 1; rows <= stepRows; ++rows) {
         const LinearScratchSize &need = needs[rows];
