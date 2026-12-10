@@ -9,7 +9,7 @@
 
 We do not optimize for dense models or low-memory laptops. Every kernel calibration, Metal 4.0 path, memory budget, and reliability fix in this repository exists for one audience: **M5 Ultra builders and power users running `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next` with DFlash2 at maximum throughput and rock-solid stability.**
 
-> **Author's Note:** The whole point of open-sourcing this fork is to help more people actually get the most out of their Apple Silicon AI hardware—unlike benchmark-only flex posts that drop a screenshot and never share how it was done. In the AI era, a weekend of spare time with Gemini Neon is all it takes to smash through that gatekeeping and ship the real code, exact flags, and reproducible numbers for everyone.
+> **Author's Note:** Open sharing is what makes the AI community great. The whole point of this project is to openly share every Metal 4.0 optimization, pitfall, and benchmark so more Apple Silicon owners can truly unlock their AI hardware—instead of benchmark-only flex posts that drop a screenshot and gatekeep how it was done. In the AI era, a bit of spare time with Gemini Neon is all it takes to smash through that gatekeeping. All source code, exact launch flags, and reproducible numbers are right here—take it, tweak it, share it, and push the local AI community forward together.
 
 ---
 
