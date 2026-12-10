@@ -107,27 +107,30 @@ cd splash-m5u
 make -j16 build/splash
 ```
 
-### Recommended Single-Instance / Dual-Instance Commands (256 GB M5 Ultra)
+### Recommended Single-Instance Commands (Dedicated 256 GB M5 Ultra)
 
-**Instance 1 — Qwen3.8-Flash-Next (Port 8000, default 16-lane sweet spot):**
+Run one dedicated model at a time to give it full 80-core GPU throughput and generous KV capacity (no memory contention or dual-instance interference):
+
+**Option 1 — Qwen3.8-Flash-Next Q6 (High-Precision Coding / Reasoning, default 16-lane sweet spot):**
 ```bash
 python3 -m server serve \
-  --model unsloth/Qwen3.8-Flash-Next-GGUF:UD-Q4_K_XL \
+  --model unsloth/Qwen3.8-Flash-Next-GGUF:UD-Q6_K_XL \
   --draft-model incoai/Qwen3.8-Flash-Next-DFlash2 \
   --host 127.0.0.1 --port 8000 \
   --kv-format int8 \
-  --max-memory 148g --max-cache-disk 0 \
+  --max-cache-disk 0 \
   --ple-memory off --expert-memory off --idle-release off
 ```
+*(Swap `:UD-Q6_K_XL` to `:UD-Q4_K_XL` for ~15% faster decode.)*
 
-**Instance 2 — Qwen4-35B-A3B Q6 (Port 8100, NVFP4 KV, default 16-lane sweet spot):**
+**Option 2 — Qwen4-35B-A3B Q6 (Ultra-Fast Coding Agent, NVFP4 KV, default 16-lane sweet spot):**
 ```bash
 python3 -m server serve \
   --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q6_K_XL \
   --draft-model incoai/Qwen4-35B-A3B-DFlash2 \
-  --host 127.0.0.1 --port 8100 \
+  --host 127.0.0.1 --port 8000 \
   --kv-format nvfp4 \
-  --max-memory 76g --max-cache-disk 0 \
+  --max-cache-disk 0 \
   --ple-memory off --expert-memory off --idle-release off
 ```
 
@@ -137,7 +140,7 @@ python3 -m server serve \
   --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q6_K_XL \
   --kv-format nvfp4 \
   --allow-wide-batch --max-concurrent-requests 32 \
-  --max-memory 148g --max-cache-disk 0 \
+  --max-cache-disk 0 \
   --ple-memory off --expert-memory off --idle-release off
 ```
 

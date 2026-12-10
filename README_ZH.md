@@ -107,27 +107,30 @@ cd splash-m5u
 make -j16 build/splash
 ```
 
-### 256 GB M5 Ultra 双实例推荐配置
+### 256 GB M5 Ultra 单实例独占推荐配置
 
-**实例 1 — Qwen3.8-Flash-Next（8000 端口，默认 16 路甜区）：**
+推荐单实例独占 80 核 GPU 与 256 GB 统一内存（零资源抢占，权重全常驻，吃满长上下文 KV 空间）：
+
+**方案 1 — Qwen3.8-Flash-Next Q6（满血高精度代码与推理，默认 16 路甜区）：**
 ```bash
 python3 -m server serve \
-  --model unsloth/Qwen3.8-Flash-Next-GGUF:UD-Q4_K_XL \
+  --model unsloth/Qwen3.8-Flash-Next-GGUF:UD-Q6_K_XL \
   --draft-model incoai/Qwen3.8-Flash-Next-DFlash2 \
   --host 127.0.0.1 --port 8000 \
   --kv-format int8 \
-  --max-memory 148g --max-cache-disk 0 \
+  --max-cache-disk 0 \
   --ple-memory off --expert-memory off --idle-release off
 ```
+*（追求极致速度可将 `:UD-Q6_K_XL` 换为 `:UD-Q4_K_XL`，Decode 再快约 15%。）*
 
-**实例 2 — Qwen4-35B-A3B Q6（8100 端口，NVFP4 KV，默认 16 路甜区）：**
+**方案 2 — Qwen4-35B-A3B Q6（超高速日常 Agent，NVFP4 KV，默认 16 路甜区）：**
 ```bash
 python3 -m server serve \
   --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q6_K_XL \
   --draft-model incoai/Qwen4-35B-A3B-DFlash2 \
-  --host 127.0.0.1 --port 8100 \
+  --host 127.0.0.1 --port 8000 \
   --kv-format nvfp4 \
-  --max-memory 76g --max-cache-disk 0 \
+  --max-cache-disk 0 \
   --ple-memory off --expert-memory off --idle-release off
 ```
 
@@ -137,7 +140,7 @@ python3 -m server serve \
   --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q6_K_XL \
   --kv-format nvfp4 \
   --allow-wide-batch --max-concurrent-requests 32 \
-  --max-memory 148g --max-cache-disk 0 \
+  --max-cache-disk 0 \
   --ple-memory off --expert-memory off --idle-release off
 ```
 
