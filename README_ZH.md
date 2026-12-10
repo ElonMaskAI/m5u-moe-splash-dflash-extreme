@@ -21,7 +21,7 @@
 
 ### 1. 默认 16 并发黄金甜区 + `--allow-wide-batch` 按需解锁 32 并发
 - `--max-concurrent-requests` **默认值为 `16`（默认上限 `16`）**，单步打包行数提升至 **`256`**（`16 × 16`），1–16 路每一路都完整保留 **16 行 DFlash2 投机验证树**，单路流畅度维持 **40–72 tok/s**。
-- 面向批量/多 Agent 离线任务，可显式传入 **`--allow-wide-batch --max-concurrent-requests 32`** 解锁 17–32 路宽批次（总吞吐最高达 **1,408 tok/s**）。
+- 面向批量/多 Agent 离线任务，可显式传入 **`--allow-wide-batch --max-concurrent-requests 32`** 解锁 17–32 路宽批次（真实 HTTP 总吞吐最高达 **2,059.6 tok/s**）。
 - 全量 11 个 Metal 解码核（33 处绑定点）迁移至 **`AddressTable`**，彻底突破 Metal 31 个内联 buffer 绑定上限。
 
 ### 2. Apple M5 Ultra 80 核 Metal 4.0 深度优化

@@ -25,7 +25,7 @@ Upstream Splash (`v1.8.0`) was tuned primarily around 16–32 core M5 Pro/Max GP
 
 1. **16-Lane Sweet-Spot Default + Opt-In 32-Lane Wide Batch**
    - `--max-concurrent-requests` now defaults to **`16`** (1–16 allowed by default) with **`256` packed step rows** (`16 × 16`), preserving the full 16-row DFlash2 speculative verify tree per lane with 40–72 tok/s per user.
-   - Pass **`--allow-wide-batch --max-concurrent-requests 32`** to unlock 17–32 lanes for offline/multi-agent batch throughput (up to **1,408 tok/s** on Qwen4-35B-A3B and **971 tok/s** on Qwen3.8-Flash-Next).
+   - Pass **`--allow-wide-batch --max-concurrent-requests 32`** to unlock 17–32 lanes for offline/multi-agent batch throughput (up to **2,059.6 tok/s** live HTTP on Qwen4-35B-A3B and **1,258.2 tok/s** on Qwen3.8-Flash-Next).
    - Migrated all 11 Metal decode kernels (33 binding sites) from inline lane buffers to **`AddressTable`**, removing the Metal 31-buffer argument ceiling.
 
 2. **M5 Ultra 64/80-Core Metal 4.0 Calibration**
