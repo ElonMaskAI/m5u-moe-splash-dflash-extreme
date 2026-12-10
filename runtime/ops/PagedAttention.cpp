@@ -289,13 +289,18 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
           std::min<uint64_t>(historyBlocks, tileRows * (uint64_t{variant.selectedBlocks} + 1));
       const uint64_t units = (blocks + SPLASH_SPARSE_PARTITION_BLOCKS - 1) / SPLASH_SPARSE_PARTITION_BLOCKS;
       const uint32_t batchLanes = static_cast<uint32_t>(std::max<size_t>(1, sequences.size()));
+      // On M5 Ultra (minSplits >= 64), cap B1 (batchLanes == 1) to 32 splits
+      // to halve fp32 partial writeback and sequential sparse_reduce loops while
+      // still launching 128-256 threadgroups across 80 cores.
       const uint32_t effectiveMinSplits =
-          minSplits >= 64u ? std::max<uint32_t>(8u, (minSplits + batchLanes - 1u) / batchLanes) : minSplits;
+          minSplits >= 64u
+              ? (batchLanes == 1u ? 32u : std::max<uint32_t>(8u, (minSplits + batchLanes - 1u) / batchLanes))
+              : minSplits;
       const uint64_t want = std::max<uint64_t>(
           (blocks + splitBlocks - 1) / splitBlocks,
           std::min<uint64_t>(effectiveMinSplits, units));
       const uint32_t maxSplits = kv::kAttentionMaximumSplits / tiles;
-      const uint32_t cap = (minSplits >= 64u && batchLanes > 1)
+      const uint32_t cap = minSplits >= 64u
                                ? std::min(effectiveMinSplits, maxSplits)
                                : std::max(splits, std::min(effectiveMinSplits, maxSplits));
       splits = std::min(cap, static_cast<uint32_t>(std::clamp<uint64_t>(want, 1, maxSplits)));

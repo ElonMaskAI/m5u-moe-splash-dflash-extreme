@@ -28,6 +28,7 @@
 #include "ops/RoPE.hpp"
 #include "ops/RowCopy.hpp"
 #include "ops/Sampling.hpp"
+#include "ops/StateCodec.hpp"
 #include "ops/Vision.hpp"
 
 #include <algorithm>
@@ -2352,6 +2353,7 @@ struct Runtime::Impl {
     if (!capturesInDecode())
       return;
     CommandGraph graph;
+    encodeCaptureWindowCopy(graph, stateLane, states.window(stateLane));
     encodeCapture(graph, lane, stateLane, states.current(stateLane), states.window(stateLane), 1, 0,
                   {1, kDraftRows, ops::verifyLaneCap(kDraftRows, 1)});
     backend.preparePipelines(graph.dispatches());
@@ -2676,8 +2678,9 @@ struct Runtime::Impl {
   // cycle gives the lane, which the runtime chooses for the cycle, so a
   // boundary past the rows the cycle may retain is one its acceptance falls
   // short of: the cycle neither folds nor seals it, and the engine reserves
-  // it again for the next. Its window starts as a copy of the lane's as the
-  // cycle finds it, whose older rows the capture's own overwrite
+  // it again for the next. Its window starts as a GPU copy of the lane's as the
+  // cycle finds it (encodeDecodeCaptureWindowCopies, before the draft's commit
+  // updates the lane's), whose older rows the capture's own overwrite
   // (encodeDecodeCaptures), and its lengths are those of the lane's with the
   // rows before the boundary, a cached state's.
   void prepareDecodeCapture(const Request &entry, const ModelBatchItem &item,
@@ -2697,7 +2700,6 @@ struct Runtime::Impl {
         advanceDraftContext(states.metadata(entry.stateLane).lengths, capture.tokens,
                             item.logicalPosition, capture.tokens, false, true);
     states.validateLengths(laneResult.captureLengths, true);
-    states.copyWindow(entry.stateLane, *reservation);
     laneResult.capture = reservation;
   }
 
@@ -3194,6 +3196,42 @@ struct Runtime::Impl {
     targetModel->addStateCommit(graph, std::move(buffers), step);
   }
 
+  static ops::StateCodecShape windowCopyShape(uint64_t bytes) {
+    constexpr uint64_t kRowBytes = uint64_t{SPLASH_STATE_CODEC_BLOCK} * ops::elementBytes(ops::GdnStateFormat::BFloat16);
+    const uint64_t rows = bytes / kRowBytes;
+    if (!bytes || bytes % kRowBytes != 0 || rows > std::numeric_limits<uint32_t>::max())
+      throw std::invalid_argument("invalid context window copy extent");
+    return {.layers = 1,
+            .rows = static_cast<uint32_t>(rows),
+            .columns = SPLASH_STATE_CODEC_BLOCK,
+            .stateLayerBytes = bytes,
+            .codesLayerBytes = bytes,
+            .format = ops::GdnStateFormat::BFloat16};
+  }
+
+  void encodeCaptureWindowCopy(CommandGraph &graph, uint32_t stateLane, const MetalBuffer &window) const {
+    const MetalBuffer &source = states.window(stateLane);
+    ops::StateCodec::addCopy(graph, source, window, windowCopyShape(source.sizeBytes()));
+  }
+
+  // Copies each capturing lane's draft context window on the GPU into its
+  // reserved state's window before encodeDraftStateCommitBatch overwrites the
+  // lane's window with this cycle's retained rows, avoiding a synchronous CPU
+  // memcpy on the decode dispatch path.
+  void encodeDecodeCaptureWindowCopies(CommandGraph &graph, std::span<Request *const> entries,
+                                       std::span<const ModelBatchItem> items,
+                                       std::span<const uint32_t> maximumRetained) const {
+    for (uint32_t lane = 0; lane < entries.size(); ++lane) {
+      for (const StateCapture &capture : items[lane].stateCaptures) {
+        const uint32_t rows = static_cast<uint32_t>(capture.tokens - items[lane].logicalPosition);
+        if (rows > maximumRetained[lane])
+          continue;
+        const QwenCachedBuffers &state = static_cast<QwenStateReservation &>(*capture.reservation).buffers();
+        encodeCaptureWindowCopy(graph, entries[lane]->stateLane, state.window->buffer());
+      }
+    }
+  }
+
   // The state each lane's cycle captures (ModelBatchItem::stateCaptures), at
   // the page boundary its retained rows reach: the lane's state after the
   // rows it retained this cycle before the boundary, which its next cycle
@@ -3267,6 +3305,7 @@ struct Runtime::Impl {
     if (plainRows)
       return;
 #endif
+    encodeDecodeCaptureWindowCopies(graph, entries, items, maximumRetained);
     encodeDraftStateCommitBatch(graph, entries, items, step);
     encodeDecodeCaptures(graph, entries, items, maximumRetained, step);
   }

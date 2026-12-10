@@ -31,9 +31,9 @@ public:
     image_.copy({name, ggml::kBF16, tensor.offset, 1, tensor.bytes, {}, tensor.file});
   }
 
-  // A projection of `columns` inputs: its parts' rows in order, af4g64 planes.
+  // A projection of `columns` inputs: its parts' rows in order, af8g64 planes.
   void projection(std::initializer_list<std::pair<std::string, uint64_t>> parts, uint64_t columns) {
-    const QuantFormat &format = kQuantFormats[GGUF_FMT_AF4G64];
+    const QuantFormat &format = kQuantFormats[GGUF_FMT_AF8G64];
     std::vector<gguf::TensorRows> sources;
     uint64_t rows = 0;
     for (const auto &[name, count] : parts) {
@@ -42,7 +42,7 @@ public:
                          {.bfloat16 = &tensor}});
       rows += count;
     }
-    gguf::Repack repack = image_.planes(GGUF_FMT_AF4G64, rows, columns, parts.begin()->first);
+    gguf::Repack repack = image_.planes(GGUF_FMT_AF8G64, rows, columns, parts.begin()->first);
     repack.sources = std::move(sources);
     image_.repack(std::move(repack));
   }
@@ -130,7 +130,7 @@ DraftCheckpointLoader::DraftCheckpointLoader(metal::MetalBackend &backend, Weigh
 }
 
 WeightFile DraftCheckpointLoader::open(size_t index) {
-  return loadImage(backend_, images_, "draft/", {planned_, &planned_->images[index]},
+  return loadImage(backend_, images_, "draft-af8g64/", {planned_, &planned_->images[index]},
                    [planned = planned_] { planned->checkpoint.checkUnchanged(); });
 }
 

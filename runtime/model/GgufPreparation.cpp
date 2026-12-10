@@ -58,7 +58,7 @@ void requireRange(uint64_t offset, uint64_t bytes, uint64_t available) {
 
 // How readRows reads a tensor's rows: as stored, or as its format's native
 // rows, which it builds from a quantized safetensors tensor's tensors, from
-// a GGUF's NVFP4 rows, by quantizing a draft's BF16 weight (into af4g64),
+// a GGUF's NVFP4 rows, by quantizing a draft's BF16 weight (into af4g64 or af8g64),
 // from a tensor of BF16 or F16 values, a GGUF's or a checkpoint's (into
 // Q8_0, or exactly into MXFP8), or from E4M3 values and their tensor scale
 // (into BF16's form of 64-element blocks).
@@ -170,16 +170,21 @@ void readSafetensorsRows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
   }
 }
 
-// A group of 64 BF16 weights as MLX's affine quantization rounds it to 4 bits
-// (mlx.core.quantize, its Metal kernel), in float, into a native af4g64
-// block: the range runs from the minimum to the maximum or 0, whichever is
-// greater, the end of the range farther from zero is the bias, the scale is
-// adjusted so that 0 falls on a code unless that code is 0, each code is
-// round((w - bias) / scale), halves away from zero, clamped to [0, 15], and
-// scale and bias are stored as BF16. The loops have no early exit, so they
-// vectorize; the sign of a zero minimum or maximum, which the order of a
-// vector reduction may change, does not reach any output.
+// A group of 64 BF16 weights as MLX's affine quantization rounds it to Bits
+// (4 or 8) bits (mlx.core.quantize, its Metal kernel), in float, into a native
+// af4g64 (36B: bf16 scale, bf16 bias, 32B packed nibbles) or af8g64 (68B: bf16
+// scale, bf16 bias, 64B uint8 codes) block: the range runs from the minimum to
+// the maximum or 0, whichever is greater, the end of the range farther from
+// zero is the bias, the scale is adjusted so that 0 falls on a code unless that
+// code is 0, each code is round((w - bias) / scale), halves away from zero,
+// clamped to [0, (1 << Bits) - 1], and scale and bias are stored as BF16. The
+// loops have no early exit, so they vectorize; the sign of a zero minimum or
+// maximum, which the order of a vector reduction may change, does not reach any
+// output.
+template <uint32_t Bits>
 void quantizeGroup(const uint8_t *weights, uint8_t *block) {
+  static_assert(Bits == 4 || Bits == 8, "affine BF16 quantization supports 4 or 8 bits");
+  constexpr float kMaxCode = static_cast<float>((1u << Bits) - 1u);
   std::array<float, 64> w;
   bool finite = true;
   for (size_t i = 0; i < w.size(); ++i) {
@@ -196,7 +201,7 @@ void quantizeGroup(const uint8_t *weights, uint8_t *block) {
   }
   maximum = std::max(0.0F, maximum);
   const bool minimumEdge = std::fabs(minimum) > std::fabs(maximum);
-  float step = std::max((maximum - minimum) / 15.0F, 1e-7F);
+  float step = std::max((maximum - minimum) / kMaxCode, 1e-7F);
   if (!minimumEdge) step = -step;
   const float edge = minimumEdge ? minimum : maximum;
   const float q0 = std::round(edge / step);
@@ -207,29 +212,41 @@ void quantizeGroup(const uint8_t *weights, uint8_t *block) {
   }
   std::array<uint8_t, 64> code;
   for (size_t i = 0; i < w.size(); ++i)
-    code[i] = static_cast<uint8_t>(std::clamp(std::round((w[i] - offset) / step), 0.0F, 15.0F));
+    code[i] = static_cast<uint8_t>(std::clamp(std::round((w[i] - offset) / step), 0.0F, kMaxCode));
   const uint16_t scale = roundBfloat16(step), bias = roundBfloat16(offset);
   std::memcpy(block, &scale, 2);
   std::memcpy(block + 2, &bias, 2);
-  for (size_t i = 0; i < w.size(); i += 2) block[4 + i / 2] = static_cast<uint8_t>(code[i] | code[i + 1] << 4);
+  if constexpr (Bits == 4) {
+    for (size_t i = 0; i < w.size(); i += 2) block[4 + i / 2] = static_cast<uint8_t>(code[i] | code[i + 1] << 4);
+  } else {
+    std::memcpy(block + 4, code.data(), w.size());
+  }
 }
 
-// Native af4g64 bytes [column, column + span) of `count` rows of a BF16
-// weight from source row `start` on, back to back, each group quantized as
+// Native af4g64 or af8g64 bytes [column, column + span) of `count` rows of a
+// BF16 weight from source row `start` on, back to back, each group quantized as
 // MLX's affine quantization rounds it. One read per run of rows when they are
 // read whole, else per row.
 void quantizeRows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, uint64_t column, uint64_t span,
                   uint8_t *to) {
-  const QuantFormat &format = kQuantFormats[GGUF_FMT_AF4G64];
-  if (gguf_format_of(rows.type) != GGUF_FMT_AF4G64 || column % format.block_bytes || span % format.block_bytes)
-    throw GgufError("a BF16 weight is quantized into whole af4g64 groups: " + rows.name);
+  const uint32_t id = gguf_format_of(rows.type);
+  if (id != GGUF_FMT_AF4G64 && id != GGUF_FMT_AF8G64)
+    throw GgufError("a BF16 weight is quantized into whole af4g64 or af8g64 groups: " + rows.name);
+  const QuantFormat &format = kQuantFormats[id];
+  if (column % format.block_bytes || span % format.block_bytes)
+    throw GgufError("a BF16 weight is quantized into whole af4g64 or af8g64 groups: " + rows.name);
   const uint64_t groupBytes = format.block_elements * 2, groups = rows.rowBytes / format.block_bytes;
   const uint64_t perRead = span == rows.rowBytes ? count : 1, spanGroups = span / format.block_bytes;
   std::vector<uint8_t> weights(perRead * spanGroups * groupBytes);
   for (uint64_t row = 0; row < count; row += perRead) {
     rows.safetensors.bfloat16->read(((start + row) * groups + column / format.block_bytes) * groupBytes, weights);
-    for (uint64_t group = 0; group < perRead * spanGroups; ++group)
-      quantizeGroup(weights.data() + group * groupBytes, to + row * span + group * format.block_bytes);
+    if (id == GGUF_FMT_AF4G64) {
+      for (uint64_t group = 0; group < perRead * spanGroups; ++group)
+        quantizeGroup<4>(weights.data() + group * groupBytes, to + row * span + group * format.block_bytes);
+    } else {
+      for (uint64_t group = 0; group < perRead * spanGroups; ++group)
+        quantizeGroup<8>(weights.data() + group * groupBytes, to + row * span + group * format.block_bytes);
+    }
   }
 }
 

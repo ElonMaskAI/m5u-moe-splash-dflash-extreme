@@ -92,15 +92,44 @@ constexpr uint64_t matrixBytesInFlight(uint32_t bits16) noexcept {
 
 // The matrix tile's split of a unit of `bits16` sixteenths of a bit per
 // weight on a device of `bytesPerSecond` (MatrixLaw); a unit of no known bits
-// as the most a format stores.
-uint32_t matrixSplits(const MatrixLaw &law, uint32_t n, uint32_t k, uint32_t bits16, uint64_t bytesPerSecond) {
-  const uint64_t grid = n / GGUF_COLUMN_COLUMNS, inFlight = matrixBytesInFlight(bits16 ? bits16 : kMostWeightBits16),
+// as the most a format stores. When `law.partialTrafficWeight` and `rows` are
+// non-zero, balances latency-limited weight streaming against device-coherent
+// fp32 partial R/W traffic (analogous to stagedTime) so 8-16 row decode/verify
+// projections on high-bandwidth Ultra GPUs do not over-split.
+uint32_t matrixSplits(const MatrixLaw &law, uint32_t n, uint32_t k, uint32_t rows, uint32_t bits16,
+                      uint64_t bytesPerSecond) {
+  const uint64_t grid = n / GGUF_COLUMN_COLUMNS, bits = bits16 ? bits16 : kMostWeightBits16,
+                 inFlight = matrixBytesInFlight(bits),
                  need = bytesPerSecond / 1'000'000 * law.latencyNanoseconds / 1'000;
-  uint32_t splits = 1;
-  while (splits < law.maximumSplits && grid * splits * inFlight < need && k / (2 * splits) >= law.partitionInputs &&
-         (k / 32) % (2 * splits) == 0)
-    splits *= 2;
-  return splits;
+  if (!law.partialTrafficWeight || !rows) {
+    uint32_t splits = 1;
+    while (splits < law.maximumSplits && grid * splits * inFlight < need && k / (2 * splits) >= law.partitionInputs &&
+           (k / 32) % (2 * splits) == 0)
+      splits *= 2;
+    return splits;
+  }
+  if (!need) return 1;
+  const uint64_t weightBytes = uint64_t{n} * k * bits / (16 * 8);
+  uint32_t best = 1;
+  uint64_t least = UINT64_MAX;
+  for (uint32_t splits = 1; splits <= law.maximumSplits && (k / 32) % splits == 0 &&
+                            (splits == 1 || k / splits >= law.partitionInputs);
+       splits *= 2) {
+    const uint64_t gridInFlight = grid * splits * inFlight;
+    const uint64_t weightCost =
+        gridInFlight < need
+            ? static_cast<uint64_t>(static_cast<unsigned __int128>(weightBytes) * need / gridInFlight)
+            : weightBytes;
+    const uint64_t partialBytes =
+        splits > 1 ? uint64_t{law.partialTrafficWeight} * 2 * splits * rows * n * sizeof(float) : 0;
+    const uint64_t cost = weightCost + partialBytes;
+    if (cost < least) {
+      least = cost;
+      best = splits;
+    }
+    if (gridInFlight >= need) break;
+  }
+  return best;
 }
 
 // The waves of a dispatch of `groups` threadgroups of a staged tile on
@@ -266,7 +295,8 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   // tile runs bf16 activations alone, unmeasured against them.
   if (p.matrixSplits && k / 32 >= GGUF_COLUMN_SPLITS && !unit.decodeInt8Takes)
     return {.tile = LinearTile::GgufMatrix,
-            .splits = matrixSplits(*p.matrixSplits, n, k, unit.weightBits16, calibration.memoryBytesPerSecond)};
+            .splits = matrixSplits(*p.matrixSplits, n, k, step == StepKind::Decode ? w.rows : 0u, unit.weightBits16,
+                                   calibration.memoryBytesPerSecond)};
   return stagedProjection(calibration, step, w, unit, pairTensors);
 }
 
@@ -401,7 +431,7 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
     configurations.front().splits = columnSplits(p.columnSplits, n, k, kLeastWeightBits16, cores);
   if (configurations.front().tile == LinearTile::GgufMatrix) {
     configurations.front().splits =
-        matrixSplits(*p.matrixSplits, n, k, kLeastWeightBits16, calibration.memoryBytesPerSecond);
+        matrixSplits(*p.matrixSplits, n, k, 0u, kLeastWeightBits16, calibration.memoryBytesPerSecond);
     return configurations;
   }
   if (registers(p.decodeRegister, FormatClass::FourBitsOrMore, tableTiles(w.rows), n / GGUF_TILE_COLUMNS, cores))
@@ -536,9 +566,10 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   // block's route fewer), and the shared slices' tiles.
   const MoePartitionLaw &law = calibration.moe.partitions;
   if (step == StepKind::Decode && config.expertTile == MoeExpertTile::M8 && law.waves) {
-    const double tiles =
-        shape.experts * (1.0 - std::pow(1.0 - double(shape.expertsPerToken) / shape.experts, rows)) +
-        shape.sharedSlices * double((rows + 7) / 8);
+    double distinct = shape.experts * (1.0 - std::pow(1.0 - double(shape.expertsPerToken) / shape.experts, rows));
+    if (rows > 1 && law.verifyOverlap > 0.0)
+      distinct = std::max<double>(shape.expertsPerToken, distinct * law.verifyOverlap);
+    const double tiles = distinct + shape.sharedSlices * double((rows + 7) / 8);
     const auto partitions = [&](uint32_t columns) -> uint8_t {
       const double perCore = columns * tiles / calibration.cores;
       return perCore < law.occupancy.saturating ||

@@ -25,13 +25,26 @@ struct Planes {
   device uchar *w0, *w1, *meta;
 };
 
-// A threadgroup's memory: the codebook formats' pair table, each simdgroup's sums of one fragment, and the split's
-// arrival. (Folding them in two rounds through half of it, the upper simdgroups' sums added into the lower ones'
-// first, took 6% more time over Inkling-2-Mini's k, o and k|v at 3 to 16 rows on a 12-core M6.)
+// A threadgroup's memory for standard matrix projections: `table` is only read
+// during the K loop, `parts` is only written/read during the post-K fragment
+// fold (behind a threadgroup barrier), and `arrival` is only written/read in
+// split_arrive_last after the last fragment fold (behind a threadgroup
+// barrier). Unioning them shrinks threadgroup memory from 17,412 B to exactly
+// 16,384 B (16 KiB), avoiding the >16 KiB occupancy cliff.
 struct Shared {
+  union {
+    half2 table[kQuantPairTableEntries];
+    float parts[GGUF_COLUMN_SPLITS][kMatrixFragmentRows][GGUF_COLUMN_COLUMNS];
+    uint arrival;
+  };
+};
+static_assert(sizeof(Shared) <= 16384, "gguf_matrix::Shared must fit within 16 KiB");
+
+// Separate non-unioned threadgroup memory for `project_hyper_mix`, which reuses
+// `table` across all 4 stream iterations while overwriting `parts` each stream.
+struct HyperMixShared {
   half2 table[kQuantPairTableEntries];
   float parts[GGUF_COLUMN_SPLITS][kMatrixFragmentRows][GGUF_COLUMN_COLUMNS];
-  uint arrival;
 };
 
 // The outputs a thread folds of a fi: elements t and t + 256 of its 16 x 32.
@@ -82,6 +95,8 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
         });
   });
   if (p.splits == 1) return;
+  // Ensure all threads have finished reading `shared.parts` before thread 0 writes `shared.arrival`.
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   // One counter per 32 destination columns of each row group.
   device atomic_uint *counter =
       counters + rows_group * (p.out_stride / GGUF_COLUMN_COLUMNS) + destination0 / GGUF_COLUMN_COLUMNS;
@@ -108,7 +123,7 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
 // traffic.
 inline void project_hyper_mix(device const bfloat *input, Planes planes, device const bfloat *normalized,
                               device bfloat *output, const GgufColumnParams p, uint tile, uint rows_group, uint sg,
-                              uint lane, threadgroup Shared &shared) {
+                              uint lane, threadgroup HyperMixShared &shared) {
   const uint tid = sg * 32 + lane, K = p.input_size, groups = K / 32;
   const uint hidden = p.out_stride / HYPER_CONNECTION_MAXIMUM_STREAMS;
   const uint row0 = rows_group * kMatrixFragmentRows, live = min(p.rows - row0, uint(kMatrixFragmentRows));
@@ -199,7 +214,7 @@ kernel void gguf_matrix_u_m16(GGUF_MATRIX_ARGS, device bfloat *output [[buffer(4
                               constant GgufColumnParams &p [[buffer(8)]], GGUF_MATRIX_THREAD_ARGS) {
   (void)partials;
   (void)counters;
-  threadgroup gguf_matrix::Shared shared;
+  threadgroup gguf_matrix::HyperMixShared shared;
   gguf_matrix::project_hyper_mix(input, {w0, w1, meta}, normalized, output, p, group.x, group.z, sg, lane, shared);
 }
 #define GGUF_MATRIX_ROWS(F, R)                                                                                 \

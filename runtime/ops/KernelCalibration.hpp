@@ -106,6 +106,11 @@ struct MatrixLaw final {
   uint32_t latencyNanoseconds;
   uint32_t partitionInputs;
   uint32_t maximumSplits;
+  // When non-zero, penalize device-coherent fp32 partial R/W traffic
+  // (`partialTrafficWeight * 2 * splits * rows * n * sizeof(float)`) against
+  // latency-limited weight streaming in decode `matrixSplits` so high-bandwidth
+  // Ultra GPUs do not over-split 8-16 row decode/verify projections.
+  uint32_t partialTrafficWeight = 0;
 };
 
 struct ProjectionCalibration final {
@@ -245,6 +250,10 @@ struct MoePartitionLaw final {
   StagedOccupancy occupancy;
   uint32_t fromWaves;
   uint32_t waves;
+  // Multi-row decode/verify distinct-expert overlap discount (0 = independent
+  // birthday formula). On correlated verify-tree rows (rows = 2..8), distinct
+  // experts are ~0.62x of the independent formula.
+  double verifyOverlap = 0.0;
 };
 
 // The MoE expert passes' tiles (selectMoe).
@@ -535,9 +544,22 @@ inline constexpr ProjectionCalibration kApple10LargeProjection = [] {
   return row;
 }();
 
-// M5 Ultra (Apple10, 64 and 80 cores): inherits the large Apple10 projection row.
+// M5 Ultra (Apple10, 64 and 80 cores): inherits the large Apple10 projection
+// row, adding fp32 partial traffic accounting to the matrix tile's split law so
+// 8-16 row B1 decode/verify projections do not over-split when coherent partial
+// R/W outweighs wave fill.
 inline constexpr uint32_t kApple10UltraGpuCores = 64;
-inline constexpr ProjectionCalibration kApple10UltraProjection = kApple10LargeProjection;
+inline constexpr MatrixLaw kApple10UltraMatrixLaw{
+    .latencyNanoseconds = kMatrixLaw.latencyNanoseconds,
+    .partitionInputs = kMatrixLaw.partitionInputs,
+    .maximumSplits = kMatrixLaw.maximumSplits,
+    .partialTrafficWeight = 2,
+};
+inline constexpr ProjectionCalibration kApple10UltraProjection = [] {
+  ProjectionCalibration row = kApple10LargeProjection;
+  row.matrixSplits = kApple10UltraMatrixLaw;
+  return row;
+}();
 
 // Apple11 takes Apple10's row but for the 16-row lane from 4.5 bits: the M6's
 // 16-row tile takes as long a wave as its 8-row tile there (5120-input Q4_K,
@@ -751,8 +773,10 @@ inline constexpr MoePartitionLaw kApple10MoePartitions{kApple10StagedLaw.tile, 1
 inline constexpr MoePartitionLaw kApple10ProMoePartitions{kApple10StagedLaw.tile, 2, 12};
 // M5 Ultra (80-core measured): fromWaves = 2 beat fromWaves = 1 by 5.1-13.1%
 // on both 35B Q6_K and Flash-Next Q4_K, matching the M5 Pro's 15 GB/s per-core
-// regime rather than the M5 Max's.
-inline constexpr MoePartitionLaw kApple10UltraMoePartitions{kApple10StagedLaw.tile, 2, 12};
+// regime rather than the M5 Max's. Multi-row M8 verify trees route to ~0.62x
+// the independent birthday formula's distinct experts (e.g. 43 vs 74.75 on
+// Flash-Next), keeping Qwen4 m8_down on faster k=1 instead of m8k2_down.
+inline constexpr MoePartitionLaw kApple10UltraMoePartitions{kApple10StagedLaw.tile, 2, 12, 0.62};
 
 // A step of at most MoeCalibration::narrowRows rows reads its rows in place,
 // each staged expert tile multiplying all of them (16 at 9 to 16 rows) however

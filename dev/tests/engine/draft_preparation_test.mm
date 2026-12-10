@@ -81,8 +81,8 @@ void checkImage(const std::vector<uint8_t> &image, const model::gguf::Image &pla
     const Fmt f = Fmt(step.format);
     native.resize(size_t(step.rows) * rowBytes(f, uint32_t(step.columns)), 0);
     const Packed planes = repack(f, native, uint32_t(step.rows), uint32_t(step.columns), nullptr);
-    check(step.format == GGUF_FMT_AF4G64 && holds(image, step.plane0, planes.w0) && holds(image, step.meta, planes.meta),
-          plan.name + " " + step.sources.front().name + ": af4g64 planes of MLX's quantization");
+    check(step.format == GGUF_FMT_AF8G64 && holds(image, step.plane0, planes.w0) && holds(image, step.meta, planes.meta),
+          plan.name + " " + step.sources.front().name + ": af8g64 planes of MLX's quantization");
   }
 }
 
@@ -211,11 +211,11 @@ int main(int argc, char **argv) {
       for (size_t index = 0; index < loaded.size(); ++index)
         check(bytesOf(images.contents()[index].bytes) == loaded[index],
               std::string(images.contents()[index].component) + ": restored");
-      // The draft loader reads every projection as one af4g64 segment of the
+      // The draft loader reads every projection as one af8g64 segment of the
       // layout's sizes.
       const auto projection = [](const ops::Projection &p, uint32_t n, uint32_t k) {
         return p.outputSize == n && p.inputSize == k && p.blocks().segments.size() == 1 &&
-               p.blocks().segments.front().formatId == GGUF_FMT_AF4G64;
+               p.blocks().segments.front().formatId == GGUF_FMT_AF8G64;
       };
       bool read = draft.layers.size() == layout.layers && draft.files.size() == layout.layers + 1 &&
                   projection(draft.contextProjection, layout.hiddenSize, layout.targetHiddenSize()) &&

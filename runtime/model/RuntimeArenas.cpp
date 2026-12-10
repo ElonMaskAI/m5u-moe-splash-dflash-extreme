@@ -317,10 +317,10 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
 namespace {
 
 // A draft projection of `outputSize` by `inputSize` as its checkpoint stores
-// it: af4g64 planes (DraftCheckpoint).
+// it: af8g64 planes (DraftCheckpoint).
 ops::ProjectionShape draftShape(uint32_t outputSize, uint32_t inputSize) {
   return ops::Projection(outputSize, inputSize,
-                         ops::BlockWeights{{ops::QuantizedSegment::planes(GGUF_FMT_AF4G64, outputSize, inputSize, {},
+                         ops::BlockWeights{{ops::QuantizedSegment::planes(GGUF_FMT_AF8G64, outputSize, inputSize, {},
                                                                           {}, {})}})
       .shape();
 }

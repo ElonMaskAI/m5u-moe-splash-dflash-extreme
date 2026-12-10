@@ -14,7 +14,7 @@ struct DFlashDraftLayout;
 
 // A DFlash2 checkpoint as its repository releases it, config.json and BF16
 // safetensors -> the draft's block images (DFlashDraft.cpp), laid out as a
-// target's are (model/GgufImage.hpp): every projection quantized into af4g64
+// target's are (model/GgufImage.hpp): every projection quantized into af8g64
 // planes as MLX's affine quantization rounds it, every other tensor copied as
 // stored. The checkpoint is planned once; each image is written into memory
 // when it is opened.
