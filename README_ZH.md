@@ -1,5 +1,6 @@
 # Splash — M5 Ultra MoE 专版 (v2.4)
 
+[![官网](https://img.shields.io/badge/%E5%AE%98%E7%BD%91-m5u.fun-38bdf8.svg)](https://m5u.fun/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Apple%20M5%20Ultra%20(64%2F80--Core)-black.svg)](#硬件与模型定位)
 [![Models](https://img.shields.io/badge/MoE%20%2B%20DFlash2-Qwen4--35B--A3B%20%7C%20Qwen3.8--Flash--Next-0ea5e9.svg)](#实测性能apple-m5-ultra-80-核--256-gb)
@@ -9,7 +10,7 @@
 
 我们不做大而全的稠密模型妥协，也不迁就小显存笔记本。本仓库的每一项 Metal 4.0 标定、并发几何改造与可靠性加固，都只服务于一件事：**把 `Qwen4-35B-A3B` 与 `Qwen3.8-Flash-Next` 在 M5 Ultra 上的吞吐、延迟与长期稳定性推到物理极限。**
 
-> **作者写在前面**：开源与分享，才是 AI 时代最酷的精神。做这个项目的初衷很简单——就是想把踩过的坑、调出来的 Metal 4.0 优化和完整实测数据毫无保留地分享出来，帮更多手里有高端 Apple Silicon 的玩家真正把 AI 硬件资源用好用满，而不是像有些人只发一张跑分截图装腔作势，却藏着掖着不告诉你到底怎么做的。AI 时代，这种“跑分不开源”的逼，用 Gemini 的 Neon 花点业余时间就给它锤烂了——全部源码、启动参数、实测数据全部公开，欢迎拿去直接用、随便改、一起把社区生态越做越强。
+> **作者写在前面**：开源与分享，才是 Agentic AI 时代最酷的精神。做这个项目的初衷很简单——就是想把踩过的坑、调出来的 Metal 4.0 优化和完整实测数据毫无保留地分享出来，帮更多手里有高端 Apple Silicon 的玩家真正把 AI 硬件资源用好用满，而不是像有些人只发一张跑分截图装X，却藏着掖着不告诉你到底怎么做的。Agentic AI 时代，这种“跑分不开源”的X，用 Gemini 的 Neon 熬两个通宵就给它锤烂了——全部源码、启动参数、实测数据全部公开，欢迎拿去直接用、随便改、一起把社区生态越做越强。
 
 ---
 
