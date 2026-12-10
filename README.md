@@ -154,7 +154,10 @@ Run one dedicated model at a time to give it full 80-core GPU throughput and gen
 
 ## Documentation & Credits
 
+- Project Website (live benchmarks, one-line deploy & AI Agent prompt): [https://m5u.fun](https://m5u.fun)
 - Server options & CLI reference: [docs/server.md](docs/server.md)
 - API & OpenAI / Anthropic endpoints: [docs/api.md](docs/api.md)
 - Engine internals & Metal architecture: [docs/internals.md](docs/internals.md)
-- Based on upstream [incoai/splash](https://github.com/incoai/splash) (Apache-2.0 License, see [LICENSE](LICENSE)).
+- **Upstream Engine**: Based on [incoai/splash](https://github.com/incoai/splash) (see [LICENSE](LICENSE)).
+- **DFlash / DFlash2**: Credit to the DFlash block-diffusion speculative decoding work & DFlash2 draft weights (`incoai/Qwen4-35B-A3B-DFlash2`, `incoai/Qwen3.8-Flash-Next-DFlash2`) powering 3–4+ tok/step single-stream speedups.
+- **Alibaba & Qwen Team**: Deep appreciation for consistently open-sourcing compact, punch-above-their-weight MoE models (`Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`). Scaling parameter counts up is not hard—making small models genuinely strong takes real engineering taste and conviction.

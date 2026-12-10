@@ -154,7 +154,10 @@ make -j16 build/splash
 
 ## 文档与致谢
 
+- 项目官网（完整实测数据、懒人一句话抄作业、AI Agent 魔改提示词）：[https://m5u.fun](https://m5u.fun)
 - 服务端参数参考：[docs/server.md](docs/server.md)
 - OpenAI / Anthropic 接口说明：[docs/api.md](docs/api.md)
 - 引擎内部架构：[docs/internals.md](docs/internals.md)
-- 致谢上游项目 [incoai/splash](https://github.com/incoai/splash)（Apache-2.0 协议，详见 [LICENSE](LICENSE)）。
+- **上游引擎**：致谢 [incoai/splash](https://github.com/incoai/splash)（详见 [LICENSE](LICENSE)）。
+- **DFlash / DFlash2**：致谢 DFlash 块扩散投机解码技术与 DFlash2 草稿权重（`incoai/Qwen4-35B-A3B-DFlash2`、`incoai/Qwen3.8-Flash-Next-DFlash2`），让单流交互实现单步 3–4+ token 的极速体验。
+- **阿里巴巴与 Qwen 团队**：特别致敬阿里巴巴与 Qwen 团队的持续付出与开源分享——把参数做大并不难，堆料就是了，但把小尺寸 MoE（`Qwen4-35B-A3B`、`Qwen3.8-Flash-Next`）做得既小而美又能打，真正考验团队的实力与认知。
