@@ -101,6 +101,19 @@ Measured live against `./splash serve` (`stream=true`, `temperature=0`, 256 outp
 | **Qwen3.8-Flash-Next** (`UD-Q4_K_XL`, INT8) | `4,420 tok/s` (`7.29s`) | `176.0` | **`927.2`** (`57.9`/lane) | **`1,248.9`** (`39.0`/lane) | **`208.5`** | **`972.1`** (`60.8`/lane) | **`1,258.2`** (`39.3`/lane) |
 | **Qwen3.8-Flash-Next** (`UD-Q6_K_XL`, INT8) | `4,281 tok/s` (`7.52s`) | `151.1` | **`799.8`** (`50.0`/lane) | **`1,113.0`** (`34.8`/lane) | `175.9` | **`867.0`** (`54.2`/lane) | **`1,191.7`** (`37.2`/lane) |
 
+#### Ultra-Long Context Scaling (64K / 128K / 256K Live HTTP SSE — Near-Zero Decode Drop)
+
+Measured on `./splash serve` with uncached Cold Prefill + shared long-context prefix & unique per-lane prompts (steady-state concurrent decode):
+
+| Model / Context | Cold Prefill | 1b Decode | 16b Decode | 32b Decode |
+| --- | ---: | ---: | ---: | ---: |
+| **Qwen4-35B-A3B Q6** · **64K** (`64.4K tok`) | `8,644 tok/s` (`7.45s`) | `212.5` | **`1,290.9`** (`80.7`/lane) | **`1,733.2`** (`54.2`/lane) |
+| **Qwen4-35B-A3B Q6** · **128K** (`128.9K tok`) | `8,342 tok/s` (`15.45s`) | **`253.9`** | **`1,285.6`** (`80.4`/lane) | **`1,747.2`** (`54.6`/lane) |
+| **Qwen4-35B-A3B Q6** · **256K** (`249.7K tok`) | **`7,868 tok/s`** (`31.73s`) | **`237.6`** | **`1,220.8`** (`76.3`/lane) | **`1,538.5`** (`48.1`/lane) |
+| **Qwen3.8-Flash-Next Q4** · **64K** (`64.4K tok`) | `4,267 tok/s` (`15.10s`) | `206.4` | **`979.9`** (`61.2`/lane) | **`1,241.3`** (`38.8`/lane) |
+| **Qwen3.8-Flash-Next Q4** · **128K** (`128.9K tok`) | `4,183 tok/s` (`30.81s`) | `194.0` | **`975.9`** (`61.0`/lane) | **`1,313.3`** (`41.0`/lane) |
+| **Qwen3.8-Flash-Next Q4** · **256K** (`249.7K tok`) | **`4,047 tok/s`** (`61.71s`) | **`205.4`** | **`961.4`** (`60.1`/lane) | **`1,226.5`** (`38.3`/lane) |
+
 ---
 
 ## Hardware & Model Focus
