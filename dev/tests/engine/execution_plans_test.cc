@@ -31,7 +31,7 @@ constexpr std::array draftShapes{
     DraftAttentionShape{5120, 1280, 6144, 4096, 32, 8, 128},
     DraftAttentionShape{2048, 512, 6144, 4096, 32, 8, 128}};
 constexpr MoeShape routedShape{2048, 256, 8, 512};
-// A decode step's most rows: capped at SPLASH_MAXIMUM_STEP_ROWS (128).
+// A decode step's most rows: SPLASH_MAXIMUM_STEP_ROWS (256).
 constexpr uint32_t kStepRows = SPLASH_MAXIMUM_STEP_ROWS;
 // A MoE target of F32 routers.
 constexpr uint32_t kRouterFormat = QuantizedSegment::kFloat32;

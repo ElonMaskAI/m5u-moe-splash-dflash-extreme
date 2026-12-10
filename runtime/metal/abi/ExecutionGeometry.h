@@ -40,11 +40,10 @@
 // 2.7 ms a cycle on a 36 GB M5 Max, Qwen3.6-35B-A3B and Qwen3.8-27B). Lane
 // bindings address lanes via AddressTable (kernels/common/lane_bindings.h).
 #define SPLASH_MAXIMUM_BATCH_WIDTH 16u
-// The most packed rows in a single decode step, decoupled from
-// SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS so 16-lane batches
-// fit within the 128-row staged decode tiles and arenas without explosion
-// (at 16 lanes each lane is dynamically capped to at most 8 verify rows).
-#define SPLASH_MAXIMUM_STEP_ROWS 128u
+// The most packed rows in a single decode step: 16 lanes * 16 verify rows = 256,
+// so 9-16 concurrent lanes keep the full 16-row DFlash2 speculative verify tree
+// (rows 1..128 run the staged/matrix decode tiles; rows 129..256 run GgufPrefill).
+#define SPLASH_MAXIMUM_STEP_ROWS 256u
 // The lanes a runtime runs unless its start asks for others: Splash 1.7.0's
 // four, whose memory and context a default start keeps. More
 // lanes cost each a lane state, its arenas' share and, past four, context

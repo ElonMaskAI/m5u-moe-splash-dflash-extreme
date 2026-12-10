@@ -95,9 +95,15 @@ template <class Layout, class Layer> struct QwenTargetWeights final : QwenTarget
 // fragments: the decode arena's row and target step tensors, and a target's
 // own step scratch (Qwen4Steps).
 [[nodiscard]] constexpr uint32_t decodeStorageRows(uint32_t lanes) noexcept {
-  static_assert(ExecutionLimits::stepRows(SPLASH_MAXIMUM_BATCH_WIDTH) <= ops::kMaximumStagedRows,
-                "the decode tiles hold a decode step of the most lanes");
+  static_assert(ExecutionLimits::stepRows(SPLASH_MAXIMUM_BATCH_WIDTH) == SPLASH_MAXIMUM_STEP_ROWS,
+                "a decode step of the most lanes fills the maximum step rows");
   const uint32_t rows = ExecutionLimits::stepRows(lanes);
+  if (rows > ops::kMaximumStagedRows) {
+    const uint32_t prefillStorage = (rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
+    return std::max({prefillStorage, ops::stagedStorageRows(ops::kMaximumStagedRows, false),
+                     ops::stagedStorageRows(ops::kMaximumStagedRows, false, true),
+                     ops::matrixStorageRows(ops::kMaximumStagedRows)});
+  }
   return std::max({ops::stagedStorageRows(rows, false), ops::stagedStorageRows(rows, false, true),
                    ops::matrixStorageRows(rows)});
 }

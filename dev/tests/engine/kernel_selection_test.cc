@@ -1580,8 +1580,8 @@ void rotatedDecodePlansHold(const std::string &name, const ExecutionPlans &plans
     ProjectionShape shape = p.shape();
     shape.rotated = true;
     // The scratch of each rows' plans, every epilogue a decode step runs.
-    std::vector<LinearScratchSize> needs(kMaximumStagedRows + 1);
-    for (uint32_t rows = 1; rows <= kMaximumStagedRows; ++rows) {
+    std::vector<LinearScratchSize> needs(SPLASH_MAXIMUM_STEP_ROWS + 1);
+    for (uint32_t rows = 1; rows <= SPLASH_MAXIMUM_STEP_ROWS; ++rows) {
       const LinearEpilogue pairs = rows <= kMaximumDecodeTileRows ? LinearEpilogue::GateUp : LinearEpilogue::UpWithGate;
       for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, pairs}) {
         const LinearWorkload w{{c.n, c.k}, rows, epilogue};
@@ -1592,7 +1592,7 @@ void rotatedDecodePlansHold(const std::string &name, const ExecutionPlans &plans
         const LinearConfig config =
             selectProjection(plans.calibration(), Int8Activations::On, StepKind::Decode, w, int8Formats(units),
                              pair ? std::span<const UnitFormats>(tensors) : std::span<const UnitFormats>{});
-        if (rows >= 16 && config.decodeInt8 != int8Tiles)
+        if (rows >= 16 && rows <= kMaximumStagedRows && config.decodeInt8 != int8Tiles)
           misses.push_back(name + " " + c.name + " rows " + std::to_string(rows) + " e" +
                            std::to_string(unsigned(epilogue)) + ": a decode plan " +
                            (int8Tiles ? "keeps bf16 activations" : "runs int8 activations"));
