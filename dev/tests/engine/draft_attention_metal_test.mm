@@ -698,13 +698,19 @@ void packedContextCommit(MetalBackend &backend, DraftAttentionShape shape) {
   const uint64_t ringElements = ringElementsOf(shape);
   Random random(0x7061636bULL + shape.hiddenSize + shape.qkvSize);
   const std::array<LaneRows, kLanes> packed{{{0, 5}, {5, 8}, {13, 1}, {14, 6}, {20, 3}, {23, 2}, {25, 7}, {32, 4},
-                                             {36, 5}, {41, 8}, {49, 1}, {50, 6}, {56, 3}, {59, 2}, {61, 7}, {68, 4}}};
+                                             {36, 5}, {41, 8}, {49, 1}, {50, 6}, {56, 3}, {59, 2}, {61, 7}, {68, 4},
+                                             {72, 5}, {77, 8}, {85, 1}, {86, 6}, {92, 3}, {95, 2}, {97, 7}, {104, 4},
+                                             {108, 5}, {113, 8}, {121, 1}, {122, 6}, {128, 3}, {131, 2}, {133, 7}, {140, 4}}};
   const std::array<uint32_t, kLanes> starts{2044, 0, 4101, 300, 6140, 17, 1023, 8190,
+                                            2044, 0, 4101, 300, 6140, 17, 1023, 8190,
+                                            2044, 0, 4101, 300, 6140, 17, 1023, 8190,
                                             2044, 0, 4101, 300, 6140, 17, 1023, 8190},
       retained{0xF, 0xFF, 0x1, 0x1FF, 0x7, 0x3, 0x7F, 0xF,
+               0xF, 0xFF, 0x1, 0x1FF, 0x7, 0x3, 0x7F, 0xF,
+               0xF, 0xFF, 0x1, 0x1FF, 0x7, 0x3, 0x7F, 0xF,
                0xF, 0xFF, 0x1, 0x1FF, 0x7, 0x3, 0x7F, 0xF};
   const MetalBuffer keyNorm = randomBfloat(backend, kHeadDim, random, "draft key norm");
-  const MetalBuffer kv = randomBfloat(backend, uint64_t{72} * kRowWidth, random, "draft packed kv");
+  const MetalBuffer kv = randomBfloat(backend, uint64_t{stepOf(packed).rows} * kRowWidth, random, "draft packed kv");
   const auto table = [&](bool sine) {
     const uint64_t count = uint64_t{kLanes} * kRopeRows * kHeadDim / 2;
     MetalBuffer result = backend.allocateBuffer(count * sizeof(float), BufferStorage::Shared, "draft rope");

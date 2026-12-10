@@ -128,7 +128,7 @@ splash::model::ImagePlan fileImage(const std::filesystem::path &path, std::strin
 
 void testStartupCapabilities() {
     using splash::model::ExecutionLimits;
-    require(ExecutionLimits::maximumBatchWidth == 16 &&
+    require(ExecutionLimits::maximumBatchWidth == 32 &&
                 ExecutionLimits::maximumStepRows == 256 &&
                 ExecutionLimits::prefillTokenBudget == 2048 &&
                 ExecutionLimits::draftQueryRows == 8 &&

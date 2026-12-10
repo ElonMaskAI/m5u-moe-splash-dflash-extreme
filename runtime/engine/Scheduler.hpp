@@ -157,8 +157,8 @@ public:
   // (model::RuntimeModel::setAneFfn).
   void setLimits(const model::CommandLimits &limits) noexcept { config_.limits = limits; }
   // Dynamic per-lane verify row cap so a decode batch of `width` lanes stays
-  // within config_.maxBatchVerifyRows (16 rows/lane for width <= 8, scaling
-  // down to 8 rows/lane at width = 16).
+  // within config_.maxBatchVerifyRows (16 rows/lane for width <= 16, scaling
+  // down to 8 rows/lane at width = 32).
   [[nodiscard]] uint32_t maxLaneVerifyRows(uint32_t width) const noexcept {
     return model::ExecutionLimits::maxVerifyRowsPerLane(width, config_.maxBatchVerifyRows);
   }

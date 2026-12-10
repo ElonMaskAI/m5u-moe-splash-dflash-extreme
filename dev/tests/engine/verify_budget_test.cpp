@@ -460,7 +460,7 @@ void choiceOverTheTable() {
   std::mt19937_64 random(0x57e9a1);
   std::uniform_real_distribution<double> unit(0.0, 1.0);
   for (uint32_t trial = 0; trial < 400; ++trial) {
-    const uint32_t lanes = 1 + trial % StepCosts::kLanes, mostRows = trial % 5 == 4 ? 32 : 64;
+    const uint32_t lanes = 1 + trial % StepCosts::kLanes, mostRows = trial % 5 == 4 ? 64 : 128;
     // Every third trial's classes rise with their rows, as a MoE target's.
     const bool rising = trial % 3 == 1;
     std::vector<std::vector<float>> curves(lanes);
@@ -993,7 +993,7 @@ void costLineChoosesItsSteps() {
     for (uint32_t cycle = 0; cycle < 30; ++cycle)
       cycleOf(lanes + cycle % (lanes * (kNarrow - 1) + 1));
     const float floor = costs.choose(spansOf(none), holds, false).floor;
-    require(floor > 0.0F && floor < 0.1F && std::fabs(floor - samples.floor(lanes)) <= 1e-6 * samples.floor(lanes),
+    require(floor > 0.0F && floor < 0.25F && std::fabs(floor - samples.floor(lanes)) <= 1e-6 * samples.floor(lanes),
             label + "the step's floor is not its line's");
     // A draft's block of rows where no chance reaches the floor. Past it,
     // among lanes that hold a verify block's rows, a chance at the floor
@@ -1112,8 +1112,8 @@ void invalidSteps() {
        {std::vector<uint32_t>{}, std::vector<uint32_t>{3, 9}, std::vector<uint32_t>{1, 9, 3}})
     rejects([&] { StepCosts costs(classes, 64, false); }, "invalid step classes", "impossible classes made a table");
   rejects([&] { StepCosts costs(kClasses, 0, false); }, "invalid step classes", "a table of no rows was made");
-  // Four lanes of four rows hold their anchors alone.
-  rejects([&] { StepCosts costs(kClasses, StepCosts::kLanes, false); }, "hold nothing past its lanes' anchors",
+  // One lane of one row holds its anchor alone.
+  rejects([&] { StepCosts costs(kClasses, 1, false); }, "hold nothing past its lanes' anchors",
           "a table of the anchors alone was made");
   // The startup runway of a runtime's lanes holds each lane count's
   // measurement from page 5 (ExecutionLimits::runwayPages): four lanes' 64

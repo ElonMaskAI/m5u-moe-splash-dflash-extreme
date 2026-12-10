@@ -678,8 +678,9 @@ void draftDecodeWideAndUltraSplits() {
     for (uint32_t lanes = 9; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
       const uint32_t rows = lanes * SPLASH_DRAFT_QUERY_ROWS;
       const LinearPlan plan = plans.draftDecodeLinear().plan(up, rows, LinearEpilogue::None);
-      require(plan.configuration().tile == LinearTile::GgufMatrix,
-              "draft decode at 9-16 lanes fell off GgufMatrix");
+      const LinearTile expected = rows <= kMaximumStagedRows ? LinearTile::GgufMatrix : LinearTile::GgufPrefill;
+      require(plan.configuration().tile == expected,
+              "draft decode at 9-32 lanes picked unexpected tile");
       require(plans.gateUpWorkspace(gateUp({6144, 2048}), rows) >=
                   plans.draftDecodeLinear().plan(up, rows, LinearEpilogue::UpWithGate).gateScratchBytes(),
               "gateUpWorkspace below draftDecodeLinear UpWithGate");

@@ -92,8 +92,11 @@ StepCosts::StepCosts(std::span<const std::vector<uint32_t>, kLanes> classesOf, u
     const uint32_t laneWideCap = maxLaneCap(lanes);
     const uint32_t most = std::min({lanes * laneWideCap, mostRows, kMaxBatchVerifyRows});
     const uint32_t narrow = std::min(lanes * kNarrowCap, most);
-    if (most <= lanes)
-      throw std::invalid_argument("a step's most rows hold nothing past its lanes' anchors");
+    if (most <= lanes) {
+      if (lanes == 1)
+        throw std::invalid_argument("a step's most rows hold nothing past its lanes' anchors");
+      continue;
+    }
     // A class starts where the kernels change and where the cap does.
     std::vector<uint32_t> starts(classes.begin(), classes.end());
     starts.push_back(narrow + 1);
@@ -304,6 +307,8 @@ StepCosts::Choice StepCosts::choose(std::span<const std::span<const float>> chan
   const auto lanes = static_cast<uint32_t>(chances.size());
   const std::vector<Point> &points = table(lanes);
   if (!measured(lanes)) {
+    if (points.empty())
+      return {.step = {lanes, lanes, kNarrowCap}, .expected = double(lanes)};
     // A draft's block a lane at the narrow cap, --verify-rows all's step, as
     // far as the lanes' chances fill it.
     const Pool block = poolOf(chances, kNarrowCap);
@@ -341,6 +346,22 @@ constexpr std::array<std::array<double, 4>, CostLine::kLanes> kSeed{{
     {0.60, 0.69, 0.85, 1.0},
     {0.50, 0.58, 0.74, 1.0},
     {0.45, 0.52, 0.70, 1.0},
+    {0.40, 0.47, 0.67, 1.0},
+    {0.40, 0.47, 0.67, 1.0},
+    {0.40, 0.47, 0.67, 1.0},
+    {0.40, 0.47, 0.67, 1.0},
+    {0.40, 0.47, 0.67, 1.0},
+    {0.40, 0.47, 0.67, 1.0},
+    {0.40, 0.47, 0.67, 1.0},
+    {0.40, 0.47, 0.67, 1.0},
+    {0.40, 0.47, 0.67, 1.0},
+    {0.40, 0.47, 0.67, 1.0},
+    {0.40, 0.47, 0.67, 1.0},
+    {0.40, 0.47, 0.67, 1.0},
+    {0.40, 0.47, 0.67, 1.0},
+    {0.40, 0.47, 0.67, 1.0},
+    {0.40, 0.47, 0.67, 1.0},
+    {0.40, 0.47, 0.67, 1.0},
     {0.40, 0.47, 0.67, 1.0},
     {0.40, 0.47, 0.67, 1.0},
     {0.40, 0.47, 0.67, 1.0},

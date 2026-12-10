@@ -1776,7 +1776,8 @@ void qsaPackedLanes(MetalBackend &backend) {
   std::vector<QsaLane> history;
   std::vector<MetalBuffer> indexes(lanes);
   std::vector<std::vector<uint8_t>> before;
-  const std::array<uint32_t, lanes> sizes{5, 8, 1, 6, 7, 3, 2, 4, 5, 6, 1, 4, 7, 3, 2, 5};
+  const std::array<uint32_t, lanes> sizes{5, 8, 1, 6, 7, 3, 2, 4, 5, 6, 1, 4, 7, 3, 2, 5,
+                                          5, 8, 1, 6, 7, 3, 2, 4, 5, 6, 1, 4, 7, 3, 2, 5};
   for (uint32_t l = 0; l < lanes; ++l) {
     const uint32_t anchor = 2045 + 61 * l;
     history.push_back(qsaHistory(backend, rng, anchor, (anchor + 16 + kQsaPage - 1) / kQsaPage, indexes[l],
@@ -1792,6 +1793,10 @@ void qsaPackedLanes(MetalBackend &backend) {
   // rows, the anchor alone and every row.
   const std::array<uint32_t, lanes> paths{
       splash::test::chainPath(3), lane[1].tree[5].ancestors, 1, splash::test::chainPath(4),
+      splash::test::chainPath(3), splash::test::chainPath(2), 1, splash::test::chainPath(4),
+      splash::test::chainPath(3), splash::test::chainPath(4), 1, splash::test::chainPath(4),
+      splash::test::chainPath(5), splash::test::chainPath(2), 1, splash::test::chainPath(4),
+      splash::test::chainPath(3), splash::test::chainPath(4), 1, splash::test::chainPath(4),
       splash::test::chainPath(3), splash::test::chainPath(2), 1, splash::test::chainPath(4),
       splash::test::chainPath(3), splash::test::chainPath(4), 1, splash::test::chainPath(4),
       splash::test::chainPath(5), splash::test::chainPath(2), 1, splash::test::chainPath(4)};

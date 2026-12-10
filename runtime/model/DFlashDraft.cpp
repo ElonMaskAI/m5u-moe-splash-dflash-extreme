@@ -378,13 +378,38 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
   // bf16 activations.
   const ops::Linear &target = operators_.decodeLinear();
   const ops::Projection &vocabularyProjection = head(step.vocabulary);
-  const ops::LinearPlan headPlan = target.plan(vocabularyProjection, rows);
-  const ops::PreparedInput finalHidden = ops::Normalization::addRms(
-      graph, buffers.hidden[weights_.layout.layers & 1], weights_.finalNorm,
-      buffers.finalHidden, layout.hiddenSize, rows, scratch, headPlan.input());
-  const ops::PreparedInput afterHead = target.add(
-      graph, {.input = buffers.finalHidden, .output = buffers.logits, .scratch = scratch, .prepared = finalHidden},
-      vocabularyProjection, headPlan);
+  ops::PreparedInput afterHead{};
+  if (rows <= ops::kMaximumStagedRows) {
+    const ops::LinearPlan headPlan = target.plan(vocabularyProjection, rows);
+    const ops::PreparedInput finalHidden = ops::Normalization::addRms(
+        graph, buffers.hidden[weights_.layout.layers & 1], weights_.finalNorm,
+        buffers.finalHidden, layout.hiddenSize, rows, scratch, headPlan.input());
+    afterHead = target.add(
+        graph, {.input = buffers.finalHidden, .output = buffers.logits, .scratch = scratch, .prepared = finalHidden},
+        vocabularyProjection, headPlan);
+  } else {
+    // At 17-32 lanes (136-256 draft rows), the fp32 vocabulary head runs in
+    // decode-tile passes of at most kMaximumDecodeTileRows (64 rows), matching
+    // QwenTarget::addHead so fp32 logits stay on the decode tiles.
+    ops::Normalization::addRms(
+        graph, buffers.hidden[weights_.layout.layers & 1], weights_.finalNorm,
+        buffers.finalHidden, layout.hiddenSize, rows, scratch, ops::LinearInput::Plain);
+    const uint64_t logitElementBytes =
+        vocabularyProjection.destination == ops::FloatOutput::Float32 ? sizeof(float) : sizeof(uint16_t);
+    for (uint32_t first = 0; first < rows; first += ops::kMaximumDecodeTileRows) {
+      const ops::LinearPlan headPlan =
+          target.plan(vocabularyProjection, std::min(rows - first, ops::kMaximumDecodeTileRows));
+      const uint64_t passRows = headPlan.storageRows();
+      target.add(graph,
+                 {.input = backend_.view(buffers.finalHidden, uint64_t{first} * layout.hiddenSize * sizeof(uint16_t),
+                                         passRows * layout.hiddenSize * sizeof(uint16_t)),
+                  .output = backend_.view(buffers.logits,
+                                          uint64_t{first} * vocabularyProjection.outputSize * logitElementBytes,
+                                          passRows * vocabularyProjection.outputSize * logitElementBytes),
+                  .scratch = scratch},
+                 vocabularyProjection, headPlan);
+    }
+  }
   // The logits are left as the head writes them: the selector reads only its
   // tokens' columns of a padded head's rows (the constructor holds such a
   // head to its whole vocabulary: a view of the head holds whole tiles of its

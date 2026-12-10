@@ -318,7 +318,7 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
       if (!gpuWarmup) {
         // Non-power-of-2 intermediate widths prepare their decode pipelines
         // without running a full GPU warmup step, keeping startup warmup fast
-        // as batch width scales up to 16 lanes.
+        // as batch width scales up to 32 lanes.
         const bool prepared = preparePipelines(width);
         if (width > affordableWidth || memoryLimited)
           status = WarmupStepStatus::MemoryLimited;
