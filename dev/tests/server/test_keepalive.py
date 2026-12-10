@@ -1,6 +1,8 @@
 import contextlib
 import http.client
+import io
 import json
+import queue
 import socket
 import threading
 import time
@@ -10,6 +12,7 @@ from unittest import mock
 
 from server import connections, constraints, serve_options
 from server import server as api
+from server.chat_format import QWEN
 
 
 class _FakeBackend:
@@ -509,6 +512,170 @@ class KeepAliveTests(unittest.TestCase):
             _wait_until(lambda: fixture.server.connections.stats()["active"] == 0),
             "timed-out keep-alive connection did not release its slot",
         )
+
+
+class _CountingWriter(io.BytesIO):
+    def __init__(self):
+        super().__init__()
+        self.write_calls = 0
+        self.flush_calls = 0
+
+    def write(self, data):
+        self.write_calls += 1
+        return super().write(data)
+
+    def flush(self):
+        self.flush_calls += 1
+        return super().flush()
+
+
+class SSEBatchingTests(unittest.TestCase):
+    def _make_handler(self, *, disconnected=False):
+        handler = object.__new__(api.FrontendHandler)
+        handler.wfile = _CountingWriter()
+        handler._last_sse_write = time.monotonic()
+        handler._last_disconnect_check = handler._last_sse_write
+        handler._sse_buffer = None
+        handler.response_started = True
+        handler.disconnect_calls = 0
+
+        def _check():
+            handler.disconnect_calls += 1
+            return disconnected() if callable(disconnected) else disconnected
+
+        handler.client_disconnected = _check
+        handler.server = SimpleNamespace(
+            app=SimpleNamespace(backend=SimpleNamespace(cancel=mock.Mock()))
+        )
+        return handler
+
+    def _make_job(self, events):
+        q = queue.Queue()
+        for item in events:
+            q.put(item)
+        return SimpleNamespace(
+            public_id="batch-test",
+            thinking=False,
+            tool_policy=None,
+            reasoning=None,
+            may_call_tools=False,
+            chat_format=QWEN,
+            response_validator=None,
+            deadline=time.monotonic() + 30.0,
+            events=q,
+        )
+
+    def test_next_event_skips_disconnect_poll_for_queued_tokens_and_checks_on_idle(self):
+        handler = self._make_handler()
+        job = self._make_job([("text", "a"), ("text", "b"), ("text", "c")])
+        for expected in ("a", "b", "c"):
+            self.assertEqual(handler.next_event(job), ("text", expected))
+        # All three queued events arrived within CLIENT_DISCONNECT_POLL: zero polls.
+        self.assertEqual(handler.disconnect_calls, 0)
+
+        # Queue is now empty; blocking timeout triggers disconnect check.
+        disconnected = [False]
+
+        def _disconnect_on_second():
+            disconnected[0] = not disconnected[0]
+            return not disconnected[0]
+
+        handler2 = self._make_handler(disconnected=_disconnect_on_second)
+        empty_job = self._make_job([])
+        with mock.patch.object(api, "CLIENT_DISCONNECT_POLL", 0.01):
+            with self.assertRaises(ConnectionResetError):
+                handler2.next_event(empty_job)
+        self.assertGreaterEqual(handler2.disconnect_calls, 1)
+        handler2.server.app.backend.cancel.assert_called_once_with(empty_job)
+
+    def test_streaming_collect_coalesces_queued_text_events_into_single_flush(self):
+        handler = self._make_handler()
+        done_result = SimpleNamespace(reason="stop", stop_sequence=None)
+        job = self._make_job(
+            [
+                ("text", "Hello"),
+                ("text", " "),
+                ("text", "world"),
+                ("text", "!"),
+                ("done", done_result),
+            ]
+        )
+        collected = handler.collect(
+            job,
+            on_text=lambda field, text: handler.sse({field: text}),
+            streaming=True,
+        )
+        self.assertIs(collected.result, done_result)
+        self.assertEqual(collected.content, "Hello world!")
+        # All 4 queued text events coalesced into ONE write + ONE flush.
+        self.assertEqual(handler.wfile.write_calls, 1)
+        self.assertEqual(handler.wfile.flush_calls, 1)
+        self.assertEqual(handler.disconnect_calls, 0)
+        # Exact SSE framing preserved for every chunk.
+        raw = handler.wfile.getvalue().decode("utf-8")
+        frames = [frame for frame in raw.split("\n\n") if frame]
+        self.assertEqual(
+            [json.loads(frame.removeprefix("data: ")) for frame in frames],
+            [
+                {"content": "Hello"},
+                {"content": " "},
+                {"content": "world"},
+                {"content": "!"},
+            ],
+        )
+
+    def test_streaming_collect_flushes_text_before_raising_queued_error(self):
+        handler = self._make_handler()
+        err = api.APIError(500, "boom", "internal_server_error")
+        job = self._make_job(
+            [
+                ("text", "part1"),
+                ("text", "part2"),
+                ("error", err),
+            ]
+        )
+        with self.assertRaises(api.APIError) as ctx:
+            handler.collect(
+                job,
+                on_text=lambda field, text: handler.sse({field: text}),
+                streaming=True,
+            )
+        self.assertIs(ctx.exception, err)
+        # Buffered text frames were flushed before the error was raised, and
+        # _sse_buffer was cleanly reset.
+        self.assertIsNone(handler._sse_buffer)
+        self.assertEqual(handler.wfile.write_calls, 1)
+        self.assertEqual(handler.wfile.flush_calls, 1)
+        raw = handler.wfile.getvalue().decode("utf-8")
+        frames = [frame for frame in raw.split("\n\n") if frame]
+        self.assertEqual(
+            [json.loads(frame.removeprefix("data: ")) for frame in frames],
+            [{"content": "part1"}, {"content": "part2"}],
+        )
+
+    def test_streaming_collect_works_with_get_only_queue_double(self):
+        handler = self._make_handler()
+        done_result = SimpleNamespace(reason="stop", stop_sequence=None)
+        events = iter([("text", "a"), ("text", "b"), ("done", done_result)])
+        job = SimpleNamespace(
+            public_id="get-only",
+            thinking=False,
+            tool_policy=None,
+            reasoning=None,
+            may_call_tools=False,
+            chat_format=QWEN,
+            response_validator=None,
+            deadline=time.monotonic() + 30.0,
+            events=SimpleNamespace(get=lambda **_: next(events)),
+        )
+        collected = handler.collect(
+            job,
+            on_text=lambda field, text: handler.sse({field: text}),
+            streaming=True,
+        )
+        self.assertIs(collected.result, done_result)
+        self.assertEqual(collected.content, "ab")
+        self.assertEqual(handler.wfile.flush_calls, 2)
 
 
 if __name__ == "__main__":

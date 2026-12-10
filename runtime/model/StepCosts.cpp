@@ -29,7 +29,9 @@ struct Pool final {
 uint32_t passesOf(uint32_t rows) { return (rows + StepCosts::kNarrowCap - 1) / StepCosts::kNarrowCap; }
 
 Pool poolOf(std::span<const std::span<const float>> chances, uint32_t cap, std::span<const uint64_t> contexts = {}) {
-  const auto history = [&](size_t lane) { return lane < contexts.size() ? double(contexts[lane]) / 1000.0 : 0.0; };
+  const auto history = [&](size_t lane) {
+    return lane < contexts.size() ? StepCosts::effectiveContextThousands(contexts[lane]) : 0.0;
+  };
   double anchors = 0.0;
   for (size_t lane = 0; lane < chances.size(); ++lane)
     anchors += history(lane);
@@ -169,7 +171,42 @@ double median(std::vector<double> times) {
 
 bool timed(double ms) { return std::isfinite(ms) && ms > 0.0; }
 
+// Pool Adjacent Violators Algorithm (unweighted isotonic regression) enforcing
+// non-decreasing timings across points so single-cycle median jitter never
+// creates non-monotonic cost inversions between adjacent verify row counts.
+void smoothMonotonic(std::vector<StepCosts::Point> &points) {
+  struct Block final {
+    double sum = 0.0;
+    size_t count = 0;
+    [[nodiscard]] double mean() const noexcept { return sum / double(count); }
+  };
+  std::vector<Block> blocks;
+  blocks.reserve(points.size());
+  for (const StepCosts::Point &point : points) {
+    blocks.push_back({point.milliseconds, 1});
+    while (blocks.size() >= 2 && blocks[blocks.size() - 2].mean() > blocks.back().mean()) {
+      const Block tail = blocks.back();
+      blocks.pop_back();
+      blocks.back().sum += tail.sum;
+      blocks.back().count += tail.count;
+    }
+  }
+  size_t index = 0;
+  for (const Block &block : blocks) {
+    const double value = block.mean();
+    for (size_t i = 0; i < block.count; ++i)
+      points[index++].milliseconds = value;
+  }
+}
+
 } // namespace
+
+double StepCosts::effectiveContextThousands(uint64_t context) noexcept {
+  if (context <= kContextLinearCap)
+    return double(context) / 1000.0;
+  const double knee = double(kContextLinearCap);
+  return (knee + kContextTailPerDoubling * std::log2(double(context) / knee)) / 1000.0;
+}
 
 void StepCosts::measure(uint32_t lanes, std::span<const std::vector<double>> replays) {
   std::vector<Point> &points = table(lanes);
@@ -184,6 +221,7 @@ void StepCosts::measure(uint32_t lanes, std::span<const std::vector<double>> rep
       times.push_back(replay[point]);
     points[point].milliseconds = median(std::move(times));
   }
+  smoothMonotonic(points);
 }
 
 double StepCosts::level(uint32_t lanes, std::span<const double> replays) const {
@@ -227,6 +265,7 @@ void StepCosts::recall(uint32_t lanes, std::string_view line) {
     return;
   for (size_t point = 0; point < points.size(); ++point)
     points[point].milliseconds = costs[point];
+  smoothMonotonic(points);
 }
 
 ops::StepRows StepCosts::block(std::span<const uint32_t> holds) {
@@ -291,7 +330,7 @@ void StepCosts::observeContext(const ops::StepRows &step, std::span<const uint32
     return;
   double passes = 0.0;
   for (size_t lane = 0; lane < step.lanes; ++lane)
-    passes += passesOf(std::max(laneRows[lane], 1U)) * double(contexts[lane]) / 1000.0;
+    passes += passesOf(std::max(laneRows[lane], 1U)) * effectiveContextThousands(contexts[lane]);
   // A stall counts at twice the cycle's predicted cost, as 1.6.2's line
   // counted one: dropped, every cycle at a history whose passes the table
   // lacks would read as a stall from a k of none, which would never learn.

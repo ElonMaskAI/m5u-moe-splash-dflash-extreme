@@ -87,6 +87,8 @@ HTTP_UPLOAD_BYTES_PER_SECOND = 512 * 1024
 # Native events wake a waiting request at once; this only bounds how late a
 # client disconnect is noticed.
 CLIENT_DISCONNECT_POLL = 0.1
+# Maximum consecutive queued text events coalesced into a single SSE flush.
+SSE_BATCH_MAX_EVENTS = 64
 # How long an answered connection may take its client to close.
 ANSWERED_LINGER_SECONDS = 2.0
 # The soft descriptor limit the server raises its own to: macOS starts a
@@ -233,6 +235,8 @@ class Collected:
 class FrontendHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     methods = "GET, HEAD, POST, DELETE, OPTIONS"
+    _last_disconnect_check = None
+    _sse_buffer = None
 
     def setup(self):
         self.response_started = False
@@ -244,6 +248,8 @@ class FrontendHandler(BaseHTTPRequestHandler):
         self._submitted = None
         self._requests_on_connection = 0
         self._last_sse_write = time.monotonic()
+        self._last_disconnect_check = self._last_sse_write
+        self._sse_buffer = None
         # A UNIX socket's peer is a process on this Mac, whose end closes the
         # connection, and macOS refuses the TCP options on one.
         keepalive = (
@@ -803,6 +809,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         """Submit `job` unless its deadline has passed or its client has
         left; from then on a failure cancels it."""
         remaining_request_time(job.deadline)
+        self._last_disconnect_check = time.monotonic()
         if self.client_disconnected():
             raise ConnectionResetError("client disconnected before submission")
         self.app.backend.submit(job)
@@ -843,23 +850,55 @@ class FrontendHandler(BaseHTTPRequestHandler):
             log=False,
         )
 
+    def _check_disconnect(self, job, now):
+        self._last_disconnect_check = now
+        if self.client_disconnected():
+            self.app.backend.cancel(job)
+            raise ConnectionResetError
+
     def next_event(self, job, on_idle=None):
+        get_nowait = getattr(job.events, "get_nowait", None)
         while True:
-            if self.client_disconnected():
-                self.app.backend.cancel(job)
-                raise ConnectionResetError
-            remaining = job.deadline - time.monotonic()
+            now = time.monotonic()
+            remaining = job.deadline - now
             if remaining <= 0:
+                self._check_disconnect(job, now)
                 # The job's end, this or the engine's own deadline, is its
                 # one line, which the backend prints.
                 error = APIError(504, "request timed out", "request_timeout")
                 error.logged = True
                 self.app.backend.cancel(job, error)
                 raise error
-            try:
-                event = job.events.get(timeout=min(remaining, CLIENT_DISCONNECT_POLL))
-            except queue.Empty:
-                event = None
+
+            event = None
+            if get_nowait is not None:
+                try:
+                    event = get_nowait()
+                except queue.Empty:
+                    event = None
+
+            if event is None:
+                # Queue is empty (or a test double without get_nowait): check
+                # disconnect if the poll interval has elapsed, then block.
+                if (
+                    self._last_disconnect_check is None
+                    or now - self._last_disconnect_check >= CLIENT_DISCONNECT_POLL
+                ):
+                    self._check_disconnect(job, now)
+                try:
+                    event = job.events.get(
+                        timeout=min(remaining, CLIENT_DISCONNECT_POLL)
+                    )
+                except queue.Empty:
+                    event = None
+                    # Timed out while idle: check disconnect before looping.
+                    self._check_disconnect(job, time.monotonic())
+            elif (
+                self._last_disconnect_check is None
+                or now - self._last_disconnect_check >= CLIENT_DISCONNECT_POLL
+            ):
+                self._check_disconnect(job, now)
+
             # A queued failure takes precedence over a keepalive: until headers
             # are sent, the caller can still return its HTTP error status.
             if event is not None and event[0] == "error":
@@ -971,13 +1010,41 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 (reasoning if field == "reasoning_content" else content).append(text)
                 publish([(field, text)])
 
+        get_nowait = getattr(job.events, "get_nowait", None) if streaming else None
+        pending = None
         while result is None:
-            kind, value = self.next_event(job, on_idle)
+            if pending is not None:
+                kind, value = pending
+                pending = None
+                if kind == "error":
+                    raise value
+            else:
+                kind, value = self.next_event(job, on_idle)
             if kind == "start" and on_start is not None:
                 on_start()
             elif kind == "text":
-                for field, text in splitter.put(value):
-                    append(field, text)
+                if streaming:
+                    self._sse_buffer = []
+                try:
+                    batched = 1
+                    while True:
+                        for field, text in splitter.put(value):
+                            append(field, text)
+                        if get_nowait is None or batched >= SSE_BATCH_MAX_EVENTS:
+                            break
+                        try:
+                            nxt = get_nowait()
+                        except queue.Empty:
+                            break
+                        if nxt[0] == "text":
+                            value = nxt[1]
+                            batched += 1
+                        else:
+                            pending = nxt
+                            break
+                finally:
+                    if streaming:
+                        self._flush_sse()
             elif kind == "progress" and on_progress is not None:
                 on_progress(value)
             elif kind == "done":
@@ -1043,9 +1110,20 @@ class FrontendHandler(BaseHTTPRequestHandler):
         self.response_started = True
 
     def _write_sse(self, frame):
+        if self._sse_buffer is not None:
+            self._sse_buffer.append(frame)
+            return
         self.wfile.write(frame)
         self.wfile.flush()
         self._last_sse_write = time.monotonic()
+
+    def _flush_sse(self):
+        frames = self._sse_buffer
+        self._sse_buffer = None
+        if frames:
+            self.wfile.write(frames[0] if len(frames) == 1 else b"".join(frames))
+            self.wfile.flush()
+            self._last_sse_write = time.monotonic()
 
     def sse(self, payload):
         data = (

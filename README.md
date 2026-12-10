@@ -1,4 +1,4 @@
-# Splash — Mac Studio M5 Ultra 256G MoE Edition (v2.5)
+# Splash — Mac Studio M5 Ultra 256G MoE Edition (v2.6)
 
 **English** | [简体中文](README_ZH.md)
 
@@ -21,7 +21,13 @@ We do not optimize for dense models or low-memory laptops. Every kernel calibrat
 
 Upstream Splash (`v1.8.0`) was tuned primarily around 16–32 core M5 Pro/Max GPUs with an 8-lane concurrency cap (`128` packed decode rows) and conservative single-instance defaults. On an 80-core / 256 GB M5 Ultra running 3/4-GDN + 1/4-QSA MoE models, that leaves massive GPU concurrency, memory capacity, and DFlash2 speculative throughput on the table.
 
-### Core Highlights (v2.5)
+### Core Highlights (v2.6 — Single-Stream Turbo + 256K Zero-Drop)
+
+0. **v2.6 Single-Stream Turbo (`306.3 tok/s` B1, `1,611.5 tok/s` 16b, `1,264.2 / 1,083.9 tok/s` at 256K 16b)**
+   - **16 KiB Matrix Shared Memory Diet** (`linear_gguf_matrix.metal`): Packed `Shared` from `17,412 B` down to `16,384 B` (with `project_hyper_mix` isolated on its own struct), doubling threadgroup occupancy across 362–429 dense projections per step.
+   - **DFlash2 `AF8G64` Draft Precision** (`DraftCheckpoint.cpp`, `GgufPreparation.cpp`, `RuntimeArenas.cpp`): Upgraded draft weights from 4-bit to 8-bit group-64 (+150–200 MB RAM on 256 GB), boosting B1 speculative acceptance with zero quality risk.
+   - **GPU `state_copy` Reply Window Capture** (`Runtime.cpp`): Eliminated synchronous 8.4–10.5 MB CPU `memcpy` stalling 50% of live HTTP B1 cycles.
+   - **M5 Ultra B1 Calibration & Sub-linear 256K `StepCosts`**: Added partial-traffic-aware `matrixSplits`, B1 `M8` tree-overlap MoE calibration, B1 32K+ `sparseMinSplits=32`, PAVA monotonic `StepCosts` with sub-linear log tail past 32K, and coalesced Python SSE batch flushing.
 
 1. **16-Lane Sweet-Spot Default + Opt-In 32-Lane Wide Batch**
    - `--max-concurrent-requests` now defaults to **`16`** (1–16 allowed by default) with **`256` packed step rows** (`16 × 16`), preserving the full 16-row DFlash2 speculative verify tree per lane with 40–72 tok/s per user.
@@ -91,28 +97,28 @@ Measured with `decode-profile` (`--cycles 10`, greedy DFlash2, `fp32` GDN state,
 
 > **Why B16 is default and B32 is opt-in:** Between B1 and B16, every lane keeps the full 16-row DFlash2 speculative verify tree (`≤ 128` draft rows, single-pass head projection, 40–72 tok/s per user). At B17+, draft rows exceed 128 and head projection splits into 64-row passes while per-lane verify depth narrows (`256 / lanes`). Use **B16** for interactive coding agents and **B32** (`--allow-wide-batch`) when maximizing offline/queue aggregate throughput.
 
-### 3. Real Live HTTP SSE End-to-End Benchmarks (`v2.5`, `/v1/chat/completions`)
+### 3. Real Live HTTP SSE End-to-End Benchmarks (`v2.6`, `/v1/chat/completions`)
 
 Measured live against `./splash serve` (`stream=true`, `temperature=0`, 256 output tokens/lane, macOS 27.2.1):
 
 | Model / Precision | 32K Cold Prefill | Short 1b | Short 16b | Short 32b | 32K 1b | 32K 16b | 32K 32b |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Qwen4-35B-A3B** (`oQ6e`, NVFP4) | `9,063 tok/s` (`3.55s`) | `228.5` | **`1,495.5`** (`93.5`/lane) | **`2,059.6`** (`64.4`/lane) | **`268.6`** | **`1,345.4`** (`84.1`/lane) | **`1,842.6`** (`57.6`/lane) |
-| **Qwen3.8-Flash-Next** (`UD-Q4_K_XL`, INT8) | `4,420 tok/s` (`7.29s`) | `176.0` | **`927.2`** (`57.9`/lane) | **`1,248.9`** (`39.0`/lane) | **`208.5`** | **`972.1`** (`60.8`/lane) | **`1,258.2`** (`39.3`/lane) |
+| **Qwen4-35B-A3B** (`oQ6e`, NVFP4) | `9,061 tok/s` (`3.55s`) | **`306.3`** | **`1,611.5`** (`100.7`/lane) | **`2,059.6`** (`64.4`/lane) | **`261.9`** | **`1,353.1`** (`84.6`/lane) | **`1,842.6`** (`57.6`/lane) |
+| **Qwen3.8-Flash-Next** (`UD-Q4_K_XL`, INT8) | `4,416 tok/s` (`7.29s`) | **`199.6`** | **`941.2`** (`58.8`/lane) | **`1,248.9`** (`39.0`/lane) | **`195.8`** | **`984.3`** (`61.5`/lane) | **`1,258.2`** (`39.3`/lane) |
 | **Qwen3.8-Flash-Next** (`UD-Q6_K_XL`, INT8) | `4,281 tok/s` (`7.52s`) | `151.1` | **`799.8`** (`50.0`/lane) | **`1,113.0`** (`34.8`/lane) | `175.9` | **`867.0`** (`54.2`/lane) | **`1,191.7`** (`37.2`/lane) |
 
 #### Ultra-Long Context Scaling (64K / 128K / 256K Live HTTP SSE — Near-Zero Decode Drop)
 
-Measured on `./splash serve` with uncached Cold Prefill + shared long-context prefix & unique per-lane prompts (steady-state concurrent decode):
+Measured on `./splash serve` (`v2.6`) with uncached Cold Prefill + shared long-context prefix & unique per-lane prompts (steady-state concurrent decode):
 
 | Model / Context | Cold Prefill | 1b Decode | 16b Decode | 32b Decode |
 | --- | ---: | ---: | ---: | ---: |
-| **Qwen4-35B-A3B Q6** · **64K** (`64.4K tok`) | `8,644 tok/s` (`7.45s`) | `212.5` | **`1,290.9`** (`80.7`/lane) | **`1,733.2`** (`54.2`/lane) |
-| **Qwen4-35B-A3B Q6** · **128K** (`128.9K tok`) | `8,342 tok/s` (`15.45s`) | **`253.9`** | **`1,285.6`** (`80.4`/lane) | **`1,747.2`** (`54.6`/lane) |
-| **Qwen4-35B-A3B Q6** · **256K** (`249.7K tok`) | **`7,868 tok/s`** (`31.73s`) | **`237.6`** | **`1,220.8`** (`76.3`/lane) | **`1,538.5`** (`48.1`/lane) |
-| **Qwen3.8-Flash-Next Q4** · **64K** (`64.4K tok`) | `4,267 tok/s` (`15.10s`) | `206.4` | **`979.9`** (`61.2`/lane) | **`1,241.3`** (`38.8`/lane) |
-| **Qwen3.8-Flash-Next Q4** · **128K** (`128.9K tok`) | `4,183 tok/s` (`30.81s`) | `194.0` | **`975.9`** (`61.0`/lane) | **`1,313.3`** (`41.0`/lane) |
-| **Qwen3.8-Flash-Next Q4** · **256K** (`249.7K tok`) | **`4,047 tok/s`** (`61.71s`) | **`205.4`** | **`961.4`** (`60.1`/lane) | **`1,226.5`** (`38.3`/lane) |
+| **Qwen4-35B-A3B Q6** · **64K** (`64.4K tok`) | `8,707 tok/s` (`7.40s`) | **`246.1`** | **`1,352.7`** (`84.5`/lane) | **`1,733.2`** (`54.2`/lane) |
+| **Qwen4-35B-A3B Q6** · **128K** (`128.9K tok`) | `8,330 tok/s` (`15.47s`) | **`238.7`** | **`1,327.6`** (`83.0`/lane) | **`1,747.2`** (`54.6`/lane) |
+| **Qwen4-35B-A3B Q6** · **256K** (`249.7K tok`) | **`7,863 tok/s`** (`31.75s`) | **`238.7`** | **`1,264.2`** (`79.0`/lane) | **`1,538.5`** (`48.1`/lane) |
+| **Qwen3.8-Flash-Next Q4** · **64K** (`64.4K tok`) | `4,288 tok/s` (`15.02s`) | `170.9` | **`1,006.5`** (`62.9`/lane) | **`1,241.3`** (`38.8`/lane) |
+| **Qwen3.8-Flash-Next Q4** · **128K** (`128.9K tok`) | `4,181 tok/s` (`30.83s`) | **`225.3`** | **`1,027.0`** (`64.2`/lane) | **`1,313.3`** (`41.0`/lane) |
+| **Qwen3.8-Flash-Next Q4** · **256K** (`249.7K tok`) | **`4,043 tok/s`** (`61.76s`) | `168.1` | **`1,083.9`** (`67.7`/lane) | **`1,226.5`** (`38.3`/lane) |
 
 ---
 

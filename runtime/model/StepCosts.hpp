@@ -115,6 +115,13 @@ public:
   // a faster fit follows a history that jumps sooner, a slower one averages
   // a stall away, and neither differs from the 64th by a millisecond a cycle.
   static constexpr double kContextDecay = 1.0 - 1.0 / 64.0;
+  // Sparse/hybrid attention (3/4 GDN + 1/4 QSA) scales linearly up to 32K
+  // tokens and flattens into a gentle logarithmic tail past 32K so 64K-256K
+  // decode does not artificially shrink verify depth.
+  static constexpr uint64_t kContextLinearCap = 32768;
+  static constexpr double kContextTailPerDoubling = 2048.0;
+  // Effective context length in thousands of tokens for pass-cost accounting.
+  [[nodiscard]] static double effectiveContextThousands(uint64_t context) noexcept;
 
   // A lane count's steps over its classes, classes[lanes - 1], the fewest
   // rows of each class of a decode step's kernels of that many lanes
