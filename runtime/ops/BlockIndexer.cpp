@@ -217,7 +217,7 @@ void BlockIndexer::addTreeRank(metal::CommandGraph &graph, metal::MetalBuffer sc
   requireBytes(rowMasks, uint64_t{rows.rows} * sizeof(uint32_t), "indexer row masks");
   // Shard the radix top-k past kShardedSelectBlocks blocks (128K tokens),
   // where the extra dispatches break even.
-  if (selectScratch && history > kShardedSelectBlocks) {
+  if (selectScratch && history >= kShardedSelectBlocks) {
     requireBytes(selectScratch, uint64_t{rows.rows} * selectScratchRowBytes(), "indexer select scratch");
     const uint32_t byRows = std::max<uint32_t>(2u, 64u / std::max<uint32_t>(1u, rows.laneCap * params.lanes));
     const uint32_t byBlocks = std::max<uint32_t>(1u, history / 1024u);

@@ -36,6 +36,7 @@ class TokenConstraint:
         # thread commits them; the mask thread consumes them before the next
         # mask, so reading the native stream never waits for the grammar.
         self._lock = threading.Lock()
+        self._matcher_lock = threading.Lock()
         self._committed: list[tuple[int, ...]] = []
 
     def commit(self, token_ids):
@@ -46,7 +47,8 @@ class TokenConstraint:
 
     def finish(self):
         """Checks the tokens generated after the last mask."""
-        self._consume_committed()
+        with self._matcher_lock:
+            self._consume_committed()
 
     def masks(self, simulation_tokens, parents):
         """The grammar's mask before the first simulated token, then one
@@ -68,40 +70,41 @@ class TokenConstraint:
         rejects, or a stop token, which ends the output, is a row the target
         never accepts, nor any row below it; those rows take their parent's
         mask, which admits a token as every mask must, and force nothing."""
-        self._consume_committed()
-        rows = len(simulation_tokens) + 1
-        if rows > self.rows:
-            raise ConstraintError("too many simulation tokens")
-        # Mask row r + 1 follows token r, and the first token row 0.
-        follows = [0 if parent == NO_PARENT else parent + 1 for parent in parents]
-        children = [[] for _ in range(rows)]
-        for row, parent_row in enumerate(follows, 1):
-            children[parent_row].append(row)
-        reached, forced = [False] * rows, [()] * rows
-        self._reach(self.matcher, 0, reached, forced)
-        if simulation_tokens:
-            walker = self.matcher.deep_copy()
-            self._walk(walker, 0, simulation_tokens, children, reached, forced)
-        if not self.bitmask[0].any():
-            raise ConstraintError("output grammar has no valid token")
-        # A parent's row comes before its children's; unreached rows copy
-        # from an already-validated ancestor, so only reached rows need a
-        # non-empty scan.
-        for row in range(1, rows):
-            if reached[row]:
-                if not self.bitmask[row].any():
-                    raise ConstraintError("output grammar has no valid token")
-            else:
-                self.bitmask[row] = self.bitmask[follows[row - 1]]
-        # The forced tokens as the mask response carries them: pairs of a
-        # row and a token.
-        pairs = tuple(
-            value
-            for row, tokens in enumerate(forced)
-            for token in tokens
-            for value in (row, token)
-        )
-        return memoryview(self.bitmask[:rows]).cast("B"), pairs
+        with self._matcher_lock:
+            self._consume_committed()
+            rows = len(simulation_tokens) + 1
+            if rows > self.rows:
+                raise ConstraintError("too many simulation tokens")
+            # Mask row r + 1 follows token r, and the first token row 0.
+            follows = [0 if parent == NO_PARENT else parent + 1 for parent in parents]
+            children = [[] for _ in range(rows)]
+            for row, parent_row in enumerate(follows, 1):
+                children[parent_row].append(row)
+            reached, forced = [False] * rows, [()] * rows
+            self._reach(self.matcher, 0, reached, forced)
+            if simulation_tokens:
+                walker = self.matcher.deep_copy()
+                self._walk(walker, 0, simulation_tokens, children, reached, forced)
+            if not self.bitmask[0].any():
+                raise ConstraintError("output grammar has no valid token")
+            # A parent's row comes before its children's; unreached rows copy
+            # from an already-validated ancestor, so only reached rows need a
+            # non-empty scan.
+            for row in range(1, rows):
+                if reached[row]:
+                    if not self.bitmask[row].any():
+                        raise ConstraintError("output grammar has no valid token")
+                else:
+                    self.bitmask[row] = self.bitmask[follows[row - 1]]
+            # The forced tokens as the mask response carries them: pairs of a
+            # row and a token.
+            pairs = tuple(
+                value
+                for row, tokens in enumerate(forced)
+                for token in tokens
+                for value in (row, token)
+            )
+            return memoryview(self.bitmask[:rows]).cast("B"), pairs
 
     def _reach(self, matcher, row, reached, forced):
         """Mask row `row` of the matcher's state and, where the engine reads

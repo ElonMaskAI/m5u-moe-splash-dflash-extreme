@@ -1299,6 +1299,9 @@ class NativeBackend:
                 call.stop()
 
         def emit(text):
+            if job.events.qsize() >= 16384:
+                stop_matched()
+                return
             job.events.put(("text", text))
 
         streamer = CallbackStreamer(

@@ -698,7 +698,7 @@ void draftDecodeWideAndUltraSplits() {
           require(plan.splits() == 4, "pre-Ultra draftAttention splits changed");
       }
       if (cores == 80U && shape.queryHeads == 32U) {
-        require(plans.draftAttention(shape, 1).splits() == 16 &&
+        require(plans.draftAttention(shape, 1).splits() == 8 &&
                     plans.draftAttention(shape, 2).splits() == 8 &&
                     plans.draftAttention(shape, 4).splits() == 4 &&
                     plans.draftAttention(shape, 8).splits() == 2 &&

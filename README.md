@@ -116,7 +116,7 @@ Run one dedicated model at a time to give it full 80-core GPU throughput and gen
 
 **Option 1 — Qwen3.8-Flash-Next Q6 (High-Precision Coding / Reasoning, default 16-lane sweet spot):**
 ```bash
-python3 -m server serve \
+./splash serve \
   --model unsloth/Qwen3.8-Flash-Next-GGUF:UD-Q6_K_XL \
   --draft-model incoai/Qwen3.8-Flash-Next-DFlash2 \
   --host 127.0.0.1 --port 8000 \
@@ -128,7 +128,7 @@ python3 -m server serve \
 
 **Option 2 — Qwen4-35B-A3B Q6 (Ultra-Fast Coding Agent, NVFP4 KV, default 16-lane sweet spot):**
 ```bash
-python3 -m server serve \
+./splash serve \
   --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q6_K_XL \
   --draft-model incoai/Qwen4-35B-A3B-DFlash2 \
   --host 127.0.0.1 --port 8000 \
@@ -139,7 +139,7 @@ python3 -m server serve \
 
 **Unlocking 32-Lane Wide Batch (Offline / High-Queue Throughput):**
 ```bash
-python3 -m server serve \
+./splash serve \
   --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q6_K_XL \
   --kv-format nvfp4 \
   --allow-wide-batch --max-concurrent-requests 32 \

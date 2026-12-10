@@ -3389,7 +3389,7 @@ struct Runtime::Impl {
       if (!outcome.verified.empty())
         lookupAcceptance.observe(samplingEnabled(entry), entry.lookupLength, outcome.verified, outcome.accepted);
     }
-    if (verifyBudget && commits && !forcedStep) {
+    if (verifyBudget && commits && !forcedStep && !constrained) {
       std::array<VerifyBudget::Lane, kLaneCount> observed{};
       for (uint32_t lane = 0; lane < items.size(); ++lane) {
         const DecodeLaneResult &laneResult = lanes[lane];

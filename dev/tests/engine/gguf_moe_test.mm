@@ -1457,7 +1457,7 @@ int moe(MetalBackend &backend) {
       }
     };
     const auto compareWidest = [&](const MoeRun &run, const std::string &label) { compareTo(run, widest, label); };
-    for (uint32_t lanes = SPLASH_MAXIMUM_BATCH_WIDTH; lanes >= 1; --lanes) {
+    for (const uint32_t lanes : {SPLASH_MAXIMUM_BATCH_WIDTH, 16u, 8u, 4u, 2u, 1u}) {
       const MoePlan plan = MoE::plan(shape, lanes * SPLASH_DRAFT_QUERY_ROWS, MoeConfig{MoeExpertTile::M8});
       const std::string label = formats + " staged decode B" + std::to_string(lanes);
       const MoeRun run = runPlan(backend, m, b, plan, products, stats, label);
@@ -1647,7 +1647,7 @@ int nativeRouter(MetalBackend &backend) {
         QuantizedSegment::rows(f, kExperts, kHidden, upload(backend, native.data(), native.size(), "router-rows"));
     const QuantizedSegment values = gatheredValues(backend, f, kExperts, kHidden, rows.plane0);
     std::vector<std::pair<std::string, MoePlan>> plans;
-    for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
+    for (const uint32_t lanes : {1u, 2u, 4u, 8u, 16u, SPLASH_MAXIMUM_BATCH_WIDTH})
       plans.emplace_back("decode B" + std::to_string(lanes),
                          MoE::plan(shape, lanes * SPLASH_DRAFT_QUERY_ROWS, MoeConfig{}));
     for (const FloatTile tile : {FloatTile::Simdgroup, FloatTile::NeuralAccelerator})
@@ -1785,7 +1785,7 @@ int chunkedSlots(MetalBackend &backend) {
       chunked.selectionBias = permutedBias(backend, m, sigma);
       chunked.expertScales = permutedScales(backend, m, sigma);
       std::vector<MoePlan> plans;
-      for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
+      for (const uint32_t lanes : {1u, 2u, 4u, 8u, 16u, SPLASH_MAXIMUM_BATCH_WIDTH})
         plans.push_back(MoE::plan(shape, lanes * SPLASH_DRAFT_QUERY_ROWS, MoeConfig{MoeExpertTile::M8}));
       for (const uint32_t rows : {33u, kMaximumRows})
         plans.push_back(MoE::plan(shape, rows, MoeConfig{MoeExpertTile::M32}));
@@ -1824,8 +1824,9 @@ int chunkedSlots(MetalBackend &backend) {
 int laneRowsRoute(MetalBackend &backend, const std::string &name, uint32_t rows,
                   const std::vector<SplashLaneRows> &lanes) {
   const MoeShape shape = kShape;
-  static_assert(kTopK + SPLASH_MAXIMUM_BATCH_WIDTH <= std::min(kExperts, kHidden) && kExperts <= 2 * kHidden,
-                "each lane's first row has an expert of its own, each expert a router column");
+  static_assert(kExperts <= 2 * kHidden, "each expert needs a router column");
+  if (kTopK + lanes.size() > std::min(kExperts, kHidden))
+    throw std::logic_error("each lane's first row needs an expert of its own");
   int failures = 0;
   Model m = makeModel(backend, shape, 0, false);
   // Expert e scores 4 x[e % kHidden], negated past kHidden (routingLoads).

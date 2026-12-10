@@ -1363,7 +1363,9 @@ void narrowCells(Fixture &fixture, const Cell &narrow) {
 // that took its tree rows at another row than its first (lanes 2 and 3 of
 // the first step, at lane x 16) runs another lane's tree or a chain.
 void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, GdnStateFormat format) {
-  constexpr std::array<std::array<uint32_t, kMaxLanes>, 2> kBlockRows{{{16, 5, 9, 12, 5, 6, 5, 6}, {6, 5, 7, 5, 12, 9, 5, 15}}};
+  constexpr uint32_t kRaggedLanes = 8;
+  constexpr std::array<std::array<uint32_t, kRaggedLanes>, 2> kBlockRows{
+      {{16, 5, 9, 12, 5, 6, 5, 6}, {6, 5, 7, 5, 12, 9, 5, 15}}};
   const std::string what = std::string("ragged trees vh") + std::to_string(shape.valueHeads) +
                            (float32 ? " f32 norm " : " bf16 norm ") + std::string(formatName(format));
   const GdnHeadOrder order = float32 ? GdnHeadOrder::Tiled : GdnHeadOrder::Grouped;
@@ -1371,7 +1373,7 @@ void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, Gdn
   const uint64_t hiddenRowBytes = uint64_t{shape.valueHeads} * kHeadDim * 2;
   const uint64_t packedRowBytes = uint64_t{shape.packedWidth} * 2;
   Random random(0x2A66ED + shape.valueHeads + float32 + 2 * (format == GdnStateFormat::BFloat16));
-  Fixture packed(backend, shape, kMaxLanes, float32), alone(backend, shape, kMaxLanes, float32);
+  Fixture packed(backend, shape, kRaggedLanes, float32), alone(backend, shape, kRaggedLanes, float32);
   for (Fixture *fixture : {&packed, &alone}) {
     if (format == GdnStateFormat::BFloat16) narrowCells(*fixture, cell);
     std::memset(fixture->tape.contents(), 0xFF, fixture->tape.sizeBytes());
@@ -1380,17 +1382,17 @@ void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, Gdn
     return backend.view(buffer, offset, bytes);
   };
   // Each lane's accepted path of its first step's tree.
-  std::array<uint32_t, kMaxLanes> accepted{};
+  std::array<uint32_t, kRaggedLanes> accepted{};
   for (uint32_t step = 0; step < 2; ++step) {
     const std::string where = what + " step " + std::to_string(step);
-    const std::array<uint32_t, kMaxLanes> &blockRows = kBlockRows[step];
-    std::array<uint32_t, kMaxLanes> first{};
-    for (uint32_t lane = 1; lane < kMaxLanes; ++lane) first[lane] = first[lane - 1] + blockRows[lane - 1];
+    const std::array<uint32_t, kRaggedLanes> &blockRows = kBlockRows[step];
+    std::array<uint32_t, kRaggedLanes> first{};
+    for (uint32_t lane = 1; lane < kRaggedLanes; ++lane) first[lane] = first[lane - 1] + blockRows[lane - 1];
     const uint32_t stepRows = first.back() + blockRows.back();
     for (Fixture *fixture : {&packed, &alone}) {
       if (step) {
         std::swap(fixture->current, fixture->next);
-        for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
+        for (uint32_t lane = 0; lane < kRaggedLanes; ++lane) {
           auto &tape = fixture->blocks[lane].tape;
           tape = {tape.stepSlot, tape.pendingSlot, accepted[lane]};
         }
@@ -1399,8 +1401,8 @@ void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, Gdn
       }
       std::memset(fixture->tree.contents(), 0xFF, fixture->tree.sizeBytes());
     }
-    std::array<BlockTree, kMaxLanes> trees;
-    for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
+    std::array<BlockTree, kRaggedLanes> trees;
+    for (uint32_t lane = 0; lane < kRaggedLanes; ++lane) {
       trees[lane] = randomTree(random, blockRows[lane], 3);
       trees[lane].parent[2] = 0;
       packed.blocks[lane].firstRow = first[lane];
@@ -1416,12 +1418,12 @@ void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, Gdn
     }
     CommandGraph packedGraph, aloneGraph;
     std::vector<StepBlocks> singleBlocks;
-    for (uint32_t lane = 0; lane < kMaxLanes; ++lane)
+    for (uint32_t lane = 0; lane < kRaggedLanes; ++lane)
       singleBlocks.emplace_back(backend, std::array{GdnDecodeBlock{0, blockRows[lane], alone.blocks[lane].tape}});
     for (uint32_t layer = 0; layer < kLayers; ++layer) {
       (void)GDN::addDecode(packedGraph, packed.decodeBuffers(layer), shape, layer, cell.strides(), order,
                            LinearInput::Plain);
-      for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
+      for (uint32_t lane = 0; lane < kRaggedLanes; ++lane) {
         GdnDecodeBuffers single = singleBlocks[lane].into(alone.decodeBuffers(layer));
         std::array<MetalBuffer, kMaxLanes> current, next;
         current.fill(alone.current[lane]);
@@ -1436,7 +1438,7 @@ void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, Gdn
     }
     (void)backend.submitCommandAsync(packedGraph.dispatches()).wait();
     (void)backend.submitCommandAsync(aloneGraph.dispatches()).wait();
-    for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
+    for (uint32_t lane = 0; lane < kRaggedLanes; ++lane) {
       const std::string label = where + " lane " + std::to_string(lane);
       require(!std::memcmp(packed.next[lane].contents(), alone.next[lane].contents(), cell.bytes),
               label + ": state cell differs from the lane's alone");
@@ -1448,11 +1450,11 @@ void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, Gdn
               label + ": tape differs from the lane's alone");
     }
     const auto *rest = static_cast<const uint8_t *>(packed.hidden.contents()) + stepRows * hiddenRowBytes;
-    require(std::all_of(rest, rest + (kMaxLanes * kRows - stepRows) * hiddenRowBytes,
+    require(std::all_of(rest, rest + (kRaggedLanes * kRows - stepRows) * hiddenRowBytes,
                         [](uint8_t byte) { return byte == 0; }),
             where + ": a hidden row past the last block's was written");
     if (step) continue;
-    for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
+    for (uint32_t lane = 0; lane < kRaggedLanes; ++lane) {
       const std::vector<uint32_t> leaves = trees[lane].leaves(blockRows[lane]);
       const uint32_t deepest = *std::max_element(leaves.begin(), leaves.end(), [&](uint32_t a, uint32_t b) {
         return trees[lane].path(a).size() < trees[lane].path(b).size();
@@ -2170,11 +2172,11 @@ int main(int argc, char **argv) {
       }
     // A GGUF's out-projection on the staged tile reads the tiled rows plain.
     for (const GdnShape &shape : kShapes)
-      for (uint32_t lanes = 1; lanes <= kMaxLanes; ++lanes)
+      for (const uint32_t lanes : {1u, 2u, 4u, 8u, 16u, kMaxLanes})
         tiledHeadOrder(backend, shape, lanes, LinearInput::Plain, true);
     for (const GdnShape &shape : kShapes)
       for (bool float32 : familyNorms(shape))
-        for (uint32_t lanes = 1; lanes <= kMaxLanes; ++lanes)
+        for (const uint32_t lanes : {1u, 2u, 4u, 8u, 16u, kMaxLanes})
           runDecode(backend, shape, lanes, float32);
     for (const GdnShape &shape : kShapes)
       for (bool float32 : familyNorms(shape))

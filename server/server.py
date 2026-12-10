@@ -881,9 +881,14 @@ class FrontendHandler(BaseHTTPRequestHandler):
         poller = select.poll()
         poller.register(self.connection, select.POLLIN)
         try:
+            events = poller.poll(0)
+            if not events:
+                return False
+            if events[0][1] & (select.POLLHUP | select.POLLERR):
+                return True
             # Peek without consuming so a pipelined or next keep-alive
             # request's bytes stay intact in the kernel receive buffer.
-            return bool(poller.poll(0)) and not self.connection.recv(
+            return not self.connection.recv(
                 1, socket.MSG_PEEK | socket.MSG_DONTWAIT
             )
         except BlockingIOError:

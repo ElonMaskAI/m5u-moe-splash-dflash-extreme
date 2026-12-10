@@ -253,10 +253,10 @@ void testAllNativeWarmupsPrecedeReady() {
   auto report = warmup(harness, plan, rowClasses);
   require(report.stage == RuntimeBootstrapStage::Ready && report.memoryAudit.valid,
           "successful native bootstrap was incomplete");
-  require(harness.executor().calls == std::vector<int>({0, 0, 0, 0, 0, 1, 2, 4, 5}),
-          "bootstrap did not warm its prefills and power-of-2 decode widths (B1/B2/B4) in order");
-  require(harness.executor().preparedWidths == std::vector<uint32_t>({3}),
-          "bootstrap did not prepare intermediate non-power-of-2 decode width B3");
+  require(harness.executor().calls == std::vector<int>({0, 0, 0, 0, 0, 1, 2, 3, 4, 5}),
+          "bootstrap did not warm its prefills and all sweet-spot decode widths (B1..B4) in order");
+  require(harness.executor().preparedWidths.empty(),
+          "bootstrap unexpectedly skipped full warmup for sweet-spot decode width <= 16");
   require(harness.executor().prefillRows ==
               std::vector<uint32_t>({model::ExecutionLimits::prefillTokenBudget, 1, 9, 17, 33}),
           "bootstrap did not warm a prefill of maximum rows and one of each row class");
@@ -311,7 +311,7 @@ void testWarmupHoldsTheRunway() {
       require(harness.pool().pageActive(page), "a warmup ran on a runway page no request held");
   };
   const auto report = warmup(harness, plan);
-  require(report.stage == RuntimeBootstrapStage::Ready && warmups == 5 &&
+  require(report.stage == RuntimeBootstrapStage::Ready && warmups == 6 &&
               harness.pool().snapshot().pagesActive == 0,
           "warmup held the runway past Ready");
 }
@@ -332,14 +332,14 @@ void testBudgetLimitedWarmupTriesOnlyWidthsThatFit() {
     requireReady(report);
     std::vector<int> expected{0};
     for (uint32_t lane = 1; lane <= width; ++lane)
-      if ((lane & (lane - 1)) == 0 || lane == plan.breakdown().maximumBatchWidth)
+      if (lane <= 16u || (lane & (lane - 1)) == 0 || lane == plan.breakdown().maximumBatchWidth)
         expected.push_back(static_cast<int>(lane));
     expected.push_back(5);
     require(harness.executor().calls == expected,
             "warmup attempted a decode width that cannot fit the plan");
     std::vector<uint32_t> prepared;
     for (uint32_t lane = 1; lane <= plan.breakdown().maximumBatchWidth; ++lane) {
-      const bool gpuWarmup = (lane & (lane - 1)) == 0 || lane == plan.breakdown().maximumBatchWidth;
+      const bool gpuWarmup = lane <= 16u || (lane & (lane - 1)) == 0 || lane == plan.breakdown().maximumBatchWidth;
       if (!gpuWarmup || lane > width) prepared.push_back(lane);
     }
     require(harness.executor().preparedWidths == prepared,
@@ -394,7 +394,7 @@ void testOptionalAllocationFailuresAreMemoryLimited() {
       const uint32_t completedWidth = deniedWidth < 0 ? 4 : deniedWidth - 1;
       std::vector<int> expected{0};
       for (uint32_t width = 1; width <= completedWidth; ++width)
-        if ((width & (width - 1)) == 0 || width == plan.breakdown().maximumBatchWidth)
+        if (width <= 16u || (width & (width - 1)) == 0 || width == plan.breakdown().maximumBatchWidth)
           expected.push_back(static_cast<int>(width));
       if (deniedWidth >= 0)
         expected.push_back(deniedWidth);
@@ -403,7 +403,7 @@ void testOptionalAllocationFailuresAreMemoryLimited() {
               "bootstrap retried wider batches after allocation denial");
       std::vector<uint32_t> prepared;
       for (uint32_t width = 1; width <= plan.breakdown().maximumBatchWidth; ++width) {
-        const bool gpuWarmup = (width & (width - 1)) == 0 || width == plan.breakdown().maximumBatchWidth;
+        const bool gpuWarmup = width <= 16u || (width & (width - 1)) == 0 || width == plan.breakdown().maximumBatchWidth;
         if (!gpuWarmup || width > completedWidth) prepared.push_back(width);
       }
       require(harness.executor().preparedWidths == prepared,
@@ -510,7 +510,7 @@ void testWarmupErrorsCannotMasqueradeAsMemoryLimits() {
       RuntimeBootstrapStage::CompositeStateRestore,
   };
   const EngineMemoryPlan plan = memoryPlan();
-  for (int step : {0, 1, 2, 4, 5}) {
+  for (int step : {0, 1, 2, 3, 4, 5}) {
     for (Failure failure : {Failure::Allocation, Failure::Backend,
                             Failure::General, Failure::ZeroTime,
                             Failure::InfiniteTime, Failure::NanTime}) {
@@ -612,9 +612,9 @@ void testTheSplitSetsUpLast() {
           given = gpuMilliseconds;
           return rows;
         });
-    std::vector<int> calls{0, 1, 2, 4, 5};
+    std::vector<int> calls{0, 1, 2, 3, 4, 5};
     if (rows) calls.push_back(0);
-    require(report.stage == RuntimeBootstrapStage::Ready && before == std::vector<int>({0, 1, 2, 4, 5}) &&
+    require(report.stage == RuntimeBootstrapStage::Ready && before == std::vector<int>({0, 1, 2, 3, 4, 5}) &&
                 auditsBefore == 1 && audits == 2 && given && harness.executor().calls == calls &&
                 (!rows || harness.executor().prefillRows.back() == rows) && harness.progress == counted(7, 7) &&
                 harness.pool().snapshot().pagesActive == 0,

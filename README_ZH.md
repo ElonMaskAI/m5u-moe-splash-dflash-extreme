@@ -116,7 +116,7 @@ make -j16 build/splash
 
 **方案 1 — Qwen3.8-Flash-Next Q6（满血高精度代码与推理，默认 16 路甜区）：**
 ```bash
-python3 -m server serve \
+./splash serve \
   --model unsloth/Qwen3.8-Flash-Next-GGUF:UD-Q6_K_XL \
   --draft-model incoai/Qwen3.8-Flash-Next-DFlash2 \
   --host 127.0.0.1 --port 8000 \
@@ -128,7 +128,7 @@ python3 -m server serve \
 
 **方案 2 — Qwen4-35B-A3B Q6（超高速日常 Agent，NVFP4 KV，默认 16 路甜区）：**
 ```bash
-python3 -m server serve \
+./splash serve \
   --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q6_K_XL \
   --draft-model incoai/Qwen4-35B-A3B-DFlash2 \
   --host 127.0.0.1 --port 8000 \
@@ -139,7 +139,7 @@ python3 -m server serve \
 
 **开启 32 路宽批次（极限总吞吐）：**
 ```bash
-python3 -m server serve \
+./splash serve \
   --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q6_K_XL \
   --kv-format nvfp4 \
   --allow-wide-batch --max-concurrent-requests 32 \

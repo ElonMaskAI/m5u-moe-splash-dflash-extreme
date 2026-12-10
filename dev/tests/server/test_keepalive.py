@@ -4,10 +4,11 @@ import json
 import socket
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from server import connections, serve_options
+from server import connections, constraints, serve_options
 from server import server as api
 
 
@@ -382,6 +383,116 @@ class KeepAliveTests(unittest.TestCase):
         # Peer closes cleanly with no buffered bytes -> disconnected.
         peer.close()
         self.assertTrue(handler.client_disconnected())
+
+    def test_client_disconnected_returns_true_on_pollhup_with_trailing_unread_bytes(self):
+        local, peer = socket.socketpair()
+        self.addCleanup(local.close)
+        self.addCleanup(peer.close)
+        handler = object.__new__(api.FrontendHandler)
+        handler.connection = local
+
+        # Pipelined bytes while peer remains open: not disconnected and bytes stay unread.
+        pipelined = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        peer.sendall(pipelined)
+        self.assertFalse(handler.client_disconnected())
+        self.assertEqual(
+            local.recv(len(pipelined), socket.MSG_PEEK),
+            pipelined,
+        )
+
+        # Peer sends trailing unread bytes and closes without server draining them:
+        # POLLHUP must immediately report disconnected without consuming the buffer.
+        trailing = b"TRAILING"
+        peer.sendall(trailing)
+        peer.close()
+        self.assertTrue(handler.client_disconnected())
+        self.assertEqual(local.recv(len(pipelined) + len(trailing)), pipelined + trailing)
+
+    def test_token_constraint_matcher_lock_serializes_masks_and_finish(self):
+        in_flight = 0
+        max_in_flight = 0
+        state_lock = threading.Lock()
+        masks_entered = threading.Event()
+        release_masks = threading.Event()
+        finish_completed = threading.Event()
+        consumed = []
+
+        class _FakeMatcher:
+            def consume_tokens(self, token_ids):
+                nonlocal in_flight, max_in_flight
+                with state_lock:
+                    in_flight += 1
+                    max_in_flight = max(max_in_flight, in_flight)
+                try:
+                    consumed.append(tuple(token_ids))
+                    return True
+                finally:
+                    with state_lock:
+                        in_flight -= 1
+
+            def compute_ff_tokens(self):
+                return ()
+
+        ready = SimpleNamespace(
+            vocabulary_size=32,
+            stop_token_ids=(0,),
+            mask_rows=2,
+        )
+        constraint = constraints.TokenConstraint(_FakeMatcher(), ready)
+        self.assertTrue(hasattr(constraint, "_matcher_lock"))
+        self.assertTrue(callable(getattr(constraint._matcher_lock, "acquire", None)))
+        self.assertTrue(callable(getattr(constraint._matcher_lock, "release", None)))
+
+        def _fake_fill(_matcher, bitmask, row):
+            nonlocal in_flight, max_in_flight
+            with state_lock:
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+            try:
+                bitmask[row, 0] = 1
+                masks_entered.set()
+                release_masks.wait(timeout=5)
+            finally:
+                with state_lock:
+                    in_flight -= 1
+
+        errors = []
+
+        def _run_masks():
+            try:
+                constraint.masks((), ())
+            except Exception as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        def _run_finish():
+            try:
+                constraint.finish()
+            except Exception as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+            finally:
+                finish_completed.set()
+
+        with mock.patch.object(constraints, "fill_next_token_bitmask", _fake_fill):
+            t_masks = threading.Thread(target=_run_masks)
+            t_masks.start()
+            self.assertTrue(masks_entered.wait(timeout=5), "masks() did not start")
+
+            constraint.commit((1,))
+            t_finish = threading.Thread(target=_run_finish)
+            t_finish.start()
+
+            # finish() must block on _matcher_lock while masks() holds it.
+            self.assertFalse(finish_completed.wait(timeout=0.05))
+            self.assertEqual(consumed, [])
+
+            release_masks.set()
+            t_masks.join(timeout=5)
+            t_finish.join(timeout=5)
+
+        self.assertEqual(errors, [])
+        self.assertTrue(finish_completed.is_set())
+        self.assertEqual(max_in_flight, 1)
+        self.assertEqual(consumed, [(1,)])
 
     def test_idle_keepalive_connection_closes_cleanly_on_timeout(self):
         fixture = self._start_server()

@@ -3657,21 +3657,17 @@ void pipelineHandleDispatchAndValidation(const std::string &metallibPath) {
         require(backend.healthy(), "invalid PipelineHandle poisoned the backend");
     }
 
-    // CommandGraph::specialize() must immediately clear the handle so it never
-    // silently dispatches the unspecialized pipeline.
+    // CommandGraph::specialize() must reject a PipelineHandle dispatch loudly
+    // so it never silently dispatches the unspecialized pipeline.
     {
         CommandGraph graph;
         graph.add(h3, {buffer}, {1, 1, 1}, {1, 1, 1});
         require(static_cast<bool>(graph.dispatches().back().pipeline),
                 "handle was not set before specialize()");
         const std::array<uint32_t, 1> c11{11u};
-        graph.specialize(c11);
-        require(!graph.dispatches().back().pipeline &&
-                    graph.dispatches().back().constants == std::vector<uint32_t>{11u},
-                "CommandGraph::specialize() did not clear PipelineHandle");
-        rejects([&] { (void)backend.submitCommandAsync(graph.dispatches()); },
-                "must not be empty",
-                "specialize() on a handle-only dispatch silently ran the old handle");
+        rejects([&] { graph.specialize(c11); },
+                "cannot be called on a PipelineHandle dispatch",
+                "specialize() on a handle-only dispatch did not throw");
 
         // Alternate on a handle dispatch must also clear the handle.
         CommandGraph alt;

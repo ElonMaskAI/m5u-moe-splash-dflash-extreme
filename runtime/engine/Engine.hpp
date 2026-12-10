@@ -64,7 +64,7 @@ struct EngineConfig final {
   // while requests of equal or higher priority decode; a unit takes longer
   // only where one layer of a group, or a cut at its floor rows, does
   // (Scheduler). Finite and positive.
-  double decodeGapMilliseconds = 500.0;
+  double decodeGapMilliseconds = 150.0;
   // The prefill checkpoint interval and the resource wait limit.
   uint32_t prefillCheckpointTokens = kPrefillCheckpointTokens;
   double resourceWaitTimeoutMilliseconds = kResourceWaitTimeoutMilliseconds;

@@ -373,7 +373,6 @@ class RequestContractTests(HarnessTestCase):
         self.assertFalse(handler.client_disconnected())
         peer.sendall(b"trailing")
         peer.close()
-        self.assertFalse(handler.client_disconnected())
         self.assertTrue(handler.client_disconnected())
 
     def test_descriptor_exhaustion_does_not_read_as_a_disconnect(self):

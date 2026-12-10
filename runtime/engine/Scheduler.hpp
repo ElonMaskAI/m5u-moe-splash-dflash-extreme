@@ -32,7 +32,7 @@ enum class Phase : uint8_t {
 // one decode, and what one prefill command of the model may hold.
 struct SchedulerConfig final {
   double decodeShare = 0.5;
-  double decodeGapMilliseconds = 500.0;
+  double decodeGapMilliseconds = 150.0;
   model::CommandLimits limits;
 };
 

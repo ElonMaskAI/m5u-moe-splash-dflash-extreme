@@ -295,7 +295,9 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
           (blocks + splitBlocks - 1) / splitBlocks,
           std::min<uint64_t>(effectiveMinSplits, units));
       const uint32_t maxSplits = kv::kAttentionMaximumSplits / tiles;
-      const uint32_t cap = std::max(splits, std::min(effectiveMinSplits, maxSplits));
+      const uint32_t cap = (minSplits >= 64u && batchLanes > 1)
+                               ? std::min(effectiveMinSplits, maxSplits)
+                               : std::max(splits, std::min(effectiveMinSplits, maxSplits));
       splits = std::min(cap, static_cast<uint32_t>(std::clamp<uint64_t>(want, 1, maxSplits)));
     }
     splitReads = std::max(splitReads, (pages + splits - 1) / splits);

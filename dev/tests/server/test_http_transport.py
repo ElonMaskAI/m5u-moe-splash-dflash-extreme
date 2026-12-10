@@ -829,7 +829,7 @@ class HttpTransportTests(HarnessTestCase):
         # the first, which closes the connection, is sent.
         body = b" " * 100_000
         client.sendall(
-            b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
             b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
             b"Content-Type: application/json\r\n"
             + f"Content-Length: {len(body)}\r\n\r\n".encode()

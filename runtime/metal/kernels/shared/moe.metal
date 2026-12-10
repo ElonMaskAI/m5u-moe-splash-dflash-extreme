@@ -30,6 +30,8 @@ inline uint moe_route_rows(constant MoeRouteParams &params) { return params.rows
 inline uint moe_route_rows(constant MoeBiasedRouteParams &params) { return params.route.rows; }
 inline uint moe_route_top_k(constant MoeRouteParams &params) { return params.top_k; }
 inline uint moe_route_top_k(constant MoeBiasedRouteParams &params) { return params.route.top_k; }
+inline uint moe_route_experts(constant MoeRouteParams &params) { return params.experts; }
+inline uint moe_route_experts(constant MoeBiasedRouteParams &params) { return params.route.experts; }
 inline float moe_route_scale(constant MoeRouteParams &) { return 1.0f; }
 inline float moe_route_scale(constant MoeBiasedRouteParams &params) { return params.scale; }
 // Row `group`'s selection of Slots expert slots, one per thread, biased with
@@ -108,7 +110,9 @@ moe_route_selection(device const float *scores, device const float *bias, device
     const float row_best = simd_max(best);
     const uint candidate =
         best == row_best ? simd_lane + 32 * best_slot : 0xFFFFFFFFu;
-    const uint winner = simd_min(candidate);
+    const uint raw_winner = simd_min(candidate);
+    const uint winner =
+        raw_winner < moe_route_experts(params) ? raw_winner : 0u;
     if (candidate == winner)
       lane_scores[best_slot] = -numeric_limits<float>::infinity();
     if (simd_lane == 0) {

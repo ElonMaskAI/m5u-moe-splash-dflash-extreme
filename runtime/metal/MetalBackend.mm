@@ -1570,7 +1570,10 @@ struct MetalBackend::Impl {
         for (PreparedDispatch &item : dispatches) {
             if (item.source->pipeline) {
                 const uint32_t id = item.source->pipeline.id;
-                if (item.source->pipeline.backendId != backendId_ || id > pipelineTable_.size()) {
+                if (id > pipelineTable_.size()) {
+                    throw MetalBackendError("Metal pipeline handle is out of range");
+                }
+                if (item.source->pipeline.backendId != backendId_) {
                     throw MetalBackendError("Metal pipeline handle does not belong to this backend");
                 }
                 item.pipeline = pipelineTable_[id - 1];
@@ -1706,7 +1709,12 @@ struct MetalBackend::Impl {
         if (dispatches.empty()) {
             throw MetalBackendError("Metal command must contain a dispatch");
         }
-        if (addressTableCache_.size() > 512) addressTableCache_.clear();
+        if (addressTableCache_.size() > 512) {
+            std::erase_if(addressTableCache_, [](const auto &entry) {
+                return entry.second.owner.expired();
+            });
+            if (addressTableCache_.size() > 512) addressTableCache_.clear();
+        }
         PreparedCommand &command = scratchPrepared_;
         command.dispatches.clear();
         command.tables.clear();
