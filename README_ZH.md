@@ -1,10 +1,13 @@
-# Splash — M5 Ultra MoE 专版 (v2.4)
+# Splash — Mac Studio M5 Ultra 256G MoE专版 (v2.5)
 
-[![官网](https://img.shields.io/badge/%E5%AE%98%E7%BD%91-m5u.fun-38bdf8.svg)](https://m5u.fun/)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Apple%20M5%20Ultra%20(64%2F80--Core)-black.svg)](#硬件与模型定位)
+[English](README.md) | **简体中文**
+
+[![官网](https://img.shields.io/badge/%E5%AE%98%E7%BD%91-m5u.fun-38bdf8.svg)](https://m5u.fun)
+[![Platform](https://img.shields.io/badge/platform-Apple%20M5%20Ultra%20(80--Core)-black.svg)](#硬件与模型定位)
 [![Models](https://img.shields.io/badge/MoE%20%2B%20DFlash2-Qwen4--35B--A3B%20%7C%20Qwen3.8--Flash--Next-0ea5e9.svg)](#实测性能apple-m5-ultra-80-核--256-gb)
 [![English](https://img.shields.io/badge/English-README.md-2563eb.svg)](README.md)
+
+> 🌐 **如果希望了解更多（完整实测数据、懒人一句话抄作业、给 AI Agent 的魔改提示词与 FAQ），请访问 [https://m5u.fun](https://m5u.fun)**
 
 **基于 [incoai/splash](https://github.com/incoai/splash) 深度定制的高性能推理引擎分支——专为 Apple M5 Ultra（64/80 核 GPU、256 GB+ 统一内存）与稀疏 MoE + DFlash2 投机解码玩家打造。**
 
@@ -14,7 +17,7 @@
 
 ---
 
-## 核心亮点（v2.4）
+## 核心亮点（v2.5）
 
 ### 1. 默认 16 并发黄金甜区 + `--allow-wide-batch` 按需解锁 32 并发
 - `--max-concurrent-requests` **默认值为 `16`（默认上限 `16`）**，单步打包行数提升至 **`256`**（`16 × 16`），1–16 路每一路都完整保留 **16 行 DFlash2 投机验证树**，单路流畅度维持 **40–72 tok/s**。

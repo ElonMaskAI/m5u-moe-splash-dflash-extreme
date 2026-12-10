@@ -1,10 +1,13 @@
-# Splash — M5 Ultra MoE Edition (v2.4)
+# Splash — Mac Studio M5 Ultra 256G MoE Edition (v2.5)
 
-[![Website](https://img.shields.io/badge/Website-m5u.fun-38bdf8.svg)](https://m5u.fun/en/)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Apple%20M5%20Ultra%20(64%2F80--Core)-black.svg)](#hardware--model-focus)
+**English** | [简体中文](README_ZH.md)
+
+[![Website](https://img.shields.io/badge/Website-m5u.fun-38bdf8.svg)](https://m5u.fun)
+[![Platform](https://img.shields.io/badge/platform-Apple%20M5%20Ultra%20(80--Core)-black.svg)](#hardware--model-focus)
 [![Models](https://img.shields.io/badge/MoE%20%2B%20DFlash2-Qwen4--35B--A3B%20%7C%20Qwen3.8--Flash--Next-0ea5e9.svg)](#benchmarks-apple-m5-ultra-80-core--256-gb)
 [![中文文档](https://img.shields.io/badge/%E4%B8%AD%E6%96%87-README__ZH.md-16a34a.svg)](README_ZH.md)
+
+> 🌐 **To learn more (full benchmarks, one-line deploy script, AI Agent prompt & FAQ), please visit [https://m5u.fun](https://m5u.fun)**
 
 **A purpose-built fork of [incoai/splash](https://github.com/incoai/splash) engineered exclusively for Apple M5 Ultra (64/80-core GPU, 256 GB+ unified memory) and Sparse MoE + DFlash2 speculative decoding.**
 
@@ -18,7 +21,7 @@ We do not optimize for dense models or low-memory laptops. Every kernel calibrat
 
 Upstream Splash (`v1.8.0`) was tuned primarily around 16–32 core M5 Pro/Max GPUs with an 8-lane concurrency cap (`128` packed decode rows) and conservative single-instance defaults. On an 80-core / 256 GB M5 Ultra running 3/4-GDN + 1/4-QSA MoE models, that leaves massive GPU concurrency, memory capacity, and DFlash2 speculative throughput on the table.
 
-### Core Highlights (v2.4)
+### Core Highlights (v2.5)
 
 1. **16-Lane Sweet-Spot Default + Opt-In 32-Lane Wide Batch**
    - `--max-concurrent-requests` now defaults to **`16`** (1–16 allowed by default) with **`256` packed step rows** (`16 × 16`), preserving the full 16-row DFlash2 speculative verify tree per lane with 40–72 tok/s per user.
