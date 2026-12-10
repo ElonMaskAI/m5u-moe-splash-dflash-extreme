@@ -105,7 +105,7 @@ Measured with `decode-profile` (`--cycles 10`, greedy DFlash2, `fp32` GDN state,
 Works with either full Xcode or **CommandLineTools only**:
 
 ```bash
-git clone <your-repo-url> splash-m5u
+git clone https://github.com/ElonMaskAI/m5u-moe-splash-dflash-extreme.git splash-m5u
 cd splash-m5u
 make -j16 build/splash
 ```
