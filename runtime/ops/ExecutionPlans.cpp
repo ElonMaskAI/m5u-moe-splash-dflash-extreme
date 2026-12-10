@@ -205,20 +205,24 @@ AttentionPlan ExecutionPlans::attention(std::span<const kv::ChunkedPrefillParams
 }
 
 // Four splits on pre-Ultra GPUs; on 64+-core Ultra GPUs, scale splits by power
-// of two to target ~2 TGs/core across {query groups, lanes, splits}.
+// of two up to 8 to target ~2-3 TGs/core across {query groups, lanes, splits}
+// without B10->B11 occupancy cliffs or excessive 16-split short-ring overhead.
 DraftAttentionPlan ExecutionPlans::draftAttention(DraftAttentionShape shape, uint32_t lanes) const {
   uint32_t splits = 4;
   if (const uint64_t base = uint64_t{draft_query_groups(shape.queryHeads)} * lanes;
       calibration().cores >= kApple10UltraGpuCores && base) {
     splits = 1;
-    while (splits * 2 <= SPLASH_DRAFT_ATTENTION_MOST_SPLITS && base * (splits * 2) <= uint64_t{calibration().cores} * 2)
+    const uint32_t maxSplits = std::min<uint32_t>(8u, SPLASH_DRAFT_ATTENTION_MOST_SPLITS);
+    while (splits * 2 <= maxSplits && base * (splits * 2) <= uint64_t{calibration().cores} * 3)
       splits *= 2;
   }
   return DraftAttention::plan(shape, lanes, splits);
 }
 
 uint32_t ExecutionPlans::draftSelectorShards(uint32_t lanes) const {
-  return DraftSelector::shards(lanes, calibration().cores, calibration().draft.topThreadgroupsPerFourCores);
+  const uint32_t shards =
+      DraftSelector::shards(lanes, calibration().cores, calibration().draft.topThreadgroupsPerFourCores);
+  return calibration().cores >= kApple10UltraGpuCores ? std::min<uint32_t>(shards, 4u) : shards;
 }
 
 MoePlan ExecutionPlans::moe(MoeShape shape, uint32_t routerFormat, uint32_t rows, StepKind step) const {

@@ -33,7 +33,6 @@ enum class Phase : uint8_t {
 struct SchedulerConfig final {
   double decodeShare = 0.5;
   double decodeGapMilliseconds = 500.0;
-  uint32_t maxBatchVerifyRows = model::ExecutionLimits::maximumStepRows;
   model::CommandLimits limits;
 };
 
@@ -156,12 +155,6 @@ public:
   // request: a Neural Engine split joined the model's commands
   // (model::RuntimeModel::setAneFfn).
   void setLimits(const model::CommandLimits &limits) noexcept { config_.limits = limits; }
-  // Dynamic per-lane verify row cap so a decode batch of `width` lanes stays
-  // within config_.maxBatchVerifyRows (16 rows/lane for width <= 16, scaling
-  // down to 8 rows/lane at width = 32).
-  [[nodiscard]] uint32_t maxLaneVerifyRows(uint32_t width) const noexcept {
-    return model::ExecutionLimits::maxVerifyRowsPerLane(width, config_.maxBatchVerifyRows);
-  }
 
   void submit(RequestSpec request);
   // At each tick: a request in no command in flight gains the time since the

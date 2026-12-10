@@ -318,7 +318,13 @@ OPTIONS = {
         "--queue-size", {"64": 64, "1": 1}, ("0", "-1", "1.5", "many")
     ),
     "--max-concurrent-requests": values(
-        "--max-concurrent-requests", {"8": 8, "1": 1}, ("0", "9", "1.5", "all")
+        "--max-concurrent-requests",
+        {"16": 16, "8": 8, "1": 1},
+        ("0", "17", "33", "1.5", "all"),
+    ),
+    "--allow-wide-batch": (
+        [(["--allow-wide-batch"], True)],
+        [],
     ),
     "--api-key": values(
         "--api-key",

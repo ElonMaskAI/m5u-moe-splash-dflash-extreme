@@ -475,6 +475,7 @@ public:
   public:
     [[nodiscard]] bool ready() const noexcept;
     [[nodiscard]] bool wait();
+    [[nodiscard]] bool waitUntil(AwakeClock::time_point deadline);
     void cancel() noexcept { cancelled_.store(true, std::memory_order_relaxed); }
     // Stops the operation before its next chunk, or before it starts, and
     // waits until the worker has let go of the memory it moves; the owner may

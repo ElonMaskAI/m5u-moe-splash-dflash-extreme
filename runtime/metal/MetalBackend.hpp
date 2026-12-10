@@ -163,6 +163,7 @@ struct AddressTable {
 
 struct PipelineHandle final {
   uint32_t id = 0;
+  uint64_t backendId = 0;
   [[nodiscard]] explicit operator bool() const noexcept { return id != 0; }
   bool operator==(const PipelineHandle &) const = default;
 };

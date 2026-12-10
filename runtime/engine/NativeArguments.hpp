@@ -94,8 +94,8 @@ struct NativeArguments final {
   // cycle verifies (RuntimeResourcesConfig::verifyRows).
   model::VerifyRows verifyRows = model::VerifyRows::Auto;
   // --max-concurrent-requests REQUESTS: the lanes the runtime runs, 1 to
-  // ExecutionLimits::maximumBatchWidth (RuntimeResourcesConfig::lanes).
-  uint32_t lanes = model::ExecutionLimits::defaultLanes;
+  // ExecutionLimits::maximumBatchWidth (default 16: M5 Ultra sweet spot).
+  uint32_t lanes = 16u;
   // --activations auto|bf16: whether activations may round to int8 where
   // an int8-activation path takes them; none where it is not given
   // (RuntimeResourcesConfig::int8Activations).

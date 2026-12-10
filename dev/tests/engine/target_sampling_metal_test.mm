@@ -144,7 +144,7 @@ constexpr std::array<uint32_t, SPLASH_DEFAULT_LANES + 1> kLaneCounts{1, 2, 3, 4,
 // lane, every lane, each lane alone, and alternate lanes, which set lanes on
 // both sides of the fourth.
 std::vector<uint32_t> laneMasks(uint32_t lanes) {
-  const uint32_t all = (1U << lanes) - 1;
+  const uint32_t all = lanes >= 32 ? ~uint32_t{0} : (1U << lanes) - 1;
   std::vector<uint32_t> masks;
   if (lanes <= SPLASH_DEFAULT_LANES) {
     for (uint32_t mask = 0; mask <= all; ++mask) masks.push_back(mask);
@@ -1945,7 +1945,7 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
       for (const Draft kind :
            {Draft::Best, Draft::EndsBefore, Draft::AlsoEndsBefore, Draft::DraftsFirst, Draft::DraftsAll}) {
         // Lane l's cutoff is at row cuts[l]; kRows cuts nothing.
-        for (const std::array<uint32_t, kLanes> cuts :
+        for (const std::array<uint32_t, kLanes> &cuts :
              {std::array<uint32_t, kLanes>{0, 3, 6, 7}, std::array<uint32_t, kLanes>{kRows, 2, 5, 1}}) {
           std::vector<SamplingPolicy> policies;
           // The token each lane's row selects, and the lane's draft tokens.

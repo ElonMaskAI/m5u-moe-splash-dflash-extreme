@@ -36,9 +36,11 @@ MIN_CACHE_HISTORY_SPACING = 4096
 DEFAULT_MAX_REQUEST_BYTES = 128 * 1024 * 1024
 DEFAULT_QUEUE_SIZE = 32
 # The requests the engine decodes at once unless --max-concurrent-requests
-# says otherwise (ExecutionLimits::defaultLanes), and the most it can
-# (SPLASH_MAXIMUM_BATCH_WIDTH).
-DEFAULT_CONCURRENT_REQUESTS = 4
+# says otherwise (M5 Ultra sweet spot: 16 lanes x 16 verify rows = 256 rows),
+# and the wide-batch opt-in ceiling (SPLASH_MAXIMUM_BATCH_WIDTH = 32, unlocked
+# via --allow-wide-batch).
+DEFAULT_CONCURRENT_REQUESTS = 16
+DEFAULT_MAX_CONCURRENT_REQUESTS = 16
 MAX_CONCURRENT_REQUESTS = 32
 # The port both commands serve on unless --port names another, or for the
 # launcher SPLASH_PORT does.
@@ -1038,14 +1040,23 @@ SERVE_OPTIONS = (
             default=DEFAULT_CONCURRENT_REQUESTS,
             metavar="REQUESTS",
             help="requests the engine runs at once, 1 to "
-            f"{MAX_CONCURRENT_REQUESTS}; more let more clients be answered "
-            "together, each a little slower, and take memory for their "
-            "states and arenas: where that streams more of the weights or "
-            "leaves less context than four would, the start logs both, and "
-            "/status reports four's context (default: "
-            f"{DEFAULT_CONCURRENT_REQUESTS})",
+            f"{DEFAULT_MAX_CONCURRENT_REQUESTS} by default (up to "
+            f"{MAX_CONCURRENT_REQUESTS} with --allow-wide-batch); 16 is the "
+            "M5 Ultra sweet spot keeping the full 16-row DFlash2 verify tree "
+            f"(default: {DEFAULT_CONCURRENT_REQUESTS})",
         ),
         engine=EngineArgument("--max-concurrent-requests"),
+    ),
+    ServeOption(
+        "--allow-wide-batch",
+        "requests",
+        dict(
+            action="store_true",
+            default=False,
+            help=f"allow --max-concurrent-requests above {DEFAULT_MAX_CONCURRENT_REQUESTS} "
+            f"(up to {MAX_CONCURRENT_REQUESTS}); above 16 lanes DFlash2 verify "
+            "depth narrows below 16 rows/lane (256 / lanes)",
+        ),
     ),
     ServeOption(
         "--decode-share",
@@ -1192,6 +1203,16 @@ def check_serve_arguments(parser, args):
     if args.recalibrate_ane and args.disable_ane:
         parser.error(
             "--recalibrate-ane needs the Neural Engine --disable-ane turns off"
+        )
+    if (
+        args.max_concurrent_requests > DEFAULT_MAX_CONCURRENT_REQUESTS
+        and not args.allow_wide_batch
+    ):
+        parser.error(
+            f"--max-concurrent-requests above {DEFAULT_MAX_CONCURRENT_REQUESTS} "
+            f"(up to {MAX_CONCURRENT_REQUESTS}) requires --allow-wide-batch; "
+            f"{DEFAULT_MAX_CONCURRENT_REQUESTS} is the M5 Ultra sweet spot "
+            "keeping the full 16-row DFlash2 verify tree"
         )
     if args.reasoning_effort is not None and args.default_reasoning_effort is not None:
         parser.error(

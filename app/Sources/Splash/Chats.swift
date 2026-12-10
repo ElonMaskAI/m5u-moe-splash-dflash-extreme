@@ -191,11 +191,11 @@ final class ChatStore {
         self.folder = folder
         attachments = folder.appending(path: "Attachments")
         drafts = folder.appending(path: "Drafts.plist")
-        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-        let kept = files.filter { $0.pathExtension == "json" }
+        let listed = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        let kept = (listed ?? []).filter { $0.pathExtension == "json" }
         let read = kept.compactMap { try? JSONDecoder().decode(Conversation.self, from: Data(contentsOf: $0)) }
         conversations = read.map(Self.interrupted).sorted { $0.updated > $1.updated }
-        readAll = read.count == kept.count
+        readAll = listed != nil && read.count == kept.count
     }
 
     /// Brings the folder to how this app keeps it: the images an earlier app kept inside its

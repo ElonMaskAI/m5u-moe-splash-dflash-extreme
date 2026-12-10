@@ -393,6 +393,7 @@ class ConnectionSlots:
         # Each connection with a slot, mapped to what it is doing; those that
         # wait on their client in the order they began to.
         self.holders = {}
+        self.keepalive_reserved = set()
         self.lock = threading.Lock()
         self.idle = threading.Event()
         self.idle.set()
@@ -431,6 +432,7 @@ class ConnectionSlots:
                     )
                 if giving_way is None:
                     return False
+                self.keepalive_reserved.discard(giving_way)
                 if self.holders.pop(giving_way) == self.WAITING:
                     self.refuse(giving_way)
                 else:
@@ -467,6 +469,7 @@ class ConnectionSlots:
         """Free the slot of `connection`, whose request's head is due, for the
         caller to close it; False once it has given its slot away."""
         with self.lock:
+            self.keepalive_reserved.discard(connection)
             if self.holders.pop(connection, None) is None:
                 return False
             if not self.holders:
@@ -483,12 +486,33 @@ class ConnectionSlots:
             idle_count = sum(
                 1 for state in self.holders.values() if state == self.IDLE_KEEPALIVE
             )
-            return idle_count < idle_limit
+            return idle_count + len(self.keepalive_reserved) < idle_limit
+
+    def reserve_keep_alive(self, connection) -> bool:
+        """Atomically reserve an idle keep-alive slot for `connection` before
+        sending Connection: keep-alive, preventing concurrent responses from
+        exceeding KEEPALIVE_IDLE_RATIO_LIMIT."""
+        with self.lock:
+            if connection not in self.holders:
+                return False
+            if connection in self.keepalive_reserved:
+                return True
+            idle_limit = int(self.capacity * self.KEEPALIVE_IDLE_RATIO_LIMIT)
+            if idle_limit <= 0:
+                return False
+            idle_count = sum(
+                1 for state in self.holders.values() if state == self.IDLE_KEEPALIVE
+            )
+            if idle_count + len(self.keepalive_reserved) >= idle_limit:
+                return False
+            self.keepalive_reserved.add(connection)
+            return True
 
     def mark_idle_keepalive(self, connection):
         """`connection`, between keep-alive requests, waits on its client,
         last in line for preemption; False once it has lost its slot."""
         with self.lock:
+            self.keepalive_reserved.discard(connection)
             if self.holders.pop(connection, None) is None:
                 return False
             self.holders[connection] = self.IDLE_KEEPALIVE
@@ -514,6 +538,7 @@ class ConnectionSlots:
         """Give back the slot of `connection`, if it still has one, before
         the connection is closed."""
         with self.lock:
+            self.keepalive_reserved.discard(connection)
             self.holders.pop(connection, None)
             if not self.holders:
                 self.idle.set()

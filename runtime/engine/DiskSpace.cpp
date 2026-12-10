@@ -149,13 +149,14 @@ void DiskSpace::measure() {
   // goes, the oldest first, before a copy of this one's. One someone took
   // meanwhile is that process's to count.
   while (!others_.empty() && own + othersBytes_ > rootLimit) {
-    const CacheDirectory::Idle oldest = std::move(others_.front());
+    const CacheDirectory::Idle oldest = others_.front();
+    if (!CacheDirectory::remove(oldest))
+      break;
     others_.pop_front();
     othersBytes_ -= oldest.bytes;
-    if (CacheDirectory::remove(oldest))
-      logLine("Persistent cache: removed ", oldest.path.string(), " (", gibibytes(oldest.bytes),
-              "), the oldest cache nobody holds, to keep the cache root within ",
-              gibibytes(rootLimit), ".");
+    logLine("Persistent cache: removed ", oldest.path.string(), " (", gibibytes(oldest.bytes),
+            "), the oldest cache nobody holds, to keep the cache root within ",
+            gibibytes(rootLimit), ".");
   }
   // The tier may use the whole root: the others go as it grows, before
   // active KV takes the room beyond the root's limit.

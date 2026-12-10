@@ -1569,8 +1569,8 @@ bool RuntimeResources::closePersistentCache() {
   const auto states = persistentCache_.states->synchronize({});
   bool kvSynchronized = true;
   for (const auto &operation : kv)
-    kvSynchronized = operation->wait() && kvSynchronized;
-  if (!states->wait() || !kvSynchronized)
+    kvSynchronized = operation->waitUntil(drainEnd) && kvSynchronized;
+  if (!states->waitUntil(drainEnd) || !kvSynchronized)
     return false;
   try {
     persistentCache_.directory->close();

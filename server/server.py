@@ -449,7 +449,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
             )
             if any("close" in value.lower() for value in conn_values):
                 return False
-        return self.server.connections.can_keep_alive()
+        return self.server.connections.reserve_keep_alive(self.connection)
 
     def _send(self, status, data, content_type, retry_after=1):
         self.send_response(status)

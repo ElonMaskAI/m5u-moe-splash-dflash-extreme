@@ -54,7 +54,11 @@ using splash::test::requireExtent;
 
 // A lane's block in runWidth: its anchor and its draft's proposals.
 constexpr uint32_t kBlock = kProposals + 1;
-constexpr std::array<uint32_t, kLanes> kAllRows{kBlock, kBlock, kBlock, kBlock, kBlock, kBlock, kBlock, kBlock};
+constexpr std::array<uint32_t, kLanes> kAllRows = []() constexpr {
+  std::array<uint32_t, kLanes> out{};
+  for (uint32_t &v : out) v = kBlock;
+  return out;
+}();
 // The stop token runWidth places, in the last place the kernel compares.
 constexpr uint32_t kStopToken = 248044;
 constexpr StopTokens kFourStops{248046, 150001, 150003, kStopToken};
@@ -226,9 +230,10 @@ void testRowCopy(MetalBackend &backend) {
 // Lanes of chains packed one after another as packedLanes takes them: each
 // lane's rows, accepted proposals and remaining tokens, the step's rows (two
 // of no lane past the lanes') and its lane cap.
+constexpr uint32_t kPackedLanes = 8;
 struct PackedChains {
-  std::array<splash::ops::LaneRows, kLanes> packed;
-  std::array<uint32_t, kLanes> accepted, remaining;
+  std::array<splash::ops::LaneRows, kPackedLanes> packed;
+  std::array<uint32_t, kPackedLanes> accepted, remaining;
   uint32_t rows, cap;
 };
 
@@ -240,8 +245,8 @@ struct PackedChains {
 // remaining[l] tokens.
 void packedLanes(MetalBackend &backend, const PackedChains &chains) {
   using splash::ops::LaneRows;
-  const std::array<LaneRows, kLanes> &packed = chains.packed;
-  const std::array<uint32_t, kLanes> &accepted = chains.accepted, &remaining = chains.remaining;
+  const std::array<LaneRows, kPackedLanes> &packed = chains.packed;
+  const std::array<uint32_t, kPackedLanes> &accepted = chains.accepted, &remaining = chains.remaining;
   const splash::ops::Sampling sampling(248320);
   // A run of `lanes` lanes' buffers: verify input, target tokens, retained
   // and accepted counts, and retained rows.
@@ -276,10 +281,10 @@ void packedLanes(MetalBackend &backend, const PackedChains &chains) {
           index < accepted[lane] ? 1000 + lane * 100 + index : 9000 + lane * 100 + index;
     }
   };
-  const Run all = makeRun(kLanes, chains.rows);
-  for (uint32_t lane = 0; lane < kLanes; ++lane) fill(all, lane, packed[lane].first);
+  const Run all = makeRun(kPackedLanes, chains.rows);
+  for (uint32_t lane = 0; lane < kPackedLanes; ++lane) fill(all, lane, packed[lane].first);
   encode(all, packed, remaining);
-  for (uint32_t lane = 0; lane < kLanes; ++lane) {
+  for (uint32_t lane = 0; lane < kPackedLanes; ++lane) {
     const LaneRows block = packed[lane];
     const Run alone = makeRun(1, block.rows);
     fill(alone, lane, 0);
@@ -321,8 +326,9 @@ void treeAcceptance(MetalBackend &backend, uint32_t rows) {
   // many as a row's most children, so that every row finds one.
   const uint32_t alphabet = std::max(6U, rows - 1);
   const splash::ops::Sampling sampling(248320);
-  std::array<LaneRows, kLanes> blocks{};
-  for (uint32_t lane = 0; lane < kLanes; ++lane)
+  const uint32_t treeLanes = std::min(kLanes, SPLASH_MAXIMUM_STEP_ROWS / rows);
+  std::vector<LaneRows> blocks(treeLanes);
+  for (uint32_t lane = 0; lane < treeLanes; ++lane)
     blocks[lane] = {lane * rows, rows};
   const MetalBuffer lanes = laneRows(backend, blocks);
   const auto buffer = [&](uint64_t bytes) {
@@ -330,14 +336,14 @@ void treeAcceptance(MetalBackend &backend, uint32_t rows) {
     std::memset(result.contents(), 0, bytes);
     return result;
   };
-  const MetalBuffer input = buffer(kLanes * rows * 4), tree = buffer(kLanes * rows * sizeof(TreeRow)),
-                    output = buffer(kLanes * rows * 4), retained = buffer(kLanes * 4), accepted = buffer(kLanes * 4),
-                    retainedRows = buffer(kLanes * 4);
+  const MetalBuffer input = buffer(treeLanes * rows * 4), tree = buffer(treeLanes * rows * sizeof(TreeRow)),
+                    output = buffer(treeLanes * rows * 4), retained = buffer(treeLanes * 4),
+                    accepted = buffer(treeLanes * 4), retainedRows = buffer(treeLanes * 4);
   uint32_t deep = 0, pastEight = 0;
   for (uint32_t trial = 0; trial < 300; ++trial) {
     std::array<std::array<uint32_t, kMostRows>, kLanes> parents{}, tokens{}, selections{}, ancestors{};
     std::array<uint32_t, kLanes> limits{}, verified{};
-    for (uint32_t lane = 0; lane < kLanes; ++lane) {
+    for (uint32_t lane = 0; lane < treeLanes; ++lane) {
       tokens[lane][0] = 500 + lane;
       ancestors[lane][0] = 1;
       for (uint32_t row = 1; row < rows; ++row) {
@@ -380,9 +386,9 @@ void treeAcceptance(MetalBackend &backend, uint32_t rows) {
     }
     CommandGraph graph;
     sampling.addAcceptance(graph, {input, tree, output, retained, accepted, retainedRows, lanes},
-                           {kLanes, kLanes * rows, rows}, limits, kFourStops);
+                           {treeLanes, treeLanes * rows, rows}, std::span(limits).first(treeLanes), kFourStops);
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-    for (uint32_t lane = 0; lane < kLanes; ++lane) {
+    for (uint32_t lane = 0; lane < treeLanes; ++lane) {
       std::vector<uint32_t> path{0};
       for (bool moved = true; moved;) {
         moved = false;
@@ -426,9 +432,14 @@ int main(int argc, char **argv) {
     if (argc != 2)
       throw std::invalid_argument("usage: dflash-batch-control METALLIB");
     MetalBackend backend(argv[1]);
-    constexpr std::array<uint32_t, kLanes> lowerAccepted{0, 1, 2, 3, 0, 1, 2, 3};
-    constexpr std::array<uint32_t, kLanes> upperAccepted{4, 5, 6, 7, 4, 5, 6, 7};
-    constexpr std::array<uint32_t, kLanes> fullRemaining{8, 8, 8, 8, 8, 8, 8, 8};
+    const auto tile = [](std::initializer_list<uint32_t> pattern) {
+      std::array<uint32_t, kLanes> out{};
+      for (size_t i = 0; i < kLanes; ++i) out[i] = *(pattern.begin() + (i % pattern.size()));
+      return out;
+    };
+    const auto lowerAccepted = tile({0, 1, 2, 3});
+    const auto upperAccepted = tile({4, 5, 6, 7});
+    const auto fullRemaining = tile({8});
     for (uint32_t width = 1; width <= kLanes; ++width) {
       runWidth(backend, width, lowerAccepted, fullRemaining);
       runWidth(backend, width, upperAccepted, fullRemaining);
@@ -437,8 +448,8 @@ int main(int argc, char **argv) {
     // Output limits and stop tokens shorten the committed prefix without
     // changing the physical eight-row graph: a lane whose limit or stop token
     // cuts its seven accepted proposals counts those it retains.
-    constexpr std::array<uint32_t, kLanes> allAccepted{7, 7, 7, 7, 7, 7, 7, 7};
-    constexpr std::array<uint32_t, kLanes> shortRemaining{1, 2, 3, 8, 4, 5, 6, 7};
+    const auto allAccepted = tile({7});
+    const auto shortRemaining = tile({1, 2, 3, 8, 4, 5, 6, 7});
     runWidth(backend, kLanes, allAccepted, shortRemaining, 3, 3);
     // SPLASH_NO_TOKEN, which pads a list of two stop tokens, is no stop token
     // where acceptance retains it: a row with no selectable logit selects it,
@@ -448,7 +459,7 @@ int main(int argc, char **argv) {
              StopTokens{248044, 248046});
     // A lane walks only its rows, where the rows past them to the next lane's
     // are of no lane, below its budget or above it.
-    constexpr std::array<uint32_t, kLanes> fewRows{2, 3, 5, 1, 4, 8, 6, 7};
+    const auto fewRows = tile({2, 3, 5, 1, 4, 8, 6, 7});
     runWidth(backend, kLanes, allAccepted, fullRemaining, kLanes, 0, fewRows);
     runWidth(backend, kLanes, lowerAccepted, shortRemaining, kLanes, 0, fewRows);
     testRowCopy(backend);

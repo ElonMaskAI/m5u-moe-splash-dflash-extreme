@@ -1,0 +1,151 @@
+# Splash — M5 Ultra MoE 专版 (v2.4)
+
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Apple%20M5%20Ultra%20(64%2F80--Core)-black.svg)](#硬件与模型定位)
+[![Models](https://img.shields.io/badge/MoE%20%2B%20DFlash2-Qwen4--35B--A3B%20%7C%20Qwen3.8--Flash--Next-0ea5e9.svg)](#实测性能apple-m5-ultra-80-核--256-gb)
+[![English](https://img.shields.io/badge/English-README.md-2563eb.svg)](README.md)
+
+**基于 [incoai/splash](https://github.com/incoai/splash) 深度定制的高性能推理引擎分支——专为 Apple M5 Ultra（64/80 核 GPU、256 GB+ 统一内存）与稀疏 MoE + DFlash2 投机解码玩家打造。**
+
+我们不做大而全的稠密模型妥协，也不迁就小显存笔记本。本仓库的每一项 Metal 4.0 标定、并发几何改造与可靠性加固，都只服务于一件事：**把 `Qwen4-35B-A3B` 与 `Qwen3.8-Flash-Next` 在 M5 Ultra 上的吞吐、延迟与长期稳定性推到物理极限。**
+
+---
+
+## 核心亮点（v2.4）
+
+### 1. 默认 16 并发黄金甜区 + `--allow-wide-batch` 按需解锁 32 并发
+- `--max-concurrent-requests` **默认值为 `16`（默认上限 `16`）**，单步打包行数提升至 **`256`**（`16 × 16`），1–16 路每一路都完整保留 **16 行 DFlash2 投机验证树**，单路流畅度维持 **40–72 tok/s**。
+- 面向批量/多 Agent 离线任务，可显式传入 **`--allow-wide-batch --max-concurrent-requests 32`** 解锁 17–32 路宽批次（总吞吐最高达 **1,408 tok/s**）。
+- 全量 11 个 Metal 解码核（33 处绑定点）迁移至 **`AddressTable`**，彻底突破 Metal 31 个内联 buffer 绑定上限。
+
+### 2. Apple M5 Ultra 80 核 Metal 4.0 深度优化
+- **64/80 核专属标定**：静态确定性带宽锚点（消除双实例启动抢占导致的漂移），拒绝稠密模型式的 ANE 分流干扰。
+- **Batch-Aware 稀疏注意力切分**：高并发下自动缩减 Ultra `sparseMinSplits`（B1=64 → B16=8），将 B16×16 下的 fp32 partial 写回/归约流量压缩 **8 倍**，32K B16 单步耗时再降 **3.4%–5.8%**。
+- **DFlash2 草稿链专项调优**：
+  - 修复 80 核下 `DraftSelector::shards` 在 B1 暴涨至 16 片的冗余开销（封顶 4 片）；
+  - 消除 `DraftAttention` 在 B10→B11 的线程组悬崖；
+  - `DFlashDraft::addDecode` 切入 `draftDecodeLinear()` 消除 9–16 路悬崖，17–32 路词表头自动按 64 行 decode tile 分段。
+- **免完整 Xcode 编译**：内置 `dev/tools/metal_shim.py` + `SPLASH_MSL_BUNDLE_V1` 运行时 Metal 4.0 编译支持，仅安装 CommandLineTools 即可编译运行。
+
+### 3. 生产级可靠性加固
+- **根治 B32 32 位移位 UB**（`Sampling.cpp`）：修复 `lanes == 32` 时 `(1u << 32) - 1 == 0` 导致跳过 greedy argmax 的致命 Bug，B32 吞吐暴涨 **2.15×–2.52×** 满血恢复。
+- **修复非 2 幂批宽静默退化**（`Bootstrap.mm`）：1–16 路甜区内所有宽度均执行完整 GPU warmup 与 `StepCosts` 测量，彻底杜绝 B3/B5–B7/B9–B15 静默回退到 8 行验证。
+- **原子化 HTTP/1.1 Keep-Alive 预留**（`server/connections.py`）：消除并发响应突破 50% 空闲上限的 TOCTOU 竞态，高负载下优先回收空闲连接避免 503。
+- **零拷贝 `memoryview` 语法掩码**、**RAII `CommandGraph::reset()`**、**`PipelineHandle` 后端归属校验**、**持久缓存带超时关闭**（`SlotFile::Operation::waitUntil`）、**磁盘淘汰失败账本回滚**及 **macOS 桌面端附件误删防护**（`Chats.swift`）。
+
+---
+
+## 实测性能（Apple M5 Ultra 80 核 / 256 GB）
+
+测试环境：Apple M5 Ultra（80-Core GPU / 256 GB），macOS 27.2.1，`decode-profile`（`--cycles 10`，DFlash2 贪心解码，权重全常驻 `--expert-memory off --ple-memory off`）。
+
+### 1. Prefill 实测吞吐（v2.4）
+
+| 模型权重 | 精度 / KV 格式 | 512 短上下文 Prefill | 32K 长上下文 Prefill |
+| --- | --- | ---: | ---: |
+| **Qwen4-35B-A3B** | `oQ6e` / `NVFP4` | `69.3 ms`（**7,394 tok/s**） | `3,479.7 ms`（**9,417 tok/s**） |
+| **Qwen3.8-Flash-Next** | `UD-Q4_K_XL` / `INT8` | `156.4 ms`（**3,273 tok/s**） | `7,362.4 ms`（**4,451 tok/s**） |
+| **Qwen3.8-Flash-Next** | `UD-Q6_K_XL` / `INT8` | `169.3 ms`（**3,025 tok/s**） | `7,569.8 ms`（**4,329 tok/s**） |
+
+### 2. Decode 实测对比：原版 Splash + DFlash2（`v0`） vs M5 Ultra 专版（`v2.4`）
+
+#### A. Qwen4-35B-A3B（`oQ6e` + DFlash2，NVFP4 KV）
+
+| 并发宽度 | 512 单步耗时 | 512 **总吞吐** | 512 **单路速度** | 32K 原版 `v0` | 32K `v2.4` 耗时 | 32K **总吞吐** | 32K **单路速度** | 对比 `v0` 上限 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **B1** | `11.83 ms` | `267.4 tok/s` | `267.4 tok/s` | `210.1 tok/s` | `12.63 ms` | `190.1 tok/s` | `190.1 tok/s` | — |
+| **B4** | `18.25 ms` | `588.2 tok/s` | `147.1 tok/s` | `512.8 tok/s` | `20.52 ms` | `537.6 tok/s` | `134.4 tok/s` | `+4.8%` |
+| **B8**（`v0` 上限） | `26.93 ms` | `833.3 tok/s` | `104.2 tok/s` | `662.3 tok/s` | `29.89 ms` | `675.7 tok/s` | `84.5 tok/s` | `+2.0%` |
+| **B16（默认甜区）** | **`38.85 ms`** | **`1,149.4 tok/s`** | **`71.8 tok/s`** | *不支持* | **`42.39 ms`** | **`980.4 tok/s`** | **`61.3 tok/s`** | **`+48.0%`** |
+| **B31**（`--allow-wide-batch`） | `65.75 ms` | **`1,408.5 tok/s`** | `45.4 tok/s` | *不支持* | `73.35 ms` | `1,149.4 tok/s` | `37.1 tok/s` | `+73.5%` |
+| **B32**（`--allow-wide-batch`） | `65.86 ms` | **`1,315.8 tok/s`** | `41.1 tok/s` | *不支持* | `73.98 ms` | **`1,219.5 tok/s`** | `38.1 tok/s` | **`+84.1%`** |
+
+#### B. Qwen3.8-Flash-Next（`UD-Q4_K_XL` + DFlash2，INT8 KV）
+
+| 并发宽度 | 512 单步耗时 | 512 **总吞吐** | 512 **单路速度** | 32K 原版 `v0` | 32K `v2.4` 耗时 | 32K **总吞吐** | 32K **单路速度** | 对比 `v0` 上限 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **B1** | `18.50 ms` | `226.2 tok/s` | `226.2 tok/s` | `185.2 tok/s` | `19.80 ms` | `204.1 tok/s` | `204.1 tok/s` | `+10.2%` |
+| **B4**（`v0` 32K 上限） | `30.72 ms` | `401.6 tok/s` | `100.4 tok/s` | `370.4 tok/s` | `33.71 ms` | `362.3 tok/s` | `90.6 tok/s` | `-2.2%` |
+| **B8** | `46.43 ms` | `574.7 tok/s` | `71.8 tok/s` | *不支持* | `51.14 ms` | `502.5 tok/s` | `62.8 tok/s` | `+35.7%` |
+| **B16（默认甜区）** | **`64.74 ms`** | **`787.4 tok/s`** | **`49.2 tok/s`** | *不支持* | **`70.88 ms`** | **`719.4 tok/s`** | **`45.0 tok/s`** | **`+94.2%`** |
+| **B30**（`--allow-wide-batch`） | `106.77 ms` | `917.4 tok/s` | `30.6 tok/s` | *不支持* | `119.61 ms` | **`813.0 tok/s`** | `27.1 tok/s` | **`+119.5%`** |
+| **B32**（`--allow-wide-batch`） | `108.44 ms` | **`970.9 tok/s`** | `30.3 tok/s` | *不支持* | `122.44 ms` | `775.2 tok/s` | `24.2 tok/s` | `+109.3%` |
+
+#### C. Qwen3.8-Flash-Next（`UD-Q6_K_XL` + DFlash2，INT8 KV — 满血 Q6 精度）
+
+| 并发宽度 | 512 单步耗时 | 512 **总吞吐** | 512 **单路速度** | 32K 单步耗时 | 32K **总吞吐** | 32K **单路速度** |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **B1** | `21.00 ms` | `197.6 tok/s` | `197.6 tok/s` | `22.08 ms` | `182.1 tok/s` | `182.1 tok/s` |
+| **B4** | `36.17 ms` | `392.2 tok/s` | `98.0 tok/s` | `39.24 ms` | `343.6 tok/s` | `85.9 tok/s` |
+| **B8** | `55.43 ms` | `465.1 tok/s` | `58.1 tok/s` | `58.48 ms` | `444.4 tok/s` | `55.6 tok/s` |
+| **B16（默认甜区）** | **`76.62 ms`** | **`653.6 tok/s`** | **`40.8 tok/s`** | **`83.35 ms`** | **`621.1 tok/s`** | **`38.8 tok/s`** |
+| **B32**（`--allow-wide-batch`） | `123.44 ms` | **`819.7 tok/s`** | `25.6 tok/s` | `135.81 ms` | **`729.9 tok/s`** | `22.8 tok/s` |
+
+> **如何选择并发档位**：
+> - **日常 Coding Agent / 交互对话**：直接用**默认 16 并发**，单路 40–72 tok/s、单步延迟低且吃满 16 行投机深度；
+> - **高并发离线批量 / 多 Agent 满载压测**：加上 `--allow-wide-batch --max-concurrent-requests 32`，总吞吐再拉升 +23% ~ +25%。
+
+---
+
+## 硬件与模型定位
+
+- **目标硬件**：Apple M5 Ultra（64 核 / 80 核 GPU）、256 GB+ 统一内存、macOS 26.4+。
+- **推荐双模型组合**：
+  - **`Qwen4-35B-A3B` (`oQ6e` / `UD-Q4_K_XL`) + DFlash2**：推荐开启 `--kv-format nvfp4`（原生 QAT 训练格式，KV 显存减半）。
+  - **`Qwen3.8-Flash-Next` (`UD-Q4_K_XL` / `UD-Q6_K_XL`) + DFlash2**：使用 `--kv-format int8`。
+- **关于 ANE = 0%**：两款模型均为 3/4 GDN + 1/4 QSA 稀疏 MoE，在 80 核 GPU 上纯 Metal 执行反而是物理最优（无 ANE 127 并发上限、56–91 ms 唤醒惩罚与 W8A8 精度损失）。
+
+---
+
+## 编译与启动
+
+同时兼容完整 Xcode 与 **仅 CommandLineTools** 环境：
+
+```bash
+git clone <your-repo-url> splash-m5u
+cd splash-m5u
+make -j16 build/splash
+```
+
+### 256 GB M5 Ultra 双实例推荐配置
+
+**实例 1 — Qwen3.8-Flash-Next（8000 端口，默认 16 路甜区）：**
+```bash
+python3 -m server serve \
+  --model unsloth/Qwen3.8-Flash-Next-GGUF:UD-Q4_K_XL \
+  --draft-model incoai/Qwen3.8-Flash-Next-DFlash2 \
+  --host 127.0.0.1 --port 8000 \
+  --kv-format int8 \
+  --max-memory 148g --max-cache-disk 0 \
+  --ple-memory off --expert-memory off --idle-release off
+```
+
+**实例 2 — Qwen4-35B-A3B Q6（8100 端口，NVFP4 KV，默认 16 路甜区）：**
+```bash
+python3 -m server serve \
+  --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q6_K_XL \
+  --draft-model incoai/Qwen4-35B-A3B-DFlash2 \
+  --host 127.0.0.1 --port 8100 \
+  --kv-format nvfp4 \
+  --max-memory 76g --max-cache-disk 0 \
+  --ple-memory off --expert-memory off --idle-release off
+```
+
+**开启 32 路宽批次（极限总吞吐）：**
+```bash
+python3 -m server serve \
+  --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q6_K_XL \
+  --kv-format nvfp4 \
+  --allow-wide-batch --max-concurrent-requests 32 \
+  --max-memory 148g --max-cache-disk 0 \
+  --ple-memory off --expert-memory off --idle-release off
+```
+
+---
+
+## 文档与致谢
+
+- 服务端参数参考：[docs/server.md](docs/server.md)
+- OpenAI / Anthropic 接口说明：[docs/api.md](docs/api.md)
+- 引擎内部架构：[docs/internals.md](docs/internals.md)
+- 致谢上游项目 [incoai/splash](https://github.com/incoai/splash)（Apache-2.0 协议，详见 [LICENSE](LICENSE)）。

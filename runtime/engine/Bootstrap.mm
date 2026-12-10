@@ -314,16 +314,11 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
     };
     for (uint32_t width = 1; width <= budget.maximumBatchWidth; ++width) {
       WarmupStepStatus &status = report.warmup.decodeBatches[width - 1];
-      const bool gpuWarmup = (width & (width - 1)) == 0 || width == budget.maximumBatchWidth;
+      const bool gpuWarmup = width <= 16u || (width & (width - 1)) == 0 || width == budget.maximumBatchWidth;
       if (!gpuWarmup) {
-        // Non-power-of-2 intermediate widths prepare their decode pipelines
-        // without running a full GPU warmup step, keeping startup warmup fast
-        // as batch width scales up to 32 lanes.
-        const bool prepared = preparePipelines(width);
+        static_cast<void>(preparePipelines(width));
         if (width > affordableWidth || memoryLimited)
           status = WarmupStepStatus::MemoryLimited;
-        else if (prepared)
-          status = WarmupStepStatus::Complete;
         ended();
         continue;
       }

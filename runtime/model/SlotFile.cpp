@@ -185,6 +185,17 @@ bool SlotFile::Operation::wait() {
   wake_.wait(lock, [&] { return ready(); });
   return success_;
 }
+bool SlotFile::Operation::waitUntil(AwakeClock::time_point deadline) {
+  while (!ready()) {
+    if (AwakeClock::now() >= deadline) {
+      cancel();
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds{10});
+  }
+  std::lock_guard lock(mutex_);
+  return success_;
+}
 
 namespace {
 // One transfer of the worker: a whole number of host pages.

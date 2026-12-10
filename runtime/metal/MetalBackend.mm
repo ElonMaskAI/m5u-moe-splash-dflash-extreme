@@ -1497,6 +1497,10 @@ struct MetalBackend::Impl {
                        PipelineKeyHash, PipelineKeyEqual>
         pipelines;
     std::vector<__strong id<MTLComputePipelineState>> pipelineTable_;
+    uint64_t backendId_ = []() noexcept {
+        static std::atomic<uint64_t> next{1};
+        return next.fetch_add(1, std::memory_order_relaxed);
+    }();
     // From Ready on (MetalBackend::beginServing), the pipelines created since.
     std::atomic<bool> serving{false};
     std::atomic<uint64_t> pipelinesWhileServing{0};
@@ -1566,8 +1570,8 @@ struct MetalBackend::Impl {
         for (PreparedDispatch &item : dispatches) {
             if (item.source->pipeline) {
                 const uint32_t id = item.source->pipeline.id;
-                if (id > pipelineTable_.size()) {
-                    throw MetalBackendError("Metal pipeline handle is out of range");
+                if (item.source->pipeline.backendId != backendId_ || id > pipelineTable_.size()) {
+                    throw MetalBackendError("Metal pipeline handle does not belong to this backend");
                 }
                 item.pipeline = pipelineTable_[id - 1];
                 continue;
@@ -1631,7 +1635,7 @@ struct MetalBackend::Impl {
             if (!creations[index].pipeline) continue;
             const PipelineKeyView key = keys[index];
             pipelineTable_.push_back(creations[index].pipeline);
-            const PipelineHandle handle{static_cast<uint32_t>(pipelineTable_.size())};
+            const PipelineHandle handle{static_cast<uint32_t>(pipelineTable_.size()), backendId_};
             pipelines.emplace(PipelineKey{std::string(key.name), {key.constants.begin(), key.constants.end()}},
                               handle);
             noteCreated(key.name, key.constants, creations[index].milliseconds);
