@@ -91,6 +91,16 @@ Measured with `decode-profile` (`--cycles 10`, greedy DFlash2, `fp32` GDN state,
 
 > **Why B16 is default and B32 is opt-in:** Between B1 and B16, every lane keeps the full 16-row DFlash2 speculative verify tree (`≤ 128` draft rows, single-pass head projection, 40–72 tok/s per user). At B17+, draft rows exceed 128 and head projection splits into 64-row passes while per-lane verify depth narrows (`256 / lanes`). Use **B16** for interactive coding agents and **B32** (`--allow-wide-batch`) when maximizing offline/queue aggregate throughput.
 
+### 3. Real Live HTTP SSE End-to-End Benchmarks (`v2.5`, `/v1/chat/completions`)
+
+Measured live against `./splash serve` (`stream=true`, `temperature=0`, 256 output tokens/lane, macOS 27.2.1):
+
+| Model / Precision | 32K Cold Prefill | Short 1-way | Short 16-way | Short 32-way | 32K 1-way | 32K 16-way | 32K 32-way |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Qwen4-35B-A3B** (`oQ6e`, NVFP4) | `9,063 tok/s` (`3.55s`) | `228.5` | **`1,495.5`** (`93.5`/lane) | **`2,059.6`** (`64.4`/lane) | **`268.6`** | **`1,345.4`** (`84.1`/lane) | **`1,842.6`** (`57.6`/lane) |
+| **Qwen3.8-Flash-Next** (`UD-Q4_K_XL`, INT8) | `4,420 tok/s` (`7.29s`) | `176.0` | **`927.2`** (`57.9`/lane) | **`1,248.9`** (`39.0`/lane) | **`208.5`** | **`972.1`** (`60.8`/lane) | **`1,258.2`** (`39.3`/lane) |
+| **Qwen3.8-Flash-Next** (`UD-Q6_K_XL`, INT8) | `4,281 tok/s` (`7.52s`) | `151.1` | **`799.8`** (`50.0`/lane) | **`1,113.0`** (`34.8`/lane) | `175.9` | **`867.0`** (`54.2`/lane) | **`1,191.7`** (`37.2`/lane) |
+
 ---
 
 ## Hardware & Model Focus
