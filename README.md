@@ -95,7 +95,7 @@ Measured with `decode-profile` (`--cycles 10`, greedy DFlash2, `fp32` GDN state,
 
 Measured live against `./splash serve` (`stream=true`, `temperature=0`, 256 output tokens/lane, macOS 27.2.1):
 
-| Model / Precision | 32K Cold Prefill | Short 1-way | Short 16-way | Short 32-way | 32K 1-way | 32K 16-way | 32K 32-way |
+| Model / Precision | 32K Cold Prefill | Short 1b | Short 16b | Short 32b | 32K 1b | 32K 16b | 32K 32b |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **Qwen4-35B-A3B** (`oQ6e`, NVFP4) | `9,063 tok/s` (`3.55s`) | `228.5` | **`1,495.5`** (`93.5`/lane) | **`2,059.6`** (`64.4`/lane) | **`268.6`** | **`1,345.4`** (`84.1`/lane) | **`1,842.6`** (`57.6`/lane) |
 | **Qwen3.8-Flash-Next** (`UD-Q4_K_XL`, INT8) | `4,420 tok/s` (`7.29s`) | `176.0` | **`927.2`** (`57.9`/lane) | **`1,248.9`** (`39.0`/lane) | **`208.5`** | **`972.1`** (`60.8`/lane) | **`1,258.2`** (`39.3`/lane) |
