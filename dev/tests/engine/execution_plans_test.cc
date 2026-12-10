@@ -666,6 +666,48 @@ void precisionLineNamesWhatThePlansSelect() {
     });
   }
 }
+void draftDecodeWideAndUltraSplits() {
+  // 9-16 lanes (72-128 draft rows) stay on GgufMatrix via draftDecodeLinear on Apple10/11.
+  const Projection up(6144, 2048,
+                      BlockWeights{{QuantizedSegment::planes(GGUF_FMT_AF4G64, 6144, 2048, {}, {}, {})}});
+  for (uint32_t cores : {20U, 40U, 64U, 80U}) {
+    DeviceCapabilities cap = device(10);
+    cap.gpuCoreCount = cores;
+    cap.memoryBytesPerSecond = DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple10, cores);
+    const ExecutionPlans plans(cap, Int8Activations::On);
+    for (uint32_t lanes = 9; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
+      const uint32_t rows = lanes * SPLASH_DRAFT_QUERY_ROWS;
+      const LinearPlan plan = plans.draftDecodeLinear().plan(up, rows, LinearEpilogue::None);
+      require(plan.configuration().tile == LinearTile::GgufMatrix,
+              "draft decode at 9-16 lanes fell off GgufMatrix");
+      require(plans.gateUpWorkspace(gateUp({6144, 2048}), rows) >=
+                  plans.draftDecodeLinear().plan(up, rows, LinearEpilogue::UpWithGate).gateScratchBytes(),
+              "gateUpWorkspace below draftDecodeLinear UpWithGate");
+    }
+    const DraftAttentionShape q16{2048, 512, 2560, 2048, 16, 2, 128, true};
+    for (const DraftAttentionShape shape : {draftShapes[0], q16}) {
+      const auto stride = plans.draftAttentionWorkspacePerLane(shape);
+      uint32_t prevSplits = SPLASH_DRAFT_ATTENTION_MOST_SPLITS;
+      for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
+        const auto plan = plans.draftAttention(shape, lanes);
+        require(plan.splits() <= prevSplits, "draftAttention splits grew with lanes");
+        prevSplits = plan.splits();
+        covers(stride, plan.workspace(), lanes, draftFields);
+        if (cores < kApple10UltraGpuCores)
+          require(plan.splits() == 4, "pre-Ultra draftAttention splits changed");
+      }
+      if (cores == 80U && shape.queryHeads == 32U) {
+        require(plans.draftAttention(shape, 1).splits() == 16 &&
+                    plans.draftAttention(shape, 2).splits() == 8 &&
+                    plans.draftAttention(shape, 4).splits() == 4 &&
+                    plans.draftAttention(shape, 8).splits() == 2 &&
+                    plans.draftAttention(shape, 16).splits() == 1,
+                "M5 Ultra 80c adaptive draftAttention splits mismatch");
+      }
+    }
+  }
+}
+
 } // namespace
 
 int main() {
@@ -681,6 +723,7 @@ int main() {
     prefillSplitsFollowTheDeviceRow();
     workspaceBounds();
     draftGateUpScratch();
+    draftDecodeWideAndUltraSplits();
     invalidLookupsAndContextEdges();
     std::cout << "PASS execution plans: device policies, int8 activations on and off, the draft's bf16 prefill, "
                  "device MoE tiles, memory rates, B1-B4 and prefill workspace bounds (CPU only)\n";

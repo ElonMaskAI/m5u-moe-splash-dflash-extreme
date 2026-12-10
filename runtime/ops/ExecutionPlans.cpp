@@ -1,5 +1,6 @@
 #include "ops/ExecutionPlans.hpp"
 
+#include "metal/abi/DraftAttention.h"
 #include "metal/abi/Gguf.h"
 #include "ops/BlockResidualMix.hpp"
 #include "ops/DraftSelector.hpp"
@@ -203,14 +204,17 @@ AttentionPlan ExecutionPlans::attention(std::span<const kv::ChunkedPrefillParams
                               capacity, variant);
 }
 
-// The draft's ring attention splits each (lane, KV head) four ways, 1.7.4's
-// count, until the modeled attention law takes the draft's ring as one of its
-// page sources (draft-attention-sweep measures the counts it weighs).
-constexpr uint32_t kDraftAttentionSplits = 4;
-
-DraftAttentionPlan ExecutionPlans::draftAttention(DraftAttentionShape shape,
-                                                 uint32_t lanes) const {
-  return DraftAttention::plan(shape, lanes, kDraftAttentionSplits);
+// Four splits on pre-Ultra GPUs; on 64+-core Ultra GPUs, scale splits by power
+// of two to target ~2 TGs/core across {query groups, lanes, splits}.
+DraftAttentionPlan ExecutionPlans::draftAttention(DraftAttentionShape shape, uint32_t lanes) const {
+  uint32_t splits = 4;
+  if (const uint64_t base = uint64_t{draft_query_groups(shape.queryHeads)} * lanes;
+      calibration().cores >= kApple10UltraGpuCores && base) {
+    splits = 1;
+    while (splits * 2 <= SPLASH_DRAFT_ATTENTION_MOST_SPLITS && base * (splits * 2) <= uint64_t{calibration().cores} * 2)
+      splits *= 2;
+  }
+  return DraftAttention::plan(shape, lanes, splits);
 }
 
 uint32_t ExecutionPlans::draftSelectorShards(uint32_t lanes) const {
@@ -266,7 +270,7 @@ uint64_t ExecutionPlans::gateUpWorkspace(ProjectionShape shape, uint32_t maximum
     const LinearWorkload workload{{shape.outputSize, shape.inputSize}, rows, epilogue};
     storage = std::max({storage, stagedStorageRows(rows, true), stagedStorageRows(rows, false, true),
                         matrixStorageRows(rows), decodeLinear_.plan(workload).storageRows(),
-                        draftLinear_.plan(workload).storageRows()});
+                        draftLinear_.plan(workload).storageRows(), draftDecodeLinear_.plan(workload).storageRows()});
   }
   return uint64_t{storage} * shape.outputSize * 2;
 }
