@@ -16,8 +16,9 @@
 // - Float segments of a fused GGUF projection (Linear), the 35B's and the
 //   27B's F32 alpha/beta widths, on either float tile: the quantized
 //   segments' outputs unchanged, the padding past the segments unwritten.
-// - MoE: every GGUF plan (the staged 8-, 32- and 64-row tiles; decode steps
-//   and prefill chunks) for every format, gate, up and down in three formats
+// - MoE: every GGUF plan (the staged 8-, 16-, 32- and 64-row tiles; decode
+//   steps and prefill chunks) for every format, gate, up and down in three
+//   formats
 //   and the shared expert in three more, also with up in the gate's formats
 //   (gate and up run in one pass); routes and weights against the fp64 router,
 //   each pass inside the fp64 interval its numerics allow, the block's output,
@@ -610,7 +611,22 @@ int floatSegments(MetalBackend &backend, uint32_t floatColumns) {
                            zeros(backend, std::max<uint64_t>(size.counters, 16), "scratch-counters")};
     };
     const LinearMatrix matrix{N, K};
-    for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
+    const bool fullLaneSweep = [] {
+      const char *env = std::getenv("SPLASH_FULL_LANE_SWEEP");
+      return env && env[0] != '\0' && std::string_view(env) != "0";
+    }();
+    std::vector<uint32_t> testedLanes;
+    if (fullLaneSweep) {
+      for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
+        testedLanes.push_back(lanes);
+    } else {
+      for (const uint32_t lanes : {1u, 2u, 3u, 4u, 7u, 8u, 9u, 15u, 16u, 17u, 24u, 31u, 32u})
+        if (lanes <= SPLASH_MAXIMUM_BATCH_WIDTH)
+          testedLanes.push_back(lanes);
+      if (testedLanes.empty() || testedLanes.back() != SPLASH_MAXIMUM_BATCH_WIDTH)
+        testedLanes.push_back(SPLASH_MAXIMUM_BATCH_WIDTH);
+    }
+    for (const uint32_t lanes : testedLanes) {
       const LinearPlan plan = linear.plan({matrix, lanes * 8, LinearEpilogue::None}, full);
       const LinearScratch scratch = scratchFor(plan);
       check(lanes * 8, plan.storageRows(), "decode B" + std::to_string(lanes),
@@ -646,7 +662,22 @@ int floatOnlyChain(MetalBackend &backend) {
   device.appleGpuFamily = 9;
   const Linear linear(device, splash::ops::Int8Activations::On, splash::ops::StepKind::Prefill);
   int failures = 0;
-  for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
+  const bool fullLaneSweep = [] {
+    const char *env = std::getenv("SPLASH_FULL_LANE_SWEEP");
+    return env && env[0] != '\0' && std::string_view(env) != "0";
+  }();
+  std::vector<uint32_t> testedLanes;
+  if (fullLaneSweep) {
+    for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
+      testedLanes.push_back(lanes);
+  } else {
+    for (const uint32_t lanes : {1u, 2u, 3u, 4u, 7u, 8u, 9u, 15u, 16u, 17u, 24u, 31u, 32u})
+      if (lanes <= SPLASH_MAXIMUM_BATCH_WIDTH)
+        testedLanes.push_back(lanes);
+    if (testedLanes.empty() || testedLanes.back() != SPLASH_MAXIMUM_BATCH_WIDTH)
+      testedLanes.push_back(SPLASH_MAXIMUM_BATCH_WIDTH);
+  }
+  for (const uint32_t lanes : testedLanes) {
     const uint64_t rows = lanes * 8, bytes = rows * N * 2;
     const LinearPlan plan = linear.plan(blocks, lanes * SPLASH_DRAFT_QUERY_ROWS);
     const LinearScratchSize size = plan.scratchSize();
@@ -947,8 +978,8 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
   require(tiles <= plan.maximumTiles(), label + ": tile count exceeds its bound");
   checkGrouping(b.moe.scratch, plan, label);
   // Each expert pass runs the live tiles of its column tiles; gate and up run
-  // in one pass (_gate_up, _gate_up_mixed where their formats differ), then
-  // down.
+  // in one pass (_gate_up, _gate_up_mixed where a tile's gate and up both use
+  // distinct codebook formats), then down.
   uint32_t gateUpPasses = 0, downPasses = 0, int8Passes = 0;
   for (const ComputeDispatch &dispatch : graph.dispatches()) {
     const uint32_t *grid = nullptr;
@@ -1426,7 +1457,8 @@ int moe(MetalBackend &backend) {
   // of the model it serves alone, which every other build sweeps through the
   // same tiles: NVFP4 gate and up with NVFP4 down of 64-element blocks (rows
   // of 320, not whole 256-element ones), Q5_K gate and up with Q8_0 down, and
-  // gate and up in two formats (the _mixed pass).
+  // gate and up in two formats (sharing one codebook table unless both are
+  // distinct codebook formats, _gate_up_mixed).
   std::vector<std::array<Fmt, 6>> models;
   if (kShape.selectionBias) {
     for (const auto &[gate, up, down] : {std::array<const char *, 3>{"nvfp4", "nvfp4", "nvfp464"},

@@ -188,8 +188,9 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
          shape.router == splash::ops::MoeRouter::Softmax ? "softmax" : "sigmoid", shape.sharedSlices,
          shape.sharedGate ? " gated" : "", fmtName(gateUpFormat), fmtName(downFormat), fmtName(sharedFormat), rounds);
   if (partitions) {
-    const auto partitioned = [&](uint32_t rows, uint8_t gateUp, uint8_t down) {
-      splash::ops::MoeConfig config = plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Decode).configuration();
+    const auto partitioned = [&](uint32_t rows, uint32_t lanes, uint8_t gateUp, uint8_t down) {
+      splash::ops::MoeConfig config =
+          plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Decode, lanes).configuration();
       config.gateUpPartitions = gateUp;
       config.downPartitions = down;
       return MoE::plan(shape, rows, config);
@@ -206,15 +207,19 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
            "2/1, 1/2, 2/2 over 1/1 | plan\n");
     for (const uint32_t rows : {1u, 2u, 3u, 4u, 8u, 16u})
       for (const Routing routing : {Routing::Random, Routing::Pooled}) {
-        const Layers one = layers(partitioned(rows, 1, 1), routing, 16), gateUp = layers(partitioned(rows, 2, 1), routing, 16),
-                     down = layers(partitioned(rows, 1, 2), routing, 16), both = layers(partitioned(rows, 2, 2), routing, 16);
+        const uint32_t lanes = (rows + 16 - 1) / 16;
+        const Layers one = layers(partitioned(rows, lanes, 1, 1), routing, 16),
+                     gateUp = layers(partitioned(rows, lanes, 2, 1), routing, 16),
+                     down = layers(partitioned(rows, lanes, 1, 2), routing, 16),
+                     both = layers(partitioned(rows, lanes, 2, 2), routing, 16);
         double ms[4] = {time(one), time(gateUp), time(down), time(both)};
         ms[3] = (ms[3] + time(both)) / 2;
         ms[2] = (ms[2] + time(down)) / 2;
         ms[1] = (ms[1] + time(gateUp)) / 2;
         ms[0] = (ms[0] + time(one)) / 2;
         const double live = liveTiles(one);
-        const splash::ops::MoeConfig plan = plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Decode).configuration();
+        const splash::ops::MoeConfig plan =
+            plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Decode, lanes).configuration();
         printf("  %4u | %s | %5.1f | %5.1f, %5.1f | %3.0f%% | %.4f | %.4f | %.4f | %.4f | %.3f, %.3f, %.3f | %u/%u\n", rows,
                routing == Routing::Random ? "random" : "pooled", live, I / GGUF_STAGED_COLUMNS * live / cores,
                H / GGUF_TILE_COLUMNS * live / cores, columnShare(one), ms[0], ms[1], ms[2], ms[3], ms[1] / ms[0],
@@ -331,9 +336,10 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
   // Steps of one lane of 1, 2 and 4 rows, and of one to four lanes of 8 rows, each case with the GB/s its distinct
   // experts and shared slices stream at, the whole layer's and its expert passes' alone.
   for (const uint32_t rows : {1u, 2u, 4u, 8u, 16u, 24u, 32u}) {
+    const uint32_t lanes = (rows + kLaneRows - 1) / kLaneRows;
     printf("  decode %2u rows:", rows);
     for (const Routing routing : {Routing::Random, Routing::Pooled}) {
-      const Layers l = layers(plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Decode), routing);
+      const Layers l = layers(plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Decode, lanes), routing);
       const double ms = time(l), passes = passesTime(l), bytes = streamedBytes(l, rows);
       printf(" | %s %.4f (%2.0f%% column, %3.0f GB/s; passes %.4f, %3.0f GB/s)",
              routing == Routing::Random ? "random" : "pooled", ms, columnShare(l), bytes / (ms * 1e6), passes,
@@ -343,10 +349,10 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
   }
   // Where the time goes: every dispatch replayed as its own command.
   for (const auto &[label, plan] : {std::pair{"prefill 2048", plans.moe(shape, routerFormat, 2048, splash::ops::StepKind::Prefill)},
-                                    std::pair{"decode 1", plans.moe(shape, routerFormat, 1, splash::ops::StepKind::Decode)},
-                                    std::pair{"decode 2", plans.moe(shape, routerFormat, 2, splash::ops::StepKind::Decode)},
-                                    std::pair{"decode 8", plans.moe(shape, routerFormat, kLaneRows, splash::ops::StepKind::Decode)},
-                                    std::pair{"decode 32", plans.moe(shape, routerFormat, 4 * kLaneRows, splash::ops::StepKind::Decode)}}) {
+                                    std::pair{"decode 1", plans.moe(shape, routerFormat, 1, splash::ops::StepKind::Decode, 1)},
+                                    std::pair{"decode 2", plans.moe(shape, routerFormat, 2, splash::ops::StepKind::Decode, 1)},
+                                    std::pair{"decode 8", plans.moe(shape, routerFormat, kLaneRows, splash::ops::StepKind::Decode, 1)},
+                                    std::pair{"decode 32", plans.moe(shape, routerFormat, 4 * kLaneRows, splash::ops::StepKind::Decode, 4)}}) {
     const Layers l = layers(plan, Routing::Random);
     std::map<std::string, double> spent;
     for (uint32_t i = 0; i < rounds; ++i)

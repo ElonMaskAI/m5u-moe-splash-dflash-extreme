@@ -39,7 +39,7 @@ struct StateCodecParams {
   uint64_t codes_layer_bytes;
   uint64_t scales_offset;
   uint32_t threads_per_layer;
-  uint32_t padding;
+  uint32_t min_retained;
 };
 
 static_assert(sizeof(StateCodecParams) == 32,

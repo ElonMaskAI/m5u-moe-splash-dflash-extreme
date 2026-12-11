@@ -108,10 +108,11 @@ struct SplitChoice final {
 // The routes an expert takes on average from which a chunk's experts run the
 // int8 passes (selectMoe).
 inline constexpr uint32_t kInt8PassRoutesPerExpert = 6;
-// A MoE plan's configuration of `rows` rows of `step`'s work, its routers in
-// `routerFormat`, with int8 activations `int8Activations`.
+// A MoE plan's configuration of `rows` rows (across `lanes` decode lanes) of
+// `step`'s work, its routers in `routerFormat`, with int8 activations
+// `int8Activations`.
 [[nodiscard]] MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Activations,
                                   StepKind step, const MoeShape &shape, uint32_t routerFormat,
-                                  uint32_t rows) noexcept;
+                                  uint32_t rows, uint32_t lanes = 1) noexcept;
 
 } // namespace splash::ops

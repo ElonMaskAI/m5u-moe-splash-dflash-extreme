@@ -1227,7 +1227,11 @@ def serve_argv(args):
     than their defaults; the server reads the defaults itself."""
     argv = []
     for option in SERVE_OPTIONS:
-        value = getattr(args, option.dest)
+        value = (
+            getattr(args, option.dest, False)
+            if option.dest == "allow_wide_batch"
+            else getattr(args, option.dest)
+        )
         if option.secret or value == option.default():
             continue
         if option.options.get("action") == "store_true":
@@ -1245,8 +1249,10 @@ def engine_argv(args):
     positional, flags = {}, []
     for option in SERVE_OPTIONS:
         engine = option.engine
+        if engine is None:
+            continue
         value = getattr(args, option.dest)
-        if engine is None or (value == option.default() and not engine.required):
+        if value == option.default() and not engine.required:
             continue
         if isinstance(engine.at, int):
             positional[engine.at] = engine.text(value)

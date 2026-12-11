@@ -295,10 +295,30 @@ class CallbackStreamer:
         self.pending = collections.deque()
         self.pending_length = 0
         self.stop_sequence = None
+        self._batching = False
+        self._batch = []
 
     @property
     def pending_text(self):
         return "".join(text for text, _ in self.pending)
+
+    def _deliver(self, text):
+        if self._batching:
+            self._batch.append(text)
+        else:
+            self.callback(text)
+
+    def _flush_batch(self):
+        if self._batch:
+            text = "".join(self._batch)
+            self._batch.clear()
+            if text:
+                previous = self._batching
+                self._batching = False
+                try:
+                    self.callback(text)
+                finally:
+                    self._batching = previous
 
     def _send(self, text, tag=False):
         if not text:
@@ -316,13 +336,13 @@ class CallbackStreamer:
         else:
             text, self.unmarked = mark_spelled_tags(self.unmarked + text, self.spelled)
         if text:
-            self.callback(text)
+            self._deliver(text)
 
     def _flush(self):
         """Send the end of the output held for a tag it might have begun."""
         text, self.unmarked = self.unmarked, ""
         if text:
-            self.callback(text)
+            self._deliver(text)
 
     def _send_pending(self, length, stop=False):
         """Send the first `length` characters of the text held for the stop
@@ -380,43 +400,63 @@ class CallbackStreamer:
             self.pending.clear()
             self.pending_length = 0
             self._flush()
-            if self.on_stop is not None:
-                self.on_stop()
+            previous = self._batching
+            self._batching = False
+            try:
+                self._flush_batch()
+                if self.on_stop is not None:
+                    self.on_stop()
+            finally:
+                self._batching = previous
             return
         self._send_pending(self.pending_length - self.stops.held)
 
     def put_tokens(self, token_ids):
         if self.stop_sequence is not None:
             return
-        for token_id in token_ids:
-            token_id = int(token_id)
-            self.token_ids.append(token_id)
-            if token_id in self.visible:
-                self._end_run()
-                self._emit(self.visible[token_id], tag=True)
+        previous = self._batching
+        self._batching = True
+        clean_exit = False
+        try:
+            for token_id in token_ids:
                 if self.stop_sequence is not None:
                     break
-                continue
-            if self.visible:
-                self.run.append(token_id)
-            if self.decode_stream is None:
-                continue
-            try:
-                text = self.decode_stream.step(self.backend, token_id)
-            except Exception as error:
-                # tokenizers raises a plain Exception with this message when an
-                # incremental decode cannot continue; fall back to decoding the
-                # whole sequence at the end.
-                if not str(error).startswith("Invalid prefix encountered"):
-                    raise
-                self.decode_stream = None
-                continue
-            if text:
+                token_id = int(token_id)
+                self.token_ids.append(token_id)
+                if token_id in self.visible:
+                    self._end_run()
+                    self._emit(self.visible[token_id], tag=True)
+                    if self.stop_sequence is not None:
+                        break
+                    continue
                 if self.visible:
-                    self.run_text.append(text)
-                self._emit(text)
-                if self.stop_sequence is not None:
-                    break
+                    self.run.append(token_id)
+                if self.decode_stream is None:
+                    continue
+                try:
+                    text = self.decode_stream.step(self.backend, token_id)
+                except Exception as error:
+                    # tokenizers raises a plain Exception with this message when an
+                    # incremental decode cannot continue; fall back to decoding the
+                    # whole sequence at the end.
+                    if not str(error).startswith("Invalid prefix encountered"):
+                        raise
+                    self.decode_stream = None
+                    continue
+                if text:
+                    if self.visible:
+                        self.run_text.append(text)
+                    self._emit(text)
+                    if self.stop_sequence is not None:
+                        break
+            clean_exit = True
+        finally:
+            self._batching = previous
+            if not previous:
+                if clean_exit:
+                    self._flush_batch()
+                else:
+                    self._batch.clear()
 
     def _end_run(self):
         """Finish the run before a visible tag as _decode decodes it, and
@@ -439,10 +479,22 @@ class CallbackStreamer:
         # Bytes of a multi-byte character the output ends inside decode to
         # U+FFFD; DecodeStream held them back for the rest. Drop the trailing
         # U+FFFD; one that text follows stays.
-        self._emit(decoded[len(handled) :].rstrip("\ufffd"))
-        if self.stop_sequence is None:
-            self._send_pending(self.pending_length)
-            self._flush()
+        previous = self._batching
+        self._batching = True
+        clean_exit = False
+        try:
+            self._emit(decoded[len(handled) :].rstrip("\ufffd"))
+            if self.stop_sequence is None:
+                self._send_pending(self.pending_length)
+                self._flush()
+            clean_exit = True
+        finally:
+            self._batching = previous
+            if not previous:
+                if clean_exit:
+                    self._flush_batch()
+                else:
+                    self._batch.clear()
 
     def _decode(self, token_ids):
         """The text of token_ids, each visible tag as its text between the
@@ -531,6 +583,10 @@ class CallbackStreamer:
         return text.startswith(call_open)
 
 
+def _noop_text_callback(_text):
+    pass
+
+
 @dataclass
 class _JobState:
     job: Job
@@ -561,6 +617,7 @@ class _JobState:
         self.detached = True
         self.call = None
         self.streamer.on_stop = None
+        self.streamer.callback = _noop_text_callback
 
 
 def _failure_code(error):

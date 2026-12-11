@@ -247,6 +247,14 @@ inline constexpr uint64_t quant_stored_row_bytes(uint32_t format, uint64_t colum
   return columns / kQuantFormats[format].block_elements * kQuantFormats[format].block_bytes;
 }
 
+// Whether a format decodes its weights through a threadgroup codebook pair
+// table (QuantCodebook in kernels/common/quant_formats.h: IQ4_XS, IQ4_NL,
+// MXFP4, NVFP4 and NVFP4_64).
+inline constexpr bool quantFormatUsesCodebook(uint32_t format) {
+  return format == GGUF_FMT_IQ4XS || format == GGUF_FMT_IQ4NL || format == GGUF_FMT_MXFP4 ||
+         format == GGUF_FMT_NVFP4 || format == GGUF_FMT_NVFP464;
+}
+
 // Whether a format is MLX affine, and its code bits.
 inline constexpr bool quant_affine_format(uint32_t format) {
   return format >= GGUF_FMT_AF2G32 && format <= GGUF_FMT_AF8G128;

@@ -270,9 +270,11 @@ LinearConfig stagedProjection(const KernelCalibration &calibration, StepKind ste
 // to GGUF_COLUMN_ROWS rows; else the matrix tile where the device's row has it
 // (ProjectionCalibration::matrixSplits), K holds a group for each of its
 // simdgroups and the unit takes no int8 decode tile, in one or two row groups
-// (matrixRowGroups), a gate/up pair in two passes, splitting by its law; else
-// the register or staged tile (stagedProjection), a plan of more rows than one
-// staged tile holds the staged tile's two row groups.
+// (matrixRowGroups), a gate/up pair of one format and up to
+// kMaximumMatrixPairRows (16) rows in one pass (oneGateUpPass) and other pairs
+// in two passes, splitting by its law; else the register or staged tile
+// (stagedProjection), a plan of more rows than one staged tile holds the staged
+// tile's two row groups.
 LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step, LinearWorkload w,
                             const UnitFormats &unit, std::span<const UnitFormats> pairTensors) {
   const auto [n, k] = w.matrix;
@@ -296,7 +298,8 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   if (p.matrixSplits && k / 32 >= GGUF_COLUMN_SPLITS && !unit.decodeInt8Takes)
     return {.tile = LinearTile::GgufMatrix,
             .splits = matrixSplits(*p.matrixSplits, n, k, step == StepKind::Decode ? w.rows : 0u, unit.weightBits16,
-                                   calibration.memoryBytesPerSecond)};
+                                   calibration.memoryBytesPerSecond),
+            .oneGateUpPass = gateUp && unit.oneFormat && w.rows <= kMaximumMatrixPairRows};
   return stagedProjection(calibration, step, w, unit, pairTensors);
 }
 
@@ -375,6 +378,7 @@ UnitFormats unitFormats(const ProjectionShape &shape) noexcept {
   return {.formatClass = shape.formatClass,
           .registerTakes = shape.registerFormats,
           .weightBits16 = shape.weightBits16,
+          .oneFormat = true,
           .decodeInt8Takes = shape.rotated && shape.decodeInt8Formats,
           .prefillInt8Takes = shape.prefillInt8Formats};
 }
@@ -432,6 +436,11 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
   if (configurations.front().tile == LinearTile::GgufMatrix) {
     configurations.front().splits =
         matrixSplits(*p.matrixSplits, n, k, 0u, kLeastWeightBits16, calibration.memoryBytesPerSecond);
+    if (w.epilogue == LinearEpilogue::GateUp && unit.oneFormat && w.rows <= kMaximumMatrixPairRows) {
+      LinearConfig onePass = configurations.front();
+      onePass.oneGateUpPass = true;
+      configurations.push_back(onePass);
+    }
     return configurations;
   }
   if (registers(p.decodeRegister, FormatClass::FourBitsOrMore, tableTiles(w.rows), n / GGUF_TILE_COLUMNS, cores))
@@ -538,7 +547,7 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
 // of 256) take them from 192 rows, Flint (6 of 256) from 256 and Flash-Next
 // (10 of 512) from 308.
 MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Activations, StepKind step,
-                    const MoeShape &shape, uint32_t routerFormat, uint32_t rows) noexcept {
+                    const MoeShape &shape, uint32_t routerFormat, uint32_t rows, uint32_t lanes) noexcept {
   const uint64_t routes = uint64_t{rows} * shape.expertsPerToken;
   MoeConfig config;
   config.ggufRouterTile = selectFloatTile(calibration, rows, shape.experts, routerFormat);
@@ -566,9 +575,20 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   // block's route fewer), and the shared slices' tiles.
   const MoePartitionLaw &law = calibration.moe.partitions;
   if (step == StepKind::Decode && config.expertTile == MoeExpertTile::M8 && law.waves) {
+    const uint32_t effectiveLanes = std::max(1u, std::min(lanes, rows));
+    const double laneRows = double(rows) / double(effectiveLanes);
     double distinct = shape.experts * (1.0 - std::pow(1.0 - double(shape.expertsPerToken) / shape.experts, rows));
-    if (rows > 1 && law.verifyOverlap > 0.0)
-      distinct = std::max<double>(shape.expertsPerToken, distinct * law.verifyOverlap);
+    if (laneRows > 1.0 && law.verifyOverlap > 0.0) {
+      if (effectiveLanes == 1) {
+        distinct = std::max<double>(shape.expertsPerToken, distinct * law.verifyOverlap);
+      } else {
+        const double d1 = std::max<double>(
+            shape.expertsPerToken,
+            shape.experts * (1.0 - std::pow(1.0 - double(shape.expertsPerToken) / shape.experts, laneRows)) *
+                law.verifyOverlap);
+        distinct = shape.experts * (1.0 - std::pow(1.0 - std::min(1.0, d1 / shape.experts), effectiveLanes));
+      }
+    }
     const double tiles = distinct + shape.sharedSlices * double((rows + 7) / 8);
     const auto partitions = [&](uint32_t columns) -> uint8_t {
       const double perCore = columns * tiles / calibration.cores;

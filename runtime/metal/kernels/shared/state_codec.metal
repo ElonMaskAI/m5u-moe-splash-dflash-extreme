@@ -69,6 +69,20 @@ kernel void state_copy(device const uchar *from [[buffer(0)]], device uchar *to 
       *reinterpret_cast<device const uint4 *>(from + ulong(position.y) * p.state_layer_bytes + offset);
 }
 
+// Copies only when the lane's retained row mask holds at least min_retained
+// tokens (ops::StateCodec::addCopyIfRetained), skipping unreached decode
+// capture window copies on the first check.
+kernel void state_copy_if_retained(device const uchar *from [[buffer(0)]], device uchar *to [[buffer(1)]],
+                                   device const uint *retained_rows [[buffer(2)]],
+                                   constant StateCodecParams &p [[buffer(3)]],
+                                   uint2 position [[thread_position_in_grid]]) {
+  if (uint(popcount(retained_rows[0])) < p.min_retained || position.x >= p.threads_per_layer)
+    return;
+  const ulong offset = ulong(position.x) * 16;
+  *reinterpret_cast<device uint4 *>(to + ulong(position.y) * p.codes_layer_bytes + offset) =
+      *reinterpret_cast<device const uint4 *>(from + ulong(position.y) * p.state_layer_bytes + offset);
+}
+
 #define STATE_CODEC_KERNELS(Suffix, State)                                                           \
   kernel void state_quantize##Suffix(device const State *state [[buffer(0)]],                        \
                                      device char *codes [[buffer(1)]],                               \

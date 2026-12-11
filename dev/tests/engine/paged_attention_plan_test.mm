@@ -19,12 +19,17 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <dispatch/dispatch.h>
+#include <exception>
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -276,15 +281,19 @@ void checkGrouping(uint32_t queryHeads, kv::Layout layout) {
 // entries) where some tile's splits read at least the threshold's pages
 // each, a command's sequences sharing the choice: at 8, a lane's 32 splits
 // read 7 pages after 7160 tokens and 8 after 7161, a 64-row chunk's 4 splits
-// 7 after 832 tokens and 8 after 833. BF16 pages, selected blocks and int8
-// activations off never do.
+// 7 after 832 tokens and 8 after 833. BF16/NVFP4 pages and int8 activations
+// off never do.
 void checkInt8Queries(uint32_t queryHeads, kv::Layout layout) {
+  const bool sparse = selectsBlocks(layout);
   const std::string split = pipelineName(true, queryHeads, layout);
   std::string int8Split = split;
-  if (layout.format == kv::Format::Int8 && !selectsBlocks(layout)) int8Split.replace(int8Split.find("q8_"), 3, "q8q_");
+  if (layout.format == kv::Format::Int8) int8Split.replace(int8Split.find("q8_"), 3, "q8q_");
   constexpr ops::AttentionCalibration fromEight = attentionRow(8);
+  const auto plan = [&](std::vector<kv::ChunkedPrefillParams> sequences, ops::Int8Activations int8) {
+    return planOf(sequences, queryHeads, layout, int8, 4 * ops::kAttentionSequenceSplits, fromEight);
+  };
   const auto after = [&](std::vector<kv::ChunkedPrefillParams> sequences, ops::Int8Activations int8) {
-    return planOf(sequences, queryHeads, layout, int8, 4 * ops::kAttentionSequenceSplits, fromEight).splitPipeline();
+    return plan(std::move(sequences), int8).splitPipeline();
   };
   require(after({sequenceOf(7160, 8)}, kInt8) == split &&
               after({sequenceOf(7160, 8), sequenceOf(7161, 8)}, kInt8) == int8Split &&
@@ -293,6 +302,41 @@ void checkInt8Queries(uint32_t queryHeads, kv::Layout layout) {
           "INT8 queries do not follow the pages the longest split reads");
   require(after({sequenceOf(7160, 8), sequenceOf(7161, 8)}, kBf16) == split && after({sequenceOf(833, 64)}, kBf16) == split,
           "INT8 queries ran with int8 activations off");
+  if (sparse) {
+    const std::string located = locatedSplitName(queryHeads, layout);
+    std::string int8Located = located;
+    if (layout.format == kv::Format::Int8) int8Located.replace(int8Located.find("q8_"), 3, "q8q_");
+    require(plan({sequenceOf(7160, 8)}, kInt8).splitPipeline(true) == located &&
+                plan({sequenceOf(7161, 8)}, kInt8).splitPipeline(true) == int8Located &&
+                plan({sequenceOf(7161, 8)}, kBf16).splitPipeline(true) == located,
+            "located sparse INT8 queries do not follow the split threshold");
+    // With a selectedBlocks budget, splitReads caps effective pages by the
+    // tile's maximum selected blocks (min(historyBlocks, tileRows * (selected + 1))),
+    // so rows=1..2 (<= 129 selected pages across 32 splits = 3..5 pages/split < 8)
+    // never mis-enable q8q_sparse at long context, while wide verify/prefill do.
+    ops::AttentionCalibration ultraEight = fromEight;
+    ultraEight.sparseMinSplits = 64;
+    ultraEight.sparseSplitBlocks = 24;
+    const auto selectedPlan = [&](uint32_t history, uint32_t rows,
+                                  ops::AttentionCalibration cal = attentionRow(8)) {
+      const kv::ChunkedPrefillParams seq = sequenceOf(history, rows);
+      return ops::PagedAttention::plan(
+          std::span(&seq, 1), queryHeads, layout, cal, kInt8,
+          ops::PagedAttention::workspace(4 * ops::kAttentionSequenceSplits, queryHeads, layout),
+          {.selectedBlocks = 512});
+    };
+    for (const uint32_t history : {7200U, 32'768U, 131'072U})
+      for (const uint32_t rows : {1U, 2U})
+        require(selectedPlan(history, rows).splitPipeline() == split &&
+                    selectedPlan(history, rows, ultraEight).splitPipeline() == split &&
+                    selectedPlan(history, rows, ultraEight).splitPipeline(true) == located,
+                "1..2-row sparse decode mis-enabled INT8 queries past selected block budget");
+    require(selectedPlan(32'768, 16).splitPipeline() == int8Split &&
+                selectedPlan(32'768, 8, ultraEight).splitPipeline() == int8Split &&
+                selectedPlan(32'768, 8, ultraEight).splitPipeline(true) == int8Located &&
+                selectedPlan(32'768, 64).splitPipeline() == int8Split,
+            "sparse verify/prefill above selected-page threshold did not enable INT8 queries");
+  }
 }
 
 // The attention layer under test is the second of a pool's two, so its region
@@ -609,48 +653,107 @@ void setQsaMasks(Case &data) {
 // Sampling query rows bounds the full-2048 oracle cost. Each lane is checked
 // independently against its own causal KV history.
 void checkReference(const Case &data, const std::vector<uint16_t> &actual) {
-  double dot = 0, actualSquared = 0, expectedSquared = 0;
-  float maximumError = 0;
+  struct Task final {
+    uint32_t lane = 0;
+    uint32_t row = 0;
+    uint32_t head = 0;
+  };
+  struct Partial final {
+    double dot = 0;
+    double actualSquared = 0;
+    double expectedSquared = 0;
+    float maximumError = 0;
+  };
+  std::vector<Task> tasks;
   for (uint32_t lane = 0; lane < data.lanes; ++lane) {
     const uint32_t rows = data.rows[lane];
     std::vector<uint32_t> selectedRows{0, std::min(7U, rows - 1), rows / 2, rows - 1};
     std::sort(selectedRows.begin(), selectedRows.end());
     selectedRows.erase(std::unique(selectedRows.begin(), selectedRows.end()), selectedRows.end());
-    for (uint32_t row : selectedRows) {
-      for (uint32_t head : {0U, data.queryHeads - 1}) {
-        const uint32_t kvHead = head / (data.queryHeads / data.layout.kvHeads);
-        const uint32_t tokens = data.stores[lane].committed_tokens + row + 1;
-        std::vector<float> scores(tokens);
-        float maximum = -std::numeric_limits<float>::infinity();
-        for (uint32_t token = 0; token < tokens; ++token) {
-          float score = 0;
-          for (uint32_t dimension = 0; dimension < 256; ++dimension)
-            score += bf16ToFloat(static_cast<const uint16_t *>(
-                         data.queries.contents())[data.queryIndex(lane, head, row, dimension)]) *
-                     data.key(lane, kvHead, token, dimension);
-          scores[token] =
-              data.attends(lane, row, token) ? score * 0.0625f : -std::numeric_limits<float>::infinity();
-          maximum = std::max(maximum, scores[token]);
-        }
-        float denominator = 0;
-        for (float &score : scores) {
-          score = std::exp(score - maximum);
-          denominator += score;
-        }
-        for (uint32_t dimension = 0; dimension < 256; ++dimension) {
-          float expected = 0;
-          for (uint32_t token = 0; token < tokens; ++token)
-            expected += scores[token] * data.value(lane, kvHead, token, dimension);
-          expected /= denominator;
-          const float value = bf16ToFloat(actual[data.outputIndex(lane, head, row, dimension)]);
-          require(std::isfinite(value), "attention output is nonfinite");
-          maximumError = std::max(maximumError, std::abs(value - expected));
-          dot += value * expected;
-          actualSquared += value * value;
-          expectedSquared += expected * expected;
-        }
+    for (uint32_t row : selectedRows)
+      for (uint32_t head : {0U, data.queryHeads - 1})
+        tasks.push_back({lane, row, head});
+  }
+  std::vector<Partial> partials(tasks.size());
+  struct ParallelContext final {
+    const Case *data = nullptr;
+    const std::vector<uint16_t> *actual = nullptr;
+    const Task *tasks = nullptr;
+    Partial *partials = nullptr;
+    std::atomic<bool> failed{false};
+    std::mutex errMutex{};
+    std::exception_ptr firstError{};
+  } ctx{&data, &actual, tasks.data(), partials.data()};
+  ParallelContext *st = &ctx;
+
+  dispatch_apply(tasks.size(), DISPATCH_APPLY_AUTO, ^(size_t idx) {
+    if (st->failed.load(std::memory_order_relaxed))
+      return;
+    try {
+      const Case &c = *st->data;
+      const std::vector<uint16_t> &act = *st->actual;
+      const Task t = st->tasks[idx];
+      const uint32_t lane = t.lane, row = t.row, head = t.head;
+      const uint32_t kvHead = head / (c.queryHeads / c.layout.kvHeads);
+      const uint32_t tokens = c.stores[lane].committed_tokens + row + 1;
+
+      std::array<float, 256> q{};
+      const auto *queryBase = static_cast<const uint16_t *>(c.queries.contents());
+      for (uint32_t dimension = 0; dimension < 256; ++dimension)
+        q[dimension] = bf16ToFloat(queryBase[c.queryIndex(lane, head, row, dimension)]);
+
+      std::vector<float> scores(tokens, -std::numeric_limits<float>::infinity());
+      float maximum = -std::numeric_limits<float>::infinity();
+      for (uint32_t token = 0; token < tokens; ++token) {
+        if (!c.attends(lane, row, token))
+          continue;
+        float score = 0;
+        for (uint32_t dimension = 0; dimension < 256; ++dimension)
+          score += q[dimension] * c.key(lane, kvHead, token, dimension);
+        scores[token] = score * 0.0625f;
+        maximum = std::max(maximum, scores[token]);
+      }
+      float denominator = 0;
+      for (float &score : scores) {
+        score = std::exp(score - maximum);
+        denominator += score;
+      }
+      std::array<float, 256> expected{};
+      for (uint32_t token = 0; token < tokens; ++token) {
+        const float weight = scores[token];
+        if (weight == 0.0f)
+          continue;
+        for (uint32_t dimension = 0; dimension < 256; ++dimension)
+          expected[dimension] += weight * c.value(lane, kvHead, token, dimension);
+      }
+      Partial local{};
+      for (uint32_t dimension = 0; dimension < 256; ++dimension) {
+        const float expVal = expected[dimension] / denominator;
+        const float value = bf16ToFloat(act[c.outputIndex(lane, head, row, dimension)]);
+        require(std::isfinite(value), "attention output is nonfinite");
+        local.maximumError = std::max(local.maximumError, std::abs(value - expVal));
+        local.dot += value * expVal;
+        local.actualSquared += value * value;
+        local.expectedSquared += expVal * expVal;
+      }
+      st->partials[idx] = local;
+    } catch (...) {
+      if (!st->failed.exchange(true, std::memory_order_acq_rel)) {
+        std::lock_guard<std::mutex> lock(st->errMutex);
+        st->firstError = std::current_exception();
       }
     }
+  });
+  if (ctx.firstError)
+    std::rethrow_exception(ctx.firstError);
+
+  double dot = 0, actualSquared = 0, expectedSquared = 0;
+  float maximumError = 0;
+  for (const Partial &p : partials) {
+    maximumError = std::max(maximumError, p.maximumError);
+    dot += p.dot;
+    actualSquared += p.actualSquared;
+    expectedSquared += p.expectedSquared;
   }
   const double cosine = dot / std::sqrt(actualSquared * expectedSquared);
   if (!(maximumError < 0.02f && cosine > 0.9995))
@@ -1058,9 +1161,9 @@ void checkStagedPrefill(metal::MetalBackend &backend, uint32_t heads, kv::Layout
 // every third entry and the blocks the step writes left to the page table
 // (SPLASH_ATTENTION_PAGED), attend as the lists alone did before the move,
 // bit for bit. Locations past a list's count name no page of the cache.
-void checkLocations(metal::MetalBackend &backend, uint32_t heads, kv::Layout layout) {
+void checkLocations(metal::MetalBackend &backend, uint32_t heads, kv::Layout layout, uint32_t history = 1023) {
   constexpr uint32_t kBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS, kPageBlocks = kv::kPageTokens / kBlockTokens;
-  auto data = makeCase(backend, heads, layout, lanesOf(3, kLaneRows, 1023));
+  auto data = makeCase(backend, heads, layout, lanesOf(3, kLaneRows, history));
   setQsaMasks(data);
   const std::vector<uint16_t> baseline = run(backend, data);
   std::optional<HostKvExtents> cache;
@@ -2580,7 +2683,22 @@ int main(int argc, char **argv) {
               std::vector<Lane>{{13, 4093, 0}, {1, 0, 1}, {40, 1023, 2}, {77, 6145, 3}, {5, 300, 4}, {32, 31, 5},
                                 {2, 2047, 6}, {9, 64, 7}}})
           checkLastTiles(backend, heads, layout, lanesOfTails);
-        for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
+        const bool fullLaneSweep = [] {
+          const char *env = std::getenv("SPLASH_FULL_LANE_SWEEP");
+          return env && env[0] != '\0' && std::string_view(env) != "0";
+        }();
+        std::vector<uint32_t> testedLaneWidths;
+        if (fullLaneSweep) {
+          for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
+            testedLaneWidths.push_back(lanes);
+        } else {
+          for (const uint32_t lanes : {1U, 2U, 3U, 4U, 7U, 8U, 9U, 15U, 16U, 17U, 24U, 31U, 32U})
+            if (lanes <= SPLASH_MAXIMUM_BATCH_WIDTH)
+              testedLaneWidths.push_back(lanes);
+          if (testedLaneWidths.empty() || testedLaneWidths.back() != SPLASH_MAXIMUM_BATCH_WIDTH)
+            testedLaneWidths.push_back(SPLASH_MAXIMUM_BATCH_WIDTH);
+        }
+        for (const uint32_t lanes : testedLaneWidths) {
           checkLanes(backend, heads, layout, 0, lanes);
           checkLanes(backend, heads, layout, 1023, lanes);
         }
@@ -2602,6 +2720,7 @@ int main(int argc, char **argv) {
           checkReference(lanesCase, run(backend, lanesCase));
           std::cout << "paged sparse attention: format=" << kv::formatName(format) << " PASS\n";
           checkLocations(backend, heads, layout);
+          if (format == kv::Format::Int8) checkLocations(backend, heads, layout, 8192);
         }
         for (const auto [history, rows] : std::array<std::array<uint32_t, 2>, 2>{{{6145, 77}, {4096, 130}}}) {
           checkStagedPrefill(backend, heads, layout, history, rows, false);

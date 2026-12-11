@@ -62,4 +62,17 @@ void StateCodec::addCopy(metal::CommandGraph &graph, metal::MetalBuffer from, me
             {(p.threads_per_layer + kThreads - 1) / kThreads, shape.layers, 1}, {kThreads, 1, 1});
 }
 
+void StateCodec::addCopyIfRetained(metal::CommandGraph &graph, metal::MetalBuffer from, metal::MetalBuffer to,
+                                   metal::MetalBuffer retainedRows, uint32_t minRetained, StateCodecShape shape) {
+  if (!minRetained || !shape.valid() || shape.codesLayerBytes < shape.stateBytes())
+    throw std::invalid_argument("invalid state copy shape");
+  requireBytes(from, uint64_t{shape.layers - 1} * shape.stateLayerBytes + shape.stateBytes(), "state copy source");
+  requireBytes(to, uint64_t{shape.layers - 1} * shape.codesLayerBytes + shape.stateBytes(), "state copy destination");
+  requireBytes(retainedRows, sizeof(uint32_t), "state copy retained rows");
+  const StateCodecParams p{shape.stateLayerBytes, shape.codesLayerBytes, 0,
+                           static_cast<uint32_t>(shape.stateBytes() / 16), minRetained};
+  graph.add("state_copy_if_retained", {std::move(from), std::move(to), std::move(retainedRows)}, p,
+            {(p.threads_per_layer + kThreads - 1) / kThreads, shape.layers, 1}, {kThreads, 1, 1});
+}
+
 } // namespace splash::ops

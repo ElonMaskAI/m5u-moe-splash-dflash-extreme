@@ -273,6 +273,74 @@ void bufferExtents(MetalBackend &backend, GdnStateFormat format) {
                               [&](CommandGraph &graph, const MetalBuffer &buffer) {
                                 StateCodec::addDequantize(graph, buffer, state, shape);
                               });
+  StateCodecShape copyShape = shape;
+  copyShape.codesLayerBytes = copyShape.stateLayerBytes;
+  const MetalBuffer copyDestination = splash::test::sharedBuffer(backend, stateExtent);
+  const MetalBuffer retained = splash::test::sharedBuffer(backend, sizeof(uint32_t));
+  splash::test::requireExtent(backend, state, stateExtent, element, "state copy source",
+                              [&](CommandGraph &graph, const MetalBuffer &buffer) {
+                                StateCodec::addCopyIfRetained(graph, buffer, copyDestination, retained, 1, copyShape);
+                              });
+  splash::test::requireExtent(backend, copyDestination, stateExtent, element, "state copy destination",
+                              [&](CommandGraph &graph, const MetalBuffer &buffer) {
+                                StateCodec::addCopyIfRetained(graph, state, buffer, retained, 1, copyShape);
+                              });
+  splash::test::requireExtent(backend, retained, sizeof(uint32_t), sizeof(uint32_t), "state copy retained rows",
+                              [&](CommandGraph &graph, const MetalBuffer &buffer) {
+                                StateCodec::addCopyIfRetained(graph, state, copyDestination, buffer, 1, copyShape);
+                              });
+  splash::test::rejects(
+      [&] {
+        CommandGraph graph;
+        StateCodec::addCopyIfRetained(graph, state, copyDestination, retained, 0, copyShape);
+      },
+      "invalid state copy shape", "a conditional state copy requiring zero retained rows was accepted");
+}
+
+void conditionalCopy(MetalBackend &backend, GdnStateFormat format) {
+  const std::string label = std::string(splash::ops::formatName(format)) + " conditional state copy: ";
+  constexpr uint32_t layers = 3, rows = 37, columns = 128, minRetained = 4;
+  constexpr uint64_t sourcePadding = 256, destinationPadding = 512;
+  constexpr uint8_t kUntouched = 0x5A;
+  StateCodecShape shape{layers, rows, columns, 0, 0, format};
+  shape.stateLayerBytes = shape.stateBytes() + sourcePadding;
+  shape.codesLayerBytes = shape.stateBytes() + destinationPadding;
+  MetalBuffer source = splash::test::sharedBuffer(backend, uint64_t{layers} * shape.stateLayerBytes);
+  MetalBuffer destination = splash::test::sharedBuffer(backend, uint64_t{layers} * shape.codesLayerBytes);
+  MetalBuffer retained = splash::test::sharedBuffer(backend, sizeof(uint32_t));
+  for (uint64_t i = 0; i < source.sizeBytes(); ++i)
+    data<uint8_t>(source)[i] = static_cast<uint8_t>((i * 131 + 17) & 0xFF);
+  std::memset(destination.contents(), kUntouched, destination.sizeBytes());
+
+  // Fewer retained rows than minRetained (3 < 4): every destination byte stays untouched.
+  *data<uint32_t>(retained) = 0b10101u;
+  {
+    CommandGraph graph;
+    StateCodec::addCopyIfRetained(graph, source, destination, retained, minRetained, shape);
+    require(graph.dispatches().size() == 1, label + "is not one dispatch");
+    submit(backend, graph);
+  }
+  for (uint64_t i = 0; i < destination.sizeBytes(); ++i)
+    require(data<uint8_t>(destination)[i] == kUntouched,
+            label + "wrote to destination when retained count fell short of min_retained");
+
+  // Exactly minRetained (4 == 4) and above minRetained (6 > 4): copies each layer's state bytes alone.
+  for (uint32_t mask : {0b101101u, 0b1110111u}) {
+    std::memset(destination.contents(), kUntouched, destination.sizeBytes());
+    *data<uint32_t>(retained) = mask;
+    CommandGraph graph;
+    StateCodec::addCopyIfRetained(graph, source, destination, retained, minRetained, shape);
+    submit(backend, graph);
+    for (uint32_t layer = 0; layer < layers; ++layer) {
+      const uint8_t *fromLayer = data<uint8_t>(source) + uint64_t{layer} * shape.stateLayerBytes;
+      const uint8_t *toLayer = data<uint8_t>(destination) + uint64_t{layer} * shape.codesLayerBytes;
+      require(std::memcmp(fromLayer, toLayer, shape.stateBytes()) == 0,
+              label + "did not copy layer " + std::to_string(layer) + " byte for byte");
+      for (uint64_t at = shape.stateBytes(); at < shape.codesLayerBytes; ++at)
+        require(toLayer[at] == kUntouched, label + "wrote past layer " + std::to_string(layer));
+    }
+  }
+  std::cout << label << "skips below min_retained and copies exact layer extents at or above it\n";
 }
 
 void run(const std::string &metallib) {
@@ -290,6 +358,7 @@ void run(const std::string &metallib) {
     runCase(backend, 37, 3, format, 4096);
     nonFiniteBlocks(backend, format, false);
     nonFiniteBlocks(backend, format, true);
+    conditionalCopy(backend, format);
   }
   std::cout << "state_codec_metal_test passed\n";
 }

@@ -3,6 +3,7 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/MoE.h"
+#include "metal/abi/QuantFormat.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/LaneBindings.hpp"
 
@@ -170,8 +171,14 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
                                                                     slots, slots)};
   };
   const BlockExpertProjection gate = sharedOf(weights.gate), up = sharedOf(weights.up), down = sharedOf(weights.down);
-  // One pair table where gate and up share their formats, one each otherwise.
-  const bool mixed = gate.routed.formatId != up.routed.formatId || gate.shared.formatId != up.shared.formatId;
+  // One pair table unless a tile's gate and up both use distinct codebook formats
+  // (non-codebook formats never touch `tl`, so heterogeneous linear/grid/float
+  // shared or routed formats avoid the +1 KiB `_gate_up_mixed` threadgroup table).
+  const auto twoTables = [](uint32_t g, uint32_t u) noexcept {
+    return g != u && quantFormatUsesCodebook(g) && quantFormatUsesCodebook(u);
+  };
+  const bool mixed =
+      twoTables(gate.routed.formatId, up.routed.formatId) || twoTables(gate.shared.formatId, up.shared.formatId);
   const std::string activation(compiledRouting(shape).activationSuffix);
   graph.add(kernel(gateUpPartitions) + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation,
             {plan.narrow() ? buffers.input : scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
@@ -352,9 +359,9 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   // once, still cost up to 4.8% of a decode cycle (40-core M3 Max). A
   // streamed grouping puts the tiles of experts the slot table marks absent
   // last (MoeTileCount) and copies the table into expertSlots.
-  std::vector<metal::MetalBuffer> grouping{scratch.selectedExperts, scratch.tileDescriptors, scratch.tileCount,
-                                           scratch.groupedRoutes, scratch.routeRows, weights.slotTable,
-                                           scratch.expertSlots};
+  metal::BufferList grouping{scratch.selectedExperts, scratch.tileDescriptors, scratch.tileCount,
+                             scratch.groupedRoutes, scratch.routeRows, weights.slotTable,
+                             scratch.expertSlots};
   if (lanes) grouping.push_back(buffers.laneRows);
   graph.add(routingKernel(lanes ? "moe_group_routes_verified" : "moe_group_routes", shape,
                           &CompiledMoeRouting::slicesSuffix),
@@ -430,7 +437,7 @@ void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input,
               {rows, 1, 1}, {width, 1, 1});
     return;
   }
-  std::vector<metal::MetalBuffer> bindings{scores};
+  metal::BufferList bindings{scores};
   if (shape.sharedGate) bindings.insert(bindings.end(), {input, sharedScalarGate.plane0});
   bindings.insert(bindings.end(), {selected, routingWeights});
   graph.add(select, std::move(bindings), route, {rows, 1, 1}, {width, 1, 1});

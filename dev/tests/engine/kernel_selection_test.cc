@@ -795,6 +795,26 @@ void ultraCalibrationHolds() {
         selectMoe(c, Int8Activations::On, StepKind::Decode, shape, QuantizedSegment::kFloat32, 2);
     test::require(decode.expertTile == MoeExpertTile::M8 && decode.gateUpPartitions == 1U,
                   "Apple10 Ultra decode M8 must apply fromWaves = 2 at " + std::to_string(cores) + " cores");
+    if (cores == 64U) {
+      // Multi-lane smooth laneRows = double(rows) / effectiveLanes: at 4 lanes,
+      // rows = 5 (1.25 rows/lane) avoids the integer-ceiling jump to laneRows = 2
+      // (keeping 1 partition like rows = 4), while rows = 8 (2.0 rows/lane)
+      // crosses 2 waves/core into 2 partitions.
+      const MoeShape multiShape{.hiddenSize = 2048,
+                                .experts = 256,
+                                .expertsPerToken = 8,
+                                .expertIntermediateSize = 1280,
+                                .sharedSlices = 1,
+                                .int8Experts = false};
+      const MoeConfig b4r4 =
+          selectMoe(c, Int8Activations::On, StepKind::Decode, multiShape, QuantizedSegment::kFloat32, 4, 4);
+      const MoeConfig b4r5 =
+          selectMoe(c, Int8Activations::On, StepKind::Decode, multiShape, QuantizedSegment::kFloat32, 5, 4);
+      const MoeConfig b4r8 =
+          selectMoe(c, Int8Activations::On, StepKind::Decode, multiShape, QuantizedSegment::kFloat32, 8, 4);
+      test::require(b4r4.gateUpPartitions == 1U && b4r5.gateUpPartitions == 1U && b4r8.gateUpPartitions == 2U,
+                    "Apple10 Ultra multi-lane decode M8 must use smooth floating-point laneRows");
+    }
   }
 }
 
@@ -828,7 +848,7 @@ void moePlans(Golden &golden, const std::string &name, const ExecutionPlans &pla
       Group &workspace = golden.group(name, "moe-workspace", f);
       for (uint32_t lanes = 1; lanes <= SPLASH_DEFAULT_LANES; ++lanes)
         decode.add(set.name + " lanes " + std::to_string(lanes) + ": " +
-                   attempt([&] { return describe(plans.moe(shape, routerFormat, lanes * 8, StepKind::Decode)); }));
+                   attempt([&] { return describe(plans.moe(shape, routerFormat, lanes * 8, StepKind::Decode, lanes)); }));
       // A decode step of a verify block a lane, up to eight lanes' 128 rows,
       // planned as a decode step: no int8 passes.
       Group &step = golden.group(name, "moe-decode-step", f);
@@ -836,7 +856,7 @@ void moePlans(Golden &golden, const std::string &name, const ExecutionPlans &pla
         step.add(set.name + " lanes " + std::to_string(lanes) + ": " +
                  attempt([&] {
                    return describe(plans.moe(shape, routerFormat, model::ExecutionLimits::stepRows(lanes),
-                                             StepKind::Decode));
+                                             StepKind::Decode, lanes));
                  }));
       for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; rows += rows < 128 ? 1 : 16)
         prefill.add(set.name + " rows " + std::to_string(rows) + ": " +
@@ -1537,7 +1557,7 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
             most, std::pair{shape, routerFormat}, {family.messageGates(), family.blockResidualMixes(), attends}, lanes);
         const std::string at = " " + f + " " + set.name + " B" + std::to_string(lanes);
         check("moe plan" + at, classes, [&](uint32_t rows) {
-          const MoePlan plan = plans.moe(shape, routerFormat, rows, StepKind::Decode);
+          const MoePlan plan = plans.moe(shape, routerFormat, rows, StepKind::Decode, lanes);
           return std::pair{plan.configuration(), plan.narrow()};
         });
         if (family.messageGates()) check("message gates" + at, classes, gateGroup);

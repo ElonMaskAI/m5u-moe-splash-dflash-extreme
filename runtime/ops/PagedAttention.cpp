@@ -265,7 +265,15 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
       kv::kAttentionMaximumSplits);
   const uint32_t splitBlocks =
       calibration.sparseSplitBlocks ? calibration.sparseSplitBlocks : SPLASH_SPARSE_SPLIT_BLOCKS;
-  plan.sparseMinSplits_ = minSplits;
+  const uint32_t batchLanes = static_cast<uint32_t>(std::max<size_t>(1, sequences.size()));
+  // On M5 Ultra (minSplits >= 64), cap B1 (batchLanes == 1) to 32 splits
+  // to halve fp32 partial writeback and sequential sparse_reduce loops while
+  // still launching 128-256 threadgroups across 80 cores.
+  const uint32_t effectiveMinSplits =
+      minSplits >= 64u
+          ? (batchLanes == 1u ? 32u : std::max<uint32_t>(8u, (minSplits + batchLanes - 1u) / batchLanes))
+          : minSplits;
+  bool anySparseVerify = false;
   plan.sparseSplitBlocks_ = splitBlocks;
   uint64_t splitReads = 0;
   for (const kv::ChunkedPrefillParams &chunk : sequences) {
@@ -279,41 +287,44 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
     // split parameters.
     const uint64_t visible = uint64_t{chunk.committed_tokens} + chunk.chunk_tokens;
     const bool sparseVerify = sparse && tiles <= 2 && variant.selectedBlocks;
-    const uint64_t pages = sparse && tiles > 1 && !sparseVerify ? 0 : readPages(visible, variant.windowTokens);
+    const uint64_t historyPages = readPages(visible, variant.windowTokens);
+    const uint64_t pages = sparse && tiles > 1 && !sparseVerify ? 0 : historyPages;
     uint32_t splits = attentionSplits(tiles, pages, variant.windowTokens, calibration.pagesPerSplit);
-    if (sparseVerify) {
+    uint64_t effectivePages = historyPages;
+    if (sparse && variant.selectedBlocks) {
+      constexpr uint32_t kBlocksPerPage = kv::kPageTokens / SPLASH_ATTENTION_BLOCK_TOKENS;
+      static_assert(kv::kPageTokens % SPLASH_ATTENTION_BLOCK_TOKENS == 0);
       const uint64_t historyBlocks =
           (visible + SPLASH_ATTENTION_BLOCK_TOKENS - 1) / SPLASH_ATTENTION_BLOCK_TOKENS;
       const uint64_t tileRows = std::min<uint32_t>(chunk.chunk_tokens, kv::kAttentionTileRows);
       const uint64_t blocks =
           std::min<uint64_t>(historyBlocks, tileRows * (uint64_t{variant.selectedBlocks} + 1));
-      const uint64_t units = (blocks + SPLASH_SPARSE_PARTITION_BLOCKS - 1) / SPLASH_SPARSE_PARTITION_BLOCKS;
-      const uint32_t batchLanes = static_cast<uint32_t>(std::max<size_t>(1, sequences.size()));
-      // On M5 Ultra (minSplits >= 64), cap B1 (batchLanes == 1) to 32 splits
-      // to halve fp32 partial writeback and sequential sparse_reduce loops while
-      // still launching 128-256 threadgroups across 80 cores.
-      const uint32_t effectiveMinSplits =
-          minSplits >= 64u
-              ? (batchLanes == 1u ? 32u : std::max<uint32_t>(8u, (minSplits + batchLanes - 1u) / batchLanes))
-              : minSplits;
-      const uint64_t want = std::max<uint64_t>(
-          (blocks + splitBlocks - 1) / splitBlocks,
-          std::min<uint64_t>(effectiveMinSplits, units));
-      const uint32_t maxSplits = kv::kAttentionMaximumSplits / tiles;
-      const uint32_t cap = minSplits >= 64u
-                               ? std::min(effectiveMinSplits, maxSplits)
-                               : std::max(splits, std::min(effectiveMinSplits, maxSplits));
-      splits = std::min(cap, static_cast<uint32_t>(std::clamp<uint64_t>(want, 1, maxSplits)));
+      effectivePages = std::min(historyPages, (blocks + kBlocksPerPage - 1) / kBlocksPerPage);
+      if (sparseVerify) {
+        anySparseVerify = true;
+        const uint64_t units = (blocks + SPLASH_SPARSE_PARTITION_BLOCKS - 1) / SPLASH_SPARSE_PARTITION_BLOCKS;
+        const uint64_t want = std::max<uint64_t>(
+            (blocks + splitBlocks - 1) / splitBlocks,
+            std::min<uint64_t>(effectiveMinSplits, units));
+        const uint32_t maxSplits = kv::kAttentionMaximumSplits / tiles;
+        const uint32_t cap = minSplits >= 64u
+                                 ? std::min(effectiveMinSplits, maxSplits)
+                                 : std::max(splits, std::min(effectiveMinSplits, maxSplits));
+        splits = std::min(cap, static_cast<uint32_t>(std::clamp<uint64_t>(want, 1, maxSplits)));
+      }
     }
-    splitReads = std::max(splitReads, (pages + splits - 1) / splits);
+    splitReads = std::max(splitReads, (effectivePages + splits - 1) / splits);
     plan.sequences_[plan.sequenceCount_++] = {chunk.chunk_tokens, chunk.committed_tokens, 0, splits};
   }
+  plan.sparseMinSplits_ = anySparseVerify ? effectiveMinSplits : minSplits;
   const std::string suffix = splitSuffix(kernel, variant);
-  const bool int8Queries = !sparse && int8Activations == Int8Activations::On && layout.format == kv::Format::Int8 &&
+  const bool int8Queries = int8Activations == Int8Activations::On && layout.format == kv::Format::Int8 &&
                            splitReads >= calibration.int8QueriesFromPages;
   plan.splitPipeline_ =
       kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + (sparse ? "_sparse" : "_split"), suffix);
-  if (sparse) plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located", kernel.suffix);
+  if (sparse)
+    plan.locatedSplitPipeline_ =
+        kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + "_sparse_located", kernel.suffix);
   plan.reducePipeline_ =
       kernelName(sparse ? "sparse_reduce" : "reduce", suffix + (kernel.sinks ? "_sinks" : ""));
   group(plan);

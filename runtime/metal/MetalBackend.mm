@@ -270,6 +270,14 @@ void raisePeak(std::atomic<T> &peak, T value) noexcept {
                                        std::memory_order_relaxed)) {}
 }
 
+void advanceEpoch(std::atomic<uint64_t> &epoch, uint64_t value) noexcept {
+    uint64_t current = epoch.load(std::memory_order_relaxed);
+    while (value > current &&
+           !epoch.compare_exchange_weak(current, value,
+                                        std::memory_order_release,
+                                        std::memory_order_relaxed)) {}
+}
+
 // A pipeline: its function's name and the values of its function constants
 // (ComputeDispatch::constants). The cache hashes and compares keys as views,
 // so a lookup builds nothing.
@@ -470,6 +478,13 @@ struct AllocationAccounting {
     std::atomic<uint64_t> allocatedBytes{0};
     std::atomic<uint64_t> peakAllocatedBytes{0};
     std::atomic<uint64_t> detachCount{0};
+    // Monotonic generation bumped after every MTLBuffer creation/attach and
+    // after detach() drops its strong MTLBuffer reference.
+    std::atomic<uint64_t> allocationEpoch{1};
+    // Highest allocationEpoch produced by detach(), so a subsequent completed
+    // command release re-samples once any in-flight MTLCommandBuffer lets go
+    // of its retained MTLBuffer reference.
+    std::atomic<uint64_t> lastDetachEpoch{0};
 };
 
 struct MetalAllocation;
@@ -526,15 +541,20 @@ struct MetalAllocation {
         raisePeak(accounting->peakAllocatedBytes,
                   accounting->allocatedBytes.fetch_add(
                       bytes, std::memory_order_relaxed) + bytes);
+        accounting->allocationEpoch.fetch_add(1, std::memory_order_release);
     }
     // Lets the buffer go: it leaves the residency set and the accounting.
     void detach() noexcept {
         if (!buffer) return;
         if (auto kept = residency.lock()) kept->remove(buffer);
-        accounting->allocatedBytes.fetch_sub(bytes, std::memory_order_relaxed);
-        accounting->detachCount.fetch_add(1, std::memory_order_release);
-        buffer = nil;
+        const uint64_t releasedBytes = bytes;
         bytes = 0;
+        buffer = nil;
+        accounting->allocatedBytes.fetch_sub(releasedBytes, std::memory_order_relaxed);
+        accounting->detachCount.fetch_add(1, std::memory_order_release);
+        const uint64_t epoch =
+            accounting->allocationEpoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+        advanceEpoch(accounting->lastDetachEpoch, epoch);
     }
 
     ~MetalAllocation() { detach(); }
@@ -556,12 +576,23 @@ struct SharedEvent::Impl {
 };
 
 struct BackendAsyncState {
-    explicit BackendAsyncState(double commandTimeoutSeconds)
-        : commandWatchdog(commandTimeoutSeconds) {}
+    BackendAsyncState(double commandTimeoutSeconds,
+                      std::shared_ptr<AllocationAccounting> accounting)
+        : accounting(std::move(accounting)), commandWatchdog(commandTimeoutSeconds) {}
+
+    // Minimum spacing between periodic command-release IOGPU memory queries in
+    // zero-allocation steady-state decode (~4-5 Hz instead of ~90 Hz, while a
+    // 200 ms completion/idle window always refreshes cached telemetry).
+    static constexpr int64_t kDeviceMemoryRefreshIntervalNs = 180'000'000;
 
     __strong id<MTLDevice> device = nil;
+    std::shared_ptr<AllocationAccounting> accounting;
     mutable std::atomic<uint64_t> deviceCurrentAllocatedBytes{0};
     mutable std::atomic<uint64_t> devicePeakAllocatedBytes{0};
+    mutable std::atomic<uint64_t> sampledAllocationEpoch{0};
+    mutable std::atomic<uint64_t> releaseSampledEpoch{0};
+    mutable std::atomic<uint64_t> settledDetachEpoch{0};
+    mutable std::atomic<int64_t> lastSampleTimeNs{0};
     std::atomic<bool> healthy{true};
     mutable std::mutex healthMutex;
     std::string healthReason;
@@ -576,11 +607,48 @@ struct BackendAsyncState {
     // MetalBackend::setWaitInterrupt's predicate.
     std::function<bool()> waitInterrupt;
 
-    void sampleDeviceMemory() const noexcept {
+    void sampleDeviceMemory(bool fromCommandRelease = false) const noexcept {
         if (!device) return;
-        uint64_t current = static_cast<uint64_t>(device.currentAllocatedSize);
+        uint64_t epoch = 0;
+        uint64_t detachEpoch = 0;
+        uint64_t previousReleaseEpoch = 0;
+        if (accounting) {
+            previousReleaseEpoch = releaseSampledEpoch.load(std::memory_order_acquire);
+            detachEpoch = accounting->lastDetachEpoch.load(std::memory_order_acquire);
+            epoch = accounting->allocationEpoch.load(std::memory_order_acquire);
+        }
+        const int64_t nowNs = AwakeClock::now().time_since_epoch().count();
+        const uint64_t current = static_cast<uint64_t>(device.currentAllocatedSize);
         deviceCurrentAllocatedBytes.store(current, std::memory_order_relaxed);
         raisePeak(devicePeakAllocatedBytes, current);
+        lastSampleTimeNs.store(nowNs, std::memory_order_release);
+        if (accounting) {
+            advanceEpoch(sampledAllocationEpoch, epoch);
+            if (fromCommandRelease) {
+                advanceEpoch(releaseSampledEpoch, epoch);
+                if (detachEpoch != 0 && previousReleaseEpoch >= detachEpoch) {
+                    advanceEpoch(settledDetachEpoch, detachEpoch);
+                }
+            }
+        }
+    }
+
+    void sampleDeviceMemoryIfNeeded() const noexcept {
+        if (!device) return;
+        if (!accounting) {
+            sampleDeviceMemory(true);
+            return;
+        }
+        const uint64_t epoch = accounting->allocationEpoch.load(std::memory_order_acquire);
+        const uint64_t sampled = sampledAllocationEpoch.load(std::memory_order_acquire);
+        const uint64_t detachEpoch = accounting->lastDetachEpoch.load(std::memory_order_acquire);
+        const uint64_t settled = settledDetachEpoch.load(std::memory_order_acquire);
+        const int64_t nowNs = AwakeClock::now().time_since_epoch().count();
+        const int64_t lastNs = lastSampleTimeNs.load(std::memory_order_acquire);
+        if (epoch != sampled || detachEpoch > settled ||
+            nowNs - lastNs >= kDeviceMemoryRefreshIntervalNs) {
+            sampleDeviceMemory(true);
+        }
     }
 
     [[noreturn]] void throwUnhealthy() const {
@@ -1108,20 +1176,24 @@ struct CommandTicket::State {
 
     void release() noexcept {
         bool shouldRelease = false;
+        std::vector<std::shared_ptr<MetalAllocation>> releasedAllocations;
         {
             std::lock_guard lock(mutex);
             if (!released) {
                 released = true;
-                retainedAllocations.clear();
+                releasedAllocations = std::move(retainedAllocations);
                 shouldRelease = true;
             }
         }
+        releasedAllocations.clear();
         if (shouldRelease && backend) {
-            // Refresh the cached device telemetry, which status reports, on
-            // the consuming thread after GPU completion; admission samples
-            // its own (refreshMemoryStats).
+            // Refresh the cached device telemetry when buffer allocations
+            // changed, after an earlier detach retires across a command
+            // completion, or on the periodic refresh interval; zero-allocation
+            // steady-state decode steps otherwise skip the per-step IOGPU
+            // query, while admission refreshes its own (refreshMemoryStats).
             if (backend->healthy.load(std::memory_order_acquire))
-                backend->sampleDeviceMemory();
+                backend->sampleDeviceMemoryIfNeeded();
             backend->releaseSubmission(sequence);
         }
     }
@@ -1174,7 +1246,7 @@ struct CommandTicket::State {
 
 struct MetalBackend::Impl {
     explicit Impl(double commandTimeoutSeconds)
-        : asyncState(std::make_shared<BackendAsyncState>(commandTimeoutSeconds)) {}
+        : asyncState(std::make_shared<BackendAsyncState>(commandTimeoutSeconds, accounting)) {}
 
     // Cached resolution of a static AddressTable's buffer vector, valid while
     // `generation == reachGeneration` and `owner` names the same shared_ptr.
@@ -1535,6 +1607,7 @@ struct MetalBackend::Impl {
         if (!buffer)
             throw MetalAllocationError("Metal buffer allocation failed");
         if (label) buffer.label = label;
+        accounting->allocationEpoch.fetch_add(1, std::memory_order_release);
         return buffer;
     }
 
@@ -2950,9 +3023,10 @@ uint64_t MetalBackend::pipelinesCreatedWhileServing() const noexcept {
 
 MetalMemoryStats MetalBackend::memoryStats() const noexcept {
     // Reading MTLDevice.currentAllocatedSize can synchronize with an active
-    // command on some Apple GPUs. Every allocation and command lifecycle
-    // boundary already samples it, so status must use the cached atomic value
-    // rather than turning a control-plane query into a GPU barrier.
+    // command on some Apple GPUs. Allocation boundaries and command-release
+    // refreshes (on epoch/detach transitions and throttled intervals) keep the
+    // cached atomics current while admission queries refreshMemoryStats(), so
+    // status reads never turn a control-plane query into a GPU barrier.
     return {
         impl_->accounting->allocatedBytes.load(std::memory_order_relaxed),
         impl_->accounting->peakAllocatedBytes.load(std::memory_order_relaxed),

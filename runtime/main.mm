@@ -12,6 +12,7 @@
 #include <dispatch/dispatch.h>
 #include <mach-o/dyld.h>
 #include <mach/mach_error.h>
+#include <pthread/qos.h>
 #include <sysexits.h>
 #include <unistd.h>
 
@@ -311,6 +312,11 @@ int refuseStart(engine::FdTransport &transport, std::string_view executable) {
 // why (refuseStart), and a start whose server has gone stops: the input's end
 // before run() requests a shutdown (FdTransport).
 int serveNative(int argc, char **argv) {
+  if (const int qosError = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+      qosError != 0) {
+    logLine("Splash could not raise the serving thread to interactive QoS (",
+            std::generic_category().message(qosError), "); continuing at inherited QoS.");
+  }
   if (const std::filesystem::path caches = splashCaches(); !caches.empty())
     reportLegacyWeightCache(caches / "weights");
   engine::FdTransport transport(STDIN_FILENO, STDOUT_FILENO);

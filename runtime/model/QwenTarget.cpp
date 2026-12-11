@@ -200,7 +200,8 @@ QwenTarget::PrefillStep QwenTarget::prefillStep(metal::CommandGraph &graph, cons
   }
   if (geometry_.ffnKind == QwenFfnKind::SparseMoe)
     step.moe = operators_.moe(geometry_.moeShape(), geometry_.moeRouterFormat, chunk.rows,
-                              chunk.decode ? ops::StepKind::Decode : ops::StepKind::Prefill);
+                              chunk.decode ? ops::StepKind::Decode : ops::StepKind::Prefill,
+                              static_cast<uint32_t>(std::max<size_t>(1, chunk.sequences.size())));
   step.aneFfn = aneFfn;
   return step;
 }

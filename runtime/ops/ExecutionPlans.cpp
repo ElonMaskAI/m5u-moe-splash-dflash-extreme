@@ -181,7 +181,8 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
         tile == LinearTile::GgufStaged || tile == LinearTile::GgufRegister || tile == LinearTile::GgufMatrix;
     MoeConfig config{};
     if (moe)
-      config = selectMoe(calibration(), linear_.int8Activations(), StepKind::Decode, moe->first, moe->second, rows);
+      config = selectMoe(calibration(), linear_.int8Activations(), StepKind::Decode, moe->first, moe->second, rows,
+                         lanes);
     const std::tuple key{tile, named ? plan.storageRows() : 0,
                          floats.neuralAccelerator && rows >= floats.minimumRows ? (rows + 63) / 64 : 0u,
                          uint32_t(config.expertTile), moe && MoE::plan(moe->first, rows, config).narrow(),
@@ -225,8 +226,9 @@ uint32_t ExecutionPlans::draftSelectorShards(uint32_t lanes) const {
   return calibration().cores >= kApple10UltraGpuCores ? std::min<uint32_t>(shards, 4u) : shards;
 }
 
-MoePlan ExecutionPlans::moe(MoeShape shape, uint32_t routerFormat, uint32_t rows, StepKind step) const {
-  const MoeConfig config = selectMoe(calibration(), linear_.int8Activations(), step, shape, routerFormat, rows);
+MoePlan ExecutionPlans::moe(MoeShape shape, uint32_t routerFormat, uint32_t rows, StepKind step, uint32_t lanes) const {
+  const MoeConfig config =
+      selectMoe(calibration(), linear_.int8Activations(), step, shape, routerFormat, rows, lanes);
   if (config.int8Passes) Int8PathsTaken::mark(taken_->prefillTile);
   return MoE::plan(shape, rows, config);
 }

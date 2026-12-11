@@ -457,8 +457,7 @@ class NativeBackendContractTests(unittest.TestCase):
         )
 
         self.assertEqual(job.events.get(timeout=1.0), ("start", None))
-        self.assertEqual(job.events.get(timeout=1.0), ("text", "7"))
-        self.assertEqual(job.events.get(timeout=1.0), ("text", "8"))
+        self.assertEqual(job.events.get(timeout=1.0), ("text", "78"))
         kind, result = job.events.get(timeout=1.0)
         self.assertEqual(kind, "done")
         self.assertEqual(result.reason, "stop")
@@ -2422,6 +2421,268 @@ class CallbackStreamerTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 1)
         self.assertEqual("".join(chunks), "a" * length + "Z")
         self.assertIsNone(streamer.stop_sequence)
+
+    def test_callback_streamer_batches_multi_token_delivery_into_one_callback(self):
+        tokenizer = ByteLevelTestTokenizer([b"alpha", b" ", b"beta", b"!"])
+        batched = []
+        batched_streamer = backend_api.CallbackStreamer(tokenizer, batched.append)
+        batched_streamer.put_tokens(tokenizer.token_ids)
+        self.assertEqual(batched, ["alpha beta!"])
+        batched_streamer.end()
+        self.assertEqual(batched, ["alpha beta!"])
+
+        per_token = []
+        per_token_streamer = backend_api.CallbackStreamer(tokenizer, per_token.append)
+        for token_id in tokenizer.token_ids:
+            per_token_streamer.put_tokens([token_id])
+        per_token_streamer.end()
+        self.assertEqual(len(per_token), 4)
+        self.assertEqual("".join(batched), "".join(per_token))
+
+    def test_callback_streamer_batching_holds_partial_stop_prefix_without_leaking(self):
+        tokenizer = ByteLevelTestTokenizer([b"hello ", b"<ST", b"O", b"P>", b"after", b"X"])
+        t_hello, t_st, t_o, t_p, t_after, t_x = tokenizer.token_ids
+
+        # Batch ending inside a partial stop prefix ("<STO" held in stops.held)
+        # emits only the confirmed prefix ("hello ") in one callback.
+        chunks = []
+        streamer = backend_api.CallbackStreamer(
+            tokenizer, chunks.append, stop_sequences=("<STOP>",)
+        )
+        streamer.put_tokens([t_hello, t_st, t_o])
+        self.assertEqual(chunks, ["hello "])
+        self.assertEqual(streamer.pending_text, "<STO")
+        # Disproving the stop prefix flushes the held characters together with the new token.
+        streamer.put_tokens([t_x, t_after])
+        self.assertEqual(chunks, ["hello ", "<STOXafter"])
+        streamer.end()
+        self.assertEqual("".join(chunks), "hello <STOXafter")
+
+    def test_callback_streamer_batch_mid_stop_flushes_text_before_on_stop_and_discards_tail(
+        self,
+    ):
+        tokenizer = ByteLevelTestTokenizer([b"pre", b"fix <ST", b"OP>dropped", b" tail"])
+        events = []
+        streamer = backend_api.CallbackStreamer(
+            tokenizer,
+            lambda text: events.append(("text", text)),
+            stop_sequences=("<STOP>",),
+            on_stop=lambda: events.append(("stop", None)),
+        )
+        streamer.put_tokens(tokenizer.token_ids)
+        streamer.put_tokens(tokenizer.token_ids)
+        streamer.end()
+        self.assertEqual(events, [("text", "prefix "), ("stop", None)])
+        self.assertEqual(streamer.stop_sequence, "<STOP>")
+        self.assertEqual(streamer.token_ids, list(tokenizer.token_ids[:3]))
+
+    def test_callback_streamer_batching_matches_single_token_across_tags_spelled_tags_and_utf8(
+        self,
+    ):
+        # Build a ByteLevel tokenizer with visible special tags (<think>, </think>),
+        # tokens that spell partial/full tags as ordinary text, and split UTF-8 bytes.
+        raw_pieces = [
+            b"<thi",
+            b"nk>",
+            b"</thi",
+            b"</think>",
+            b"plan: ",
+            b"\xe4",
+            b"\xb8",
+            b"\xad",
+            b"\xc3",
+            b"answer ",
+            b"\xf0\x9f",
+            b"\x9a\x80",
+        ]
+        tokenizer = ByteLevelTestTokenizer(raw_pieces)
+        tokenizer.backend_tokenizer.add_special_tokens(["<think>", "</think>"])
+        think_id = tokenizer.backend_tokenizer.token_to_id("<think>")
+        end_id = tokenizer.backend_tokenizer.token_to_id("</think>")
+        (
+            t_spelled_open_a,
+            t_spelled_open_b,
+            t_spelled_close_half,
+            t_spelled_close_full,
+            t_plan,
+            t_zh0,
+            t_zh1,
+            t_zh2,
+            t_unfinished_utf8,
+            t_answer,
+            t_rocket0,
+            t_rocket1,
+        ) = tokenizer.token_ids
+
+        sequence = [
+            think_id,
+            t_plan,
+            t_zh0,
+            t_zh1,
+            t_zh2,
+            t_spelled_open_a,
+            t_spelled_open_b,
+            t_spelled_close_half,
+            t_unfinished_utf8,
+            end_id,
+            t_spelled_close_full,
+            t_answer,
+            t_rocket0,
+            t_rocket1,
+            t_spelled_close_half,
+        ]
+        tags = ("<think>", "</think>")
+
+        single_chunks = []
+        single = backend_api.CallbackStreamer(
+            tokenizer, single_chunks.append, stop_sequences=("STOPNOW",), tags=tags
+        )
+        for token_id in sequence:
+            single.put_tokens([token_id])
+        single.end()
+        expected = "".join(single_chunks)
+
+        # Single full-sequence batch delivers one callback for put_tokens and at most one at end().
+        one_batch_chunks = []
+        one_batch = backend_api.CallbackStreamer(
+            tokenizer, one_batch_chunks.append, stop_sequences=("STOPNOW",), tags=tags
+        )
+        one_batch.put_tokens(sequence)
+        self.assertEqual(len(one_batch_chunks), 1)
+        one_batch.end()
+        self.assertEqual("".join(one_batch_chunks), expected)
+
+        # Arbitrary batch splits all match single-token output byte-for-byte (including SPELLED_TAG_MARK).
+        for seed in range(40):
+            rng = random.Random(seed)
+            chunks = []
+            streamer = backend_api.CallbackStreamer(
+                tokenizer, chunks.append, stop_sequences=("STOPNOW",), tags=tags
+            )
+            at = 0
+            while at < len(sequence):
+                step = rng.randint(1, min(6, len(sequence) - at))
+                before = len(chunks)
+                streamer.put_tokens(sequence[at : at + step])
+                self.assertLessEqual(len(chunks) - before, 1)
+                at += step
+            streamer.end()
+            self.assertEqual("".join(chunks), expected, seed)
+
+    def test_callback_streamer_supports_reentrant_put_tokens_and_preserves_batching_state(
+        self,
+    ):
+        tokenizer = ByteLevelTestTokenizer([b"alpha", b" ", b"beta", b"!", b"<END>"])
+        t_alpha, t_space, t_beta, t_bang, t_end = tokenizer.token_ids
+
+        delivered = []
+        batching_states = []
+        streamer = None
+
+        def on_chunk(text):
+            batching_states.append(streamer._batching)
+            delivered.append(text)
+            if text == "alpha ":
+                # Re-entrantly feed another multi-token batch from inside callback.
+                streamer.put_tokens([t_beta, t_bang])
+
+        streamer = backend_api.CallbackStreamer(
+            tokenizer,
+            on_chunk,
+            stop_sequences=("<END>",),
+            on_stop=lambda: batching_states.append(streamer._batching),
+        )
+        streamer.put_tokens([t_alpha, t_space])
+        self.assertEqual(delivered, ["alpha ", "beta!"])
+        streamer.put_tokens([t_end])
+        streamer.end()
+        self.assertEqual(delivered, ["alpha ", "beta!"])
+        self.assertEqual(streamer.stop_sequence, "<END>")
+        self.assertEqual(batching_states, [False, False, False])
+        self.assertFalse(streamer._batching)
+
+        # An outer batching scope keeps accumulating across nested put_tokens/end calls.
+        nested_chunks = []
+        nested = backend_api.CallbackStreamer(tokenizer, nested_chunks.append)
+        nested._batching = True
+        try:
+            nested.put_tokens([t_alpha, t_space])
+            nested.put_tokens([t_beta])
+            nested.end()
+            self.assertTrue(nested._batching)
+            self.assertEqual(nested_chunks, [])
+        finally:
+            nested._batching = False
+            nested._flush_batch()
+        self.assertEqual(nested_chunks, ["alpha beta"])
+
+    def test_callback_streamer_does_not_mask_exceptions_or_reinvoke_failing_callback(
+        self,
+    ):
+        class CallbackBoomError(RuntimeError):
+            pass
+
+        tokenizer = ByteLevelTestTokenizer([b"hello", b" ", b"world", b"<STOP>", b"tail"])
+        t_hello, t_space, t_world, t_stop, t_tail = tokenizer.token_ids
+
+        # 1. Callback throwing on normal batch flush is invoked once and propagates unmasked.
+        calls = []
+
+        def failing_callback(text):
+            calls.append(text)
+            raise CallbackBoomError("sink closed")
+
+        streamer = backend_api.CallbackStreamer(tokenizer, failing_callback)
+        with self.assertRaisesRegex(CallbackBoomError, "sink closed"):
+            streamer.put_tokens([t_hello, t_space, t_world])
+        self.assertEqual(calls, ["hello world"])
+        self.assertFalse(streamer._batching)
+        self.assertEqual(streamer._batch, [])
+
+        # 2. Callback throwing on mid-batch stop flush is NOT re-invoked in finally.
+        stop_calls = []
+
+        def failing_stop_callback(text):
+            stop_calls.append(text)
+            raise CallbackBoomError("stop sink closed")
+
+        stop_streamer = backend_api.CallbackStreamer(
+            tokenizer,
+            failing_stop_callback,
+            stop_sequences=("<STOP>",),
+        )
+        with self.assertRaisesRegex(CallbackBoomError, "stop sink closed"):
+            stop_streamer.put_tokens([t_hello, t_space, t_stop, t_tail])
+        self.assertEqual(stop_calls, ["hello "])
+        self.assertFalse(stop_streamer._batching)
+        self.assertEqual(stop_streamer._batch, [])
+
+        # 3. Internal decoder error after buffering earlier tokens clears batch without
+        # calling callback or masking the original exception.
+        unexpected_calls = []
+        broken = backend_api.CallbackStreamer(
+            tokenizer,
+            lambda text: (
+                unexpected_calls.append(text),
+                (_ for _ in ()).throw(CallbackBoomError("must not mask")),
+            ),
+        )
+        real_step = broken.decode_stream.step
+        step_count = 0
+
+        def flaky_step(backend, token_id):
+            nonlocal step_count
+            step_count += 1
+            if step_count == 2:
+                raise ValueError("Fatal decoder corruption")
+            return real_step(backend, token_id)
+
+        broken.decode_stream = SimpleNamespace(step=flaky_step)
+        with self.assertRaisesRegex(ValueError, "Fatal decoder corruption"):
+            broken.put_tokens([t_hello, t_space, t_world])
+        self.assertEqual(unexpected_calls, [])
+        self.assertFalse(broken._batching)
+        self.assertEqual(broken._batch, [])
 
 
 if __name__ == "__main__":

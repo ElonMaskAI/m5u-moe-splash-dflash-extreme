@@ -46,6 +46,10 @@ public:
   // stateLayerBytes apart, to `to`, codesLayerBytes apart, as they are.
   static void addCopy(metal::CommandGraph &graph, metal::MetalBuffer from, metal::MetalBuffer to,
                       StateCodecShape shape);
+  // As addCopy, when the lane's retained-row mask in `retainedRows` holds at
+  // least `minRetained` set bits; writes nothing otherwise.
+  static void addCopyIfRetained(metal::CommandGraph &graph, metal::MetalBuffer from, metal::MetalBuffer to,
+                                metal::MetalBuffer retainedRows, uint32_t minRetained, StateCodecShape shape);
 };
 
 } // namespace splash::ops

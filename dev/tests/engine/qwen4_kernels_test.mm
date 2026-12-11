@@ -536,6 +536,45 @@ void hyperLowTest(MetalBackend &backend, bool exact) {
                         std::to_string(runs) + " plans");
 }
 
+// Compare the mixed bf16 rows directly with the unfused graph, including partial
+// fragments, a non-tile-aligned stream stride and a format with a second plane.
+void hyperMatrixMixTest(MetalBackend &backend, bool exact) {
+  const ops::Linear linear(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Decode);
+  if (!linear.calibration().projection.matrixSplits) return;
+  constexpr uint32_t rank = 256;
+  std::mt19937 rng(81);
+  for (const auto &[hidden, format] : {std::pair{2048u, GGUF_FMT_AF8G64}, std::pair{2560u, GGUF_FMT_Q80},
+                                       std::pair{80u, GGUF_FMT_Q5K}, std::pair{2048u, GGUF_FMT_IQ4XS},
+                                       std::pair{2560u, GGUF_FMT_NVFP4}}) {
+    const ops::HyperShape shape{hidden, kStreams, rank};
+    const uint32_t width = shape.width();
+    const auto f = gguf_reference::Fmt(format);
+    const auto planes = gguf_reference::repack(f, gguf_reference::makeNative(f, width, rank, rng), width, rank, nullptr);
+    const ops::Projection up(width, rank, {{ops::QuantizedSegment::planes(
+        format, width, rank, upload(backend, planes.w0),
+        kQuantFormats[format].plane1_bytes ? upload(backend, planes.w1) : MetalBuffer{}, upload(backend, planes.meta))}});
+    const MetalBuffer low = upload(backend, bf16s(randoms(rng, 64 * rank, 0.25f)));
+    const MetalBuffer normalized = upload(backend, bf16s(randoms(rng, 64 * width, 1.0f)));
+    for (uint32_t rows : {1u, 2u, 3u, 4u, 16u, 17u, 33u, 63u, 64u}) {
+      const auto plan = ops::Linear::plan({{width, rank}, rows, ops::LinearEpilogue::None},
+                                          {.tile = ops::LinearTile::GgufMatrix, .splits = 1},
+                                          ops::FloatOutput::BFloat16);
+      const MetalBuffer gate = scratch(backend, plan.storageRows() * width * 2);
+      const uint64_t bytes = rows * hidden * 2;
+      const MetalBuffer apart = scratch(backend, bytes), fused = scratch(backend, bytes);
+      CommandGraph graph;
+      linear.add(graph, {.input = low, .output = gate}, up, plan);
+      ops::HyperConnection::addMix(graph, normalized, gate, apart, shape, rows);
+      if (!linear.tryAddHyperMix(graph, up, plan, low, normalized, fused, shape, ops::LinearInput::Plain) ||
+          graph.dispatches().size() != 3)
+        throw std::runtime_error("expected the matrix up and plain mix in one dispatch");
+      run(backend, graph);
+      check(sameValues(exact, apart, fused, bytes), "matrix hyper mix matches separate up and mix, hidden " +
+                std::to_string(hidden) + ", rows " + std::to_string(rows));
+    }
+  }
+}
+
 // A looped Qwen4's entry and mixer (kernels/shared/loop_adapter.metal)
 // against an fp64 reference of the release's open-channel recurrence
 // (model/Qwen4Loop.hpp), on rows of random streams with one of tiny values,
@@ -638,7 +677,10 @@ void hyperMixUpTest(MetalBackend &backend, bool exact) {
   bool ok = true;
   uint32_t runs = 0, prefillRuns = 0;
   for (const model::Qwen4ExpLayout &layout : {model::Qwen4ExpLayout{}, model::kQwen4_35BLayout})
-    for (const uint32_t format : {uint32_t{GGUF_FMT_Q80}, uint32_t{GGUF_FMT_AF4G64}, uint32_t{GGUF_FMT_BF1664}}) {
+    for (const uint32_t format :
+         {uint32_t{GGUF_FMT_Q80}, uint32_t{GGUF_FMT_AF4G64}, uint32_t{GGUF_FMT_BF1664},
+          layout.hyperRank % 256 == 0 ? uint32_t{GGUF_FMT_NVFP4} : uint32_t{GGUF_FMT_NVFP464},
+          layout.hyperRank % 256 == 0 ? uint32_t{GGUF_FMT_IQ4XS} : uint32_t{GGUF_FMT_IQ4NL}}) {
       const uint32_t rank = layout.hyperRank, width = layout.streamWidth(), hidden = layout.hiddenSize;
       const auto f = gguf_reference::Fmt(format);
       const gguf_reference::Packed planes =
@@ -2841,6 +2883,7 @@ int main(int argc, const char *argv[]) {
           hyperCombineNormTest(backend, true, hidden);
         }
         hyperLowTest(backend, true);
+        hyperMatrixMixTest(backend, true);
         hyperMixUpTest(backend, true);
         moeCombineVecTest(backend, true);
       } else {
@@ -2853,6 +2896,7 @@ int main(int argc, const char *argv[]) {
           loopAdapterTest(backend, hidden);
         }
         hyperLowTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
+        hyperMatrixMixTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
         hyperMixUpTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
         moeCombineVecTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
         pleTest(backend);

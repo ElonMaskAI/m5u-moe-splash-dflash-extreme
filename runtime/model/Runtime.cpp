@@ -35,6 +35,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -52,9 +53,14 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 namespace splash::model {
 namespace {
@@ -2353,7 +2359,7 @@ struct Runtime::Impl {
     if (!capturesInDecode())
       return;
     CommandGraph graph;
-    encodeCaptureWindowCopy(graph, stateLane, states.window(stateLane));
+    encodeCaptureWindowCopy(graph, lane, stateLane, states.window(stateLane), 1);
     encodeCapture(graph, lane, stateLane, states.current(stateLane), states.window(stateLane), 1, 0,
                   {1, kDraftRows, ops::verifyLaneCap(kDraftRows, 1)});
     backend.preparePipelines(graph.dispatches());
@@ -3209,15 +3215,17 @@ struct Runtime::Impl {
             .format = ops::GdnStateFormat::BFloat16};
   }
 
-  void encodeCaptureWindowCopy(CommandGraph &graph, uint32_t stateLane, const MetalBuffer &window) const {
+  void encodeCaptureWindowCopy(CommandGraph &graph, uint32_t lane, uint32_t stateLane, const MetalBuffer &window,
+                               uint32_t rows) const {
     const MetalBuffer &source = states.window(stateLane);
-    ops::StateCodec::addCopy(graph, source, window, windowCopyShape(source.sizeBytes()));
+    ops::StateCodec::addCopyIfRetained(graph, source, window, decodeArena->get(lane, DecodeTensor::RetainedRows), rows,
+                                       windowCopyShape(source.sizeBytes()));
   }
 
   // Copies each capturing lane's draft context window on the GPU into its
-  // reserved state's window before encodeDraftStateCommitBatch overwrites the
-  // lane's window with this cycle's retained rows, avoiding a synchronous CPU
-  // memcpy on the decode dispatch path.
+  // reserved state's window when the lane retained enough tokens to reach the
+  // capture boundary, before encodeDraftStateCommitBatch overwrites the lane's
+  // window with this cycle's retained rows.
   void encodeDecodeCaptureWindowCopies(CommandGraph &graph, std::span<Request *const> entries,
                                        std::span<const ModelBatchItem> items,
                                        std::span<const uint32_t> maximumRetained) const {
@@ -3227,7 +3235,7 @@ struct Runtime::Impl {
         if (rows > maximumRetained[lane])
           continue;
         const QwenCachedBuffers &state = static_cast<QwenStateReservation &>(*capture.reservation).buffers();
-        encodeCaptureWindowCopy(graph, entries[lane]->stateLane, state.window->buffer());
+        encodeCaptureWindowCopy(graph, lane, entries[lane]->stateLane, state.window->buffer(), rows);
       }
     }
   }
@@ -4688,15 +4696,88 @@ ModelBatchItem warmupItem(uint64_t id, uint64_t position, uint32_t tokens, const
           .windowTables = pages.windows};
 }
 
+// Deterministic coherent token IDs within [0, vocabularySize) for prefill and
+// step-cost calibration: a 64-token English/code discourse with Zipf-weighted
+// high-frequency function words, delimiters and recurring clause motifs so
+// draft lookup/speculation and MoE routers experience natural local locality,
+// staggered per lane and remaining safe for tiny synthetic test vocabularies.
+uint32_t calibrationToken(uint32_t lane, uint32_t position, uint32_t vocabularySize) noexcept {
+  constexpr std::array<uint32_t, 64> kZipfPhrase{
+      791u,  1614u, 1516u, 1347u, 315u,  279u,  1024u, 374u,
+      264u,  892u,  304u,  279u,  2132u, 11u,   323u,  279u,
+      1516u, 2803u, 617u,  943u,  311u,  279u,  4295u, 13u,
+      198u,  755u,  1694u, 320u,  943u,  11u,   2478u, 8u,
+      25u,   198u,  220u,  422u,  279u,  1347u, 374u,  304u,
+      279u,  2132u, 25u,   198u,  220u,  220u,  471u,  279u,
+      1769u, 521u,  279u,  1516u, 198u,  220u,  1769u, 284u,
+      1893u, 320u,  279u,  1024u, 8u,    198u,  471u,  1769u};
+  if (!vocabularySize)
+    return 0u;
+  const uint32_t token = kZipfPhrase[(lane * 11u + position) % kZipfPhrase.size()];
+  return vocabularySize <= kZipfPhrase.size()
+             ? (token + lane + position) % vocabularySize
+             : token % vocabularySize;
+}
+
+// Best-effort cross-process advisory file lock serializing live GPU step-cost
+// calibration (Runtime::warmupDecodeBatch) so co-starting servers on the same
+// Mac (e.g. :8000 and :8100) do not inflate each other's measured StepCosts
+// tables by 134%-384%. Degrades silently without blocking if /tmp is
+// unavailable or if another holder fails to release within kMaxWait.
+class GpuCalibrationLock final {
+public:
+  GpuCalibrationLock() noexcept {
+    static constexpr const char *kLockPath = "/tmp/splash-gpu-calibration.lock";
+    fd_ = ::open(kLockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0666);
+    if (fd_ < 0 && errno == EACCES)
+      fd_ = ::open(kLockPath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd_ < 0)
+      return;
+    constexpr auto kMaxWait = std::chrono::seconds(30);
+    const auto deadline = AwakeClock::now() + kMaxWait;
+    for (;;) {
+      if (::flock(fd_, LOCK_EX | LOCK_NB) == 0) {
+        locked_ = true;
+        return;
+      }
+      if (errno != EWOULDBLOCK && errno != EINTR)
+        break;
+      if (AwakeClock::now() >= deadline)
+        break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    ::close(fd_);
+    fd_ = -1;
+  }
+
+  ~GpuCalibrationLock() noexcept {
+    if (fd_ >= 0) {
+      if (locked_)
+        (void)::flock(fd_, LOCK_UN);
+      ::close(fd_);
+    }
+  }
+
+  GpuCalibrationLock(const GpuCalibrationLock &) = delete;
+  GpuCalibrationLock &operator=(const GpuCalibrationLock &) = delete;
+
+private:
+  int fd_ = -1;
+  bool locked_ = false;
+};
+
 } // namespace
 
 void Runtime::prepareWarmupDecode(uint64_t requestId, uint32_t anchor) {
   // Teacher-force a valid input so EOS selected by synthetic prefill cannot
   // prevent the warmup from exercising the real draft/verify/commit graph.
-  while (anchor < impl_->geometry.target.vocabularySize &&
-         isStopToken(impl_->geometry, anchor))
-    ++anchor;
-  if (anchor >= impl_->geometry.target.vocabularySize)
+  const uint32_t vocab = impl_->geometry.target.vocabularySize;
+  if (!vocab)
+    throw std::logic_error("decode warmup has no non-terminal input token");
+  anchor %= vocab;
+  for (uint32_t tried = 0; tried < vocab && isStopToken(impl_->geometry, anchor); ++tried)
+    anchor = (anchor + 1) % vocab;
+  if (isStopToken(impl_->geometry, anchor))
     throw std::logic_error("decode warmup has no non-terminal input token");
   auto &entry = impl_->request(requestId);
   entry.pendingToken = anchor;
@@ -4725,7 +4806,10 @@ WarmupStepResult Runtime::warmupPrefill(uint32_t rows) {
   constexpr uint64_t id = std::numeric_limits<uint64_t>::max() - 100;
   double wallSeconds = 0.0;
   std::vector<WarmupLaneResult> lanes;
-  std::vector<uint32_t> warmupPrompt(rows, 0);
+  const uint32_t vocab = impl_->geometry.target.vocabularySize;
+  std::vector<uint32_t> warmupPrompt(rows);
+  for (uint32_t i = 0; i < rows; ++i)
+    warmupPrompt[i] = calibrationToken(0, i, vocab);
   ModelRequest request;
   request.id = id;
   request.prompt = warmupPrompt;
@@ -4805,6 +4889,7 @@ void Runtime::measureDecodeSteps(uint32_t width) {
   const std::vector<ops::StepRows> steps = impl_->stepCosts->steps(width);
   const auto answer = static_cast<uint32_t>(steps.size()) * ExecutionLimits::targetVerifyRows;
   const uint32_t lanePages = StepCosts::lanePages(steps.size());
+  const uint32_t vocab = impl_->geometry.target.vocabularySize;
   const auto stateLane = [&](uint32_t lane) { return impl_->geometry.target.lanes - 1 - lane; };
   const std::optional<Impl::ForcedStep> forced = impl_->forcedStep;
   std::array<WarmupPages, ExecutionLimits::maximumBatchWidth> pages;
@@ -4822,7 +4907,8 @@ void Runtime::measureDecodeSteps(uint32_t width) {
     for (size_t pass = 0; pass < replays.size(); ++pass) {
       std::array<uint64_t, ExecutionLimits::maximumBatchWidth> positions{};
       for (uint32_t lane = 0; lane < width; ++lane) {
-        const std::array<uint32_t, 1> prompt{lane};
+        const uint32_t token = vocab ? lane % vocab : 0u;
+        const std::array<uint32_t, 1> prompt{token};
         ModelRequest request{.id = firstId + lane, .prompt = prompt, .maxNewTokens = answer};
         request.flags = RequestIgnoreEndOfSequence;
         beginColdRequest(request, stateLane(lane));
@@ -4831,7 +4917,7 @@ void Runtime::measureDecodeSteps(uint32_t width) {
         ModelBatchItem item = warmupItem(request.id, 0, 1, pages[lane]);
         item.inputTokens = prompt;
         requireLanesSucceeded(prefill(prefillPlan, std::span<const ModelBatchItem>(&item, 1)));
-        prepareWarmupDecode(request.id, lane);
+        prepareWarmupDecode(request.id, token);
         positions[lane] = 1;
       }
       for (size_t index = 0; index < steps.size(); ++index) {
@@ -4884,22 +4970,22 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
   const bool first = !std::exchange(impl_->warmedUp, true);
   const bool checking = first && impl_->stepCosts && impl_->stepCosts->measured(width);
   const uint32_t lanePages = checking ? StepCosts::lanePages(StepCosts::kReplays) : 1;
+  const uint32_t vocab = impl_->geometry.target.vocabularySize;
   double wallSeconds = 0.0;
   std::vector<WarmupLaneResult> lanes;
   std::array<WarmupPages, ExecutionLimits::maximumBatchWidth> pages;
   bool stale = false;
   try {
     for (uint32_t lane = 0; lane < width; ++lane) {
-      std::vector<uint32_t> warmupPrompt{lane};
+      std::vector<uint32_t> warmupPrompt{vocab ? lane % vocab : 0u};
       ModelRequest request;
       request.id = firstId + lane;
       request.prompt = warmupPrompt;
-      // The warmup's cycle and the check's replays, each at most a verify
-      // block and its anchor.
       request.maxNewTokens = checking ? (2 + StepCosts::kReplays) * ExecutionLimits::targetVerifyRows : 16;
       if (checking) request.flags = RequestIgnoreEndOfSequence;
       beginColdRequest(request, stateLane(lane));
-      for (uint32_t page = 0; page < lanePages; ++page) pages[lane].add(5 + lane * lanePages + page, impl_->kvPages.layout().blockPages());
+      for (uint32_t page = 0; page < lanePages; ++page)
+        pages[lane].add(5 + lane * lanePages + page, impl_->kvPages.layout().blockPages());
       requireRunwayPages(impl_->kvPages, pages[lane], impl_->geometry.target.lanes);
       BatchPlan prefillPlan{.kind = WorkKind::Prefill,
                             .items = {{request.id, 1}},
@@ -4977,11 +5063,13 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
       impl_->prepareDecodeSteps(std::span(entries).first(width), after, false);
     }
     if (checking) {
+      GpuCalibrationLock calibrationLock;
       const ops::StepRows step = impl_->stepCosts->steps(width).back();
       impl_->forcedStep = Impl::ForcedStep{step.rows, step.laneCap};
       std::vector<double> replays;
       for (uint32_t replay = 0; replay < StepCosts::kReplays; ++replay) {
-        for (uint32_t lane = 0; lane < width; ++lane) items[lane] = warmupItem(firstId + lane, positions[lane], 0, pages[lane]);
+        for (uint32_t lane = 0; lane < width; ++lane)
+          items[lane] = warmupItem(firstId + lane, positions[lane], 0, pages[lane]);
         const auto started = AwakeClock::now();
         const std::vector<ModelStepResult> checked = decode(plan, items);
         replays.push_back(std::chrono::duration<double, std::milli>(AwakeClock::now() - started).count());
@@ -5006,7 +5094,8 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
     for (uint32_t lane = 0; lane < width; ++lane) end(firstId + lane);
   } catch (...) {
     for (uint32_t lane = 0; lane < width; ++lane)
-      end(firstId + lane);
+      if (impl_->requests.contains(firstId + lane))
+        end(firstId + lane);
     throw;
   }
   if (stale)
@@ -5023,6 +5112,7 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
       impl_->rememberStepCosts(lanes, impl_->stepCosts->text(lanes));
   };
   if (impl_->stepCosts && !impl_->stepCosts->measured(width)) {
+    GpuCalibrationLock calibrationLock;
     if (!std::exchange(impl_->measuredSteps, true)) {
       impl_->stepCosts->forget();
       for (uint32_t lanes = 1; lanes <= ExecutionLimits::maximumBatchWidth && impl_->forgetStepCosts; ++lanes)

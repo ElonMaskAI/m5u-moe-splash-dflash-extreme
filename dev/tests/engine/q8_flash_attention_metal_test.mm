@@ -80,8 +80,7 @@ const std::vector<Shape> kShapes = [] {
   std::vector<Shape> shapes;
   for (const splash::test::AttentionGeometry &geometry : splash::test::familyAttentionGeometries()) {
     shapes.push_back({geometry.kvHeads, geometry.queryHeads / geometry.kvHeads, geometry.reads});
-    if (geometry.reads == splash::kv::Reads::EveryPage)
-      shapes.push_back({geometry.kvHeads, geometry.queryHeads / geometry.kvHeads, geometry.reads, true});
+    shapes.push_back({geometry.kvHeads, geometry.queryHeads / geometry.kvHeads, geometry.reads, true});
   }
   return shapes;
 }();
@@ -135,11 +134,11 @@ void testContract() {
               zeroFallback.sparseSplitBlocks() == SPLASH_SPARSE_SPLIT_BLOCKS,
           "zero sparse split parameters did not fall back to ABI defaults");
   const auto highCoreTile1 = sparsePlan(4096, 8, 64, 24, 512);
-  require(highCoreTile1.sparseMinSplits() == 64 && highCoreTile1.sparseSplitBlocks() == 24 &&
+  require(highCoreTile1.sparseMinSplits() == 32 && highCoreTile1.sparseSplitBlocks() == 24 &&
               highCoreTile1.sequences()[0].splits == 32,
           "sparse tile=1 plan did not apply high-core sparse split parameters");
   const auto highCoreTile2 = sparsePlan(4096, 16, 64, 24, 512);
-  require(highCoreTile2.sparseMinSplits() == 64 && highCoreTile2.sparseSplitBlocks() == 24 &&
+  require(highCoreTile2.sparseMinSplits() == 32 && highCoreTile2.sparseSplitBlocks() == 24 &&
               highCoreTile2.sequences()[0].splits == 32,
           "sparse tile=2 verify plan did not preserve B1 Ultra split cap");
   const auto prefillChunk = sparsePlan(4096, 24, 64, 24, 512);

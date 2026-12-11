@@ -18,11 +18,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <dispatch/dispatch.h>
+#include <exception>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <span>
 #include <string>
@@ -373,33 +377,79 @@ std::vector<uint32_t> checkedRows(uint32_t position, uint32_t rows) {
   return checked;
 }
 
+// Precomputed reference outputs across (lane, checkedRow, head), reusable across
+// split-count sweeps where the underlying inputs and staged rows are unchanged.
+struct ExpectedOutputs final {
+  struct Entry final {
+    uint32_t lane = 0;
+    uint32_t row = 0;
+    uint32_t head = 0;
+    Reference expected{};
+  };
+  std::vector<Entry> entries;
+};
+
+ExpectedOutputs computeExpectedOutputs(const Case &data, uint32_t firstRow, uint32_t rowCount) {
+  std::vector<StoredKv> laneKvs(data.lanes);
+  struct Task final {
+    uint32_t lane = 0;
+    uint32_t row = 0;
+    uint32_t head = 0;
+  };
+  std::vector<Task> tasks;
+  for (uint32_t lane = 0; lane < data.lanes; ++lane) {
+    const uint32_t position = data.histories[lane] + firstRow;
+    laneKvs[lane] = stored(data, lane, windowStart(data.variant, position), position + rowCount);
+    for (const uint32_t row : checkedRows(position, rowCount))
+      for (uint32_t head = 0; head < kQueryHeads; ++head)
+        tasks.push_back({lane, row, head});
+  }
+  ExpectedOutputs out;
+  out.entries.resize(tasks.size());
+  struct ParallelContext final {
+    const Case *data = nullptr;
+    const StoredKv *laneKvs = nullptr;
+    const Task *tasks = nullptr;
+    ExpectedOutputs::Entry *entries = nullptr;
+    uint32_t firstRow = 0;
+  } ctx{&data, laneKvs.data(), tasks.data(), out.entries.data(), firstRow};
+  const ParallelContext *st = &ctx;
+
+  dispatch_apply(tasks.size(), DISPATCH_APPLY_AUTO, ^(size_t idx) {
+    const Task t = st->tasks[idx];
+    st->entries[idx] = {t.lane, t.row, t.head,
+                        reference(*st->data, st->laneKvs[t.lane], t.lane, st->firstRow + t.row, t.head)};
+  });
+  return out;
+}
+
+double verifyExpectedOutputs(const ExpectedOutputs &expectedOutputs, const Staging &staging, const std::string &what) {
+  double largest = 0;
+  const auto *outPtr = contents<uint16_t>(staging.output);
+  for (const auto &entry : expectedOutputs.entries) {
+    for (uint32_t dimension = 0; dimension < kHeadDimension; ++dimension) {
+      const double actual = bf16ToFloat(outPtr[staging.outputIndex(entry.lane, entry.head, entry.row, dimension)]);
+      const double bound =
+          entry.expected.mass[dimension] / 256 + ulpBf16(float(entry.expected.output[dimension]));
+      const double error = std::fabs(actual - entry.expected.output[dimension]);
+      if (!(std::isfinite(actual) && error <= bound))
+        throw std::runtime_error(what + ": lane " + std::to_string(entry.lane) + " row " +
+                                 std::to_string(staging.first + entry.row) + " head " + std::to_string(entry.head) +
+                                 " dimension " + std::to_string(dimension) + " is " + std::to_string(actual) +
+                                 ", the reference " + std::to_string(entry.expected.output[dimension]) + " (bound " +
+                                 std::to_string(bound) + ")");
+      largest = std::max(largest, error / bound);
+    }
+  }
+  return largest;
+}
+
 // Each checked output against the reference: within the bf16 rounding of
 // the probabilities (2^-9 of the mass, twice over) and of the output.
 // Returns the largest error in units of that bound.
 double checkOutput(const Case &data, const Staging &staging, const std::string &what) {
-  double largest = 0;
-  for (uint32_t lane = 0; lane < data.lanes; ++lane) {
-    const uint32_t position = data.histories[lane] + staging.first;
-    const StoredKv kv = stored(data, lane, windowStart(data.variant, position), position + staging.rows);
-    for (const uint32_t row : checkedRows(position, staging.rows))
-      for (uint32_t head = 0; head < kQueryHeads; ++head) {
-        const Reference expected = reference(data, kv, lane, staging.first + row, head);
-        for (uint32_t dimension = 0; dimension < kHeadDimension; ++dimension) {
-          const double actual =
-              bf16ToFloat(contents<uint16_t>(staging.output)[staging.outputIndex(lane, head, row, dimension)]);
-          const double bound = expected.mass[dimension] / 256 + ulpBf16(float(expected.output[dimension]));
-          const double error = std::fabs(actual - expected.output[dimension]);
-          if (!(std::isfinite(actual) && error <= bound))
-            throw std::runtime_error(what + ": lane " + std::to_string(lane) + " row " +
-                                     std::to_string(staging.first + row) + " head " + std::to_string(head) +
-                                     " dimension " + std::to_string(dimension) + " is " + std::to_string(actual) +
-                                     ", the reference " + std::to_string(expected.output[dimension]) + " (bound " +
-                                     std::to_string(bound) + ")");
-          largest = std::max(largest, error / bound);
-        }
-      }
-  }
-  return largest;
+  const ExpectedOutputs expectedOutputs = computeExpectedOutputs(data, staging.first, staging.rows);
+  return verifyExpectedOutputs(expectedOutputs, staging, what);
 }
 
 // The store wrote each staged row to its page: BF16 bit for bit, INT8 within
@@ -630,27 +680,53 @@ Reference treeReference(const Case &data, const StoredKv &kv, uint32_t lane, con
 // units of that bound.
 double checkTreeRows(const Case &data, const Staging &staging, std::span<const Tree> trees,
                      std::span<const SplashLaneRows> blocks, const std::string &what) {
-  double largest = 0;
+  std::vector<StoredKv> laneKvs(data.lanes);
+  struct Task final {
+    uint32_t lane = 0;
+    uint32_t row = 0;
+    uint32_t head = 0;
+  };
+  std::vector<Task> tasks;
   for (uint32_t lane = 0; lane < data.lanes; ++lane) {
     const uint32_t history = data.histories[lane];
-    const StoredKv kv = stored(data, lane, windowStart(data.variant, history), history + blocks[lane].rows);
+    laneKvs[lane] = stored(data, lane, windowStart(data.variant, history), history + blocks[lane].rows);
     for (uint32_t row = 0; row < blocks[lane].rows; ++row)
-      for (uint32_t head = 0; head < kQueryHeads; ++head) {
-        const Reference expected = treeReference(data, kv, lane, trees[lane], row, head);
-        for (uint32_t dimension = 0; dimension < kHeadDimension; ++dimension) {
-          const double actual = bf16ToFloat(
-              contents<uint16_t>(staging.output)[staging.outputIndex(0, head, blocks[lane].first + row, dimension)]);
-          const double bound = expected.mass[dimension] / 256 + ulpBf16(float(expected.output[dimension]));
-          const double error = std::fabs(actual - expected.output[dimension]);
-          if (!(std::isfinite(actual) && error <= bound))
-            throw std::runtime_error(what + ": lane " + std::to_string(lane) + " tree row " + std::to_string(row) +
-                                     " head " + std::to_string(head) + " dimension " + std::to_string(dimension) +
-                                     " is " + std::to_string(actual) + ", the reference " +
-                                     std::to_string(expected.output[dimension]) + " (bound " +
-                                     std::to_string(bound) + ")");
-          largest = std::max(largest, error / bound);
-        }
-      }
+      for (uint32_t head = 0; head < kQueryHeads; ++head)
+        tasks.push_back({lane, row, head});
+  }
+  std::vector<Reference> refs(tasks.size());
+  struct ParallelContext final {
+    const Case *data = nullptr;
+    const StoredKv *laneKvs = nullptr;
+    const Tree *trees = nullptr;
+    const Task *tasks = nullptr;
+    Reference *refs = nullptr;
+  } ctx{&data, laneKvs.data(), trees.data(), tasks.data(), refs.data()};
+  const ParallelContext *st = &ctx;
+
+  dispatch_apply(tasks.size(), DISPATCH_APPLY_AUTO, ^(size_t idx) {
+    const Task t = st->tasks[idx];
+    st->refs[idx] = treeReference(*st->data, st->laneKvs[t.lane], t.lane, st->trees[t.lane], t.row, t.head);
+  });
+
+  double largest = 0;
+  const auto *outPtr = contents<uint16_t>(staging.output);
+  for (size_t idx = 0; idx < tasks.size(); ++idx) {
+    const Task t = tasks[idx];
+    const Reference &expected = refs[idx];
+    for (uint32_t dimension = 0; dimension < kHeadDimension; ++dimension) {
+      const double actual =
+          bf16ToFloat(outPtr[staging.outputIndex(0, t.head, blocks[t.lane].first + t.row, dimension)]);
+      const double bound = expected.mass[dimension] / 256 + ulpBf16(float(expected.output[dimension]));
+      const double error = std::fabs(actual - expected.output[dimension]);
+      if (!(std::isfinite(actual) && error <= bound))
+        throw std::runtime_error(what + ": lane " + std::to_string(t.lane) + " tree row " + std::to_string(t.row) +
+                                 " head " + std::to_string(t.head) + " dimension " + std::to_string(dimension) +
+                                 " is " + std::to_string(actual) + ", the reference " +
+                                 std::to_string(expected.output[dimension]) + " (bound " +
+                                 std::to_string(bound) + ")");
+      largest = std::max(largest, error / bound);
+    }
   }
   return largest;
 }
@@ -753,6 +829,7 @@ void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8
     const Staging staging = stage(backend, data, 0, kLaneRows, kPageTokens);
     const ops::AttentionPlan plan = planOf(data, staging);
     run(backend, data, staging, plan);
+    const ExpectedOutputs expectedOutputs = computeExpectedOutputs(data, staging.first, staging.rows);
     // The workspace production allocates for the lanes, which holds every
     // split count's slots, poisoned again before each.
     const ops::AttentionWorkspace workspace =
@@ -791,7 +868,8 @@ void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8
                  data.sinks},
                 params, {kKvHeads, kLaneRows * kGroup, data.lanes}, {kHeadDimension, 1, 1});
       static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-      checkOutput(data, staging, describe(data, "lanes") + " of " + std::to_string(splits) + " splits");
+      verifyExpectedOutputs(expectedOutputs, staging,
+                            describe(data, "lanes") + " of " + std::to_string(splits) + " splits");
     }
   };
   constexpr std::array<uint32_t, 9> laneCounts{1, 2, 3, 7, 17, 18, 19, 32, 128};

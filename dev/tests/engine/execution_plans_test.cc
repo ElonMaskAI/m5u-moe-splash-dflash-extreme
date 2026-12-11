@@ -154,7 +154,7 @@ void baselinePlans() {
       // per expert, as the routed shape's 32 rows do and the tiny shapes' 8 do
       // not.
       for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
-        const auto selected = plans.moe(shape, kRouterFormat, lanes * 8, StepKind::Decode);
+        const auto selected = plans.moe(shape, kRouterFormat, lanes * 8, StepKind::Decode, lanes);
         const bool verifyBlock = lanes == 2 && family != 9;
         require(selected.tileRows() == (verifyBlock                                        ? 16U
                                         : lanes * 8 * shape.expertsPerToken > shape.experts ? 32U
@@ -282,7 +282,7 @@ void ggufMoePlans() {
     capabilities.gpuCoreCount = reportedCores;
     ExecutionPlans plans(capabilities, Int8Activations::On);
     for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
-      const MoePlan plan = plans.moe(shape, kRouterFormat, lanes * 8, StepKind::Decode);
+      const MoePlan plan = plans.moe(shape, kRouterFormat, lanes * 8, StepKind::Decode, lanes);
       const bool verifyBlock = lanes == 2 && family != 9;
       require(plan.tileRows() == (verifyBlock ? 16U : 8U) && plan.narrow() == (lanes == 1 || verifyBlock) &&
                   plan.configuration().ggufRouterTile == FloatTile::Simdgroup,
@@ -352,7 +352,7 @@ void ggufMoePlans() {
                   " cores, at " + std::to_string(rows) + " rows runs 64-row tiles");
     for (const MoeShape &block : {shape, eightOf128}) {
       for (uint32_t lanes = 1; lanes <= 4; ++lanes)
-        require(plans.moe(block, kRouterFormat, lanes * 16, StepKind::Decode).tileRows() <= 32,
+        require(plans.moe(block, kRouterFormat, lanes * 16, StepKind::Decode, lanes).tileRows() <= 32,
                 "a GGUF MoE decode plan runs 64-row tiles");
       const MoePlan widest = plans.moe(block, kRouterFormat, 2048, StepKind::Prefill);
       covers(plans.moeWorkspace(block, kRouterFormat, 2048, StepKind::Prefill), widest.workspace(), 1,
@@ -404,8 +404,8 @@ void unknownCoreCount() {
                   "an unknown core count planned a decode projection for other than the assumed cores");
         }
     for (uint32_t lanes = 1; lanes <= 4; ++lanes)
-      require(unknown.moe(routedShape, kRouterFormat, lanes * 8, StepKind::Decode).configuration() ==
-                  planned.moe(routedShape, kRouterFormat, lanes * 8, StepKind::Decode).configuration(),
+      require(unknown.moe(routedShape, kRouterFormat, lanes * 8, StepKind::Decode, lanes).configuration() ==
+                  planned.moe(routedShape, kRouterFormat, lanes * 8, StepKind::Decode, lanes).configuration(),
               "an unknown core count planned a MoE decode step for other than the assumed cores");
   }
 }
@@ -527,19 +527,22 @@ void invalidLookupsAndContextEdges() {
 
 // A draft's gate and up, af4g64 planes (DraftCheckpoint), run as one pair
 // over its block's rows, 8 a lane, on the tile their format takes, which the
-// shape gateUpWorkspace sizes by does not name. Where the pair runs two
-// passes, its gate pass writes the rows its tile stores: 16 at one lane's 8 on
-// the matrix tile's 16-row fragment, which Inkling-2-Mini's draft takes on an
-// M5 of 10 GPU cores (on the staged tile's 16-row lane a start at one lane
-// threw "projection gate scratch buffer holds 114688 bytes, needs 221184").
+// shape gateUpWorkspace sizes by does not name. On the matrix tile, a
+// one-format pair of up to kMaximumMatrixPairRows (16) rows runs in one pass
+// (gguf_matrix_gate_up_m16, zero gate scratch); where a pair runs two passes
+// (past 16 rows, or heterogeneous gate/up formats), its gate pass writes the
+// rows its tile stores: 16 at one lane's 8 on the matrix tile's 16-row
+// fragment, which gateUpWorkspace bounds (on the staged tile's 16-row lane a
+// start at one lane threw "projection gate scratch buffer holds 114688 bytes,
+// needs 221184").
 void draftGateUpScratch() {
   // Inkling-2-Mini's, Qwen3.6-35B-A3B's and Flint's, Qwen3.8-27B's,
   // Qwen3.8-Flash-Next's and Ornith's.
   constexpr std::array pairs{LinearMatrix{6912, 2304}, LinearMatrix{6144, 2048}, LinearMatrix{17408, 5120},
                              LinearMatrix{7680, 2560}, LinearMatrix{9216, 3072}};
-  const auto planes = [](LinearMatrix matrix) {
+  const auto planes = [](LinearMatrix matrix, uint32_t format = GGUF_FMT_AF4G64) {
     return Projection(matrix.outputSize, matrix.inputSize,
-                      BlockWeights{{QuantizedSegment::planes(GGUF_FMT_AF4G64, matrix.outputSize, matrix.inputSize, {},
+                      BlockWeights{{QuantizedSegment::planes(format, matrix.outputSize, matrix.inputSize, {},
                                                              {}, {})}});
   };
   bool tallerTile = false;
@@ -549,7 +552,7 @@ void draftGateUpScratch() {
       value.gpuCoreCount = cores;
       const ExecutionPlans plans(value, Int8Activations::On);
       for (const auto matrix : pairs) {
-        const Projection up = planes(matrix);
+        const Projection up = planes(matrix), mixedGate = planes(matrix, GGUF_FMT_Q4K);
         for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
           const uint64_t bound = plans.gateUpWorkspace(gateUp(matrix), lanes * SPLASH_DRAFT_QUERY_ROWS);
           const uint32_t maxRows = lanes * SPLASH_DRAFT_QUERY_ROWS;
@@ -563,12 +566,14 @@ void draftGateUpScratch() {
                   "the gate/up workspace is not the staged tile's rows of a draft's lanes");
           for (uint32_t step = 1; step <= lanes; ++step) {
             const uint32_t rows = step * SPLASH_DRAFT_QUERY_ROWS;
-            const LinearPlan pair = rows <= kMaximumDecodeTileRows
-                                        ? plans.draftLinear().plan(up, rows, LinearEpilogue::GateUp, &up)
-                                        : plans.draftLinear().plan(up, rows, LinearEpilogue::UpWithGate);
-            require(bound >= pair.gateScratchBytes(),
-                    "the gate/up workspace is below a draft's pair on its formats' tile");
-            tallerTile |= pair.gateScratchBytes() && pair.storageRows() > rows;
+            for (const Projection *gate : {&up, &mixedGate}) {
+              const LinearPlan pair = rows <= kMaximumDecodeTileRows
+                                          ? plans.draftLinear().plan(up, rows, LinearEpilogue::GateUp, gate)
+                                          : plans.draftLinear().plan(up, rows, LinearEpilogue::UpWithGate);
+              require(bound >= pair.gateScratchBytes(),
+                      "the gate/up workspace is below a draft's pair on its formats' tile");
+              tallerTile |= pair.gateScratchBytes() && pair.storageRows() > rows;
+            }
           }
         }
       }
@@ -577,12 +582,19 @@ void draftGateUpScratch() {
   DeviceCapabilities m5 = device(10);
   m5.gpuCoreCount = 10;
   const ExecutionPlans plans(m5, Int8Activations::On);
-  const Projection up = planes(pairs[0]);
+  const Projection up = planes(pairs[0]), mixedGate = planes(pairs[0], GGUF_FMT_Q4K);
   const LinearPlan pair = plans.draftLinear().plan(up, SPLASH_DRAFT_QUERY_ROWS, LinearEpilogue::GateUp, &up);
+  const LinearPlan twoPass = plans.draftLinear().plan(up, SPLASH_DRAFT_QUERY_ROWS, LinearEpilogue::GateUp, &mixedGate);
+  const LinearPlan threeLane = plans.draftLinear().plan(up, 3 * SPLASH_DRAFT_QUERY_ROWS, LinearEpilogue::GateUp, &up);
   require(pair.configuration().tile == LinearTile::GgufMatrix && pair.storageRows() == 16 &&
-              !pair.configuration().oneGateUpPass && pair.gateScratchBytes() == 221184 &&
-              plans.gateUpWorkspace(gateUp(pairs[0]), SPLASH_DRAFT_QUERY_ROWS) == 221184,
-          "Inkling-2-Mini's draft at one lane on an M5 of 10 cores left its gate scratch's 16 rows");
+              pair.configuration().oneGateUpPass && pair.gateScratchBytes() == 0 &&
+              twoPass.configuration().tile == LinearTile::GgufMatrix && twoPass.storageRows() == 16 &&
+              !twoPass.configuration().oneGateUpPass && twoPass.gateScratchBytes() == 221184 &&
+              threeLane.configuration().tile == LinearTile::GgufMatrix && threeLane.storageRows() == 32 &&
+              !threeLane.configuration().oneGateUpPass && threeLane.gateScratchBytes() == 442368 &&
+              plans.gateUpWorkspace(gateUp(pairs[0]), SPLASH_DRAFT_QUERY_ROWS) == 221184 &&
+              plans.gateUpWorkspace(gateUp(pairs[0]), 3 * SPLASH_DRAFT_QUERY_ROWS) == 442368,
+          "Inkling-2-Mini's draft on an M5 of 10 cores left its one-pass / two-pass gate scratch contract");
 }
 
 // The start's precision line (activationsDescription) names, of each family
@@ -644,7 +656,7 @@ void precisionLineNamesWhatThePlansSelect() {
           std::cerr << where << facts.name << " pages: " << error.what() << '\n';
           continue;
         }
-        require(!queries || (family >= 10 && format == kv::Format::Int8 && model.kvLayout().reads != kv::Reads::SelectedBlocks),
+        require(!queries || (family >= 10 && format == kv::Format::Int8),
                 where + "a plan scored INT8 queries where none may");
         const std::string before = plans.activationsDescription(layout, model.attentionQueryHeads, context, paged, relative);
         require(!names(before, "prefill chunks") && !names(before, "PQ2_0") &&

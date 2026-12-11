@@ -7,6 +7,7 @@
 #include "metal/abi/Gguf.h"
 #include "metal/abi/HyperConnection.h"
 #include "ops/BufferExtent.hpp"
+#include "ops/HyperConnection.hpp"
 #include "ops/KernelSelection.hpp"
 
 #include <algorithm>
@@ -76,6 +77,20 @@ const metal::MetalBuffer &epilogueInput(const LinearBuffers &b, LinearEpilogue e
   return epilogue == LinearEpilogue::None || epilogue == LinearEpilogue::HyperLow ? b.output : b.gateScratch;
 }
 
+// A fused projection's segments in dispatch order, inline for up to three
+// segments (kFusedSegments, the most one fused dispatch runs), so ordering
+// those allocates nothing.
+using SegmentOrder = metal::InlineVector<const QuantizedSegment *, kFusedSegments>;
+
+// Dispatch bindings are metal::BufferLists, inline up to
+// kInlineBufferBindings, so building them allocates nothing. The widest is the
+// register tile's fused dispatch: the table and its sums, three planes a
+// segment slot, then the output, partials and counters.
+static_assert(2 + 3 * kFusedSegments + 3 <= metal::kInlineBufferBindings,
+              "a fused GGUF dispatch's bindings stay inline");
+static_assert(1 + 2 * GGUF_FLOAT_PROJECTIONS <= metal::kInlineBufferBindings,
+              "a float projection dispatch's bindings stay inline");
+
 // The segment slots of a fused dispatch's parameters (GgufDecodeFusedParams,
 // GgufColumnFusedParams), which run every segment of a fused projection
 // (qkv|z|ab, q|k|v) in one dispatch, over `order`, the segments in dispatch
@@ -83,7 +98,7 @@ const metal::MetalBuffer &epilogueInput(const LinearBuffers &b, LinearEpilogue e
 // columns and bind its planes again.
 template <class Params>
 Params fusedSegments(Params params, const LinearPlan &plan, std::span<const QuantizedSegment *const> order,
-                     std::vector<metal::MetalBuffer> &bindings) {
+                     metal::BufferList &bindings) {
   if (order.size() > kFusedSegments || plan.workload().epilogue != LinearEpilogue::None)
     throw std::invalid_argument("a fused block projection takes at most three segments and no epilogue");
   for (size_t i = 0; i < kFusedSegments; ++i) {
@@ -99,7 +114,7 @@ Params fusedSegments(Params params, const LinearPlan &plan, std::span<const Quan
 }
 // A fused decode dispatch's parameters on the staged or register tile.
 GgufDecodeFusedParams decodeFusedSegments(const LinearPlan &plan, std::span<const QuantizedSegment *const> order,
-                                          std::vector<metal::MetalBuffer> &bindings) {
+                                          metal::BufferList &bindings) {
   const LinearWorkload w = plan.workload();
   const LinearConfig config = plan.configuration();
   return fusedSegments(GgufDecodeFusedParams{w.matrix.inputSize, config.splits, w.matrix.outputSize,
@@ -122,8 +137,8 @@ void specializeFormats(metal::CommandGraph &graph, std::span<const QuantizedSegm
 
 // A fused projection's segments in tile order: those with the most bytes per
 // tile first, so their threadgroups do not form the tail.
-std::vector<const QuantizedSegment *> heaviestFirst(const std::vector<QuantizedSegment> &segments) {
-  std::vector<const QuantizedSegment *> order;
+SegmentOrder heaviestFirst(const std::vector<QuantizedSegment> &segments) {
+  SegmentOrder order;
   for (const QuantizedSegment &s : segments) order.push_back(&s);
   const auto bitsPerWeight = [](const QuantizedSegment &s) {
     const QuantFormat &f = s.format();
@@ -180,9 +195,12 @@ void LinearPlan::requireConfiguration() const {
        c.splits != 1 || workload_.matrix.outputSize % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS)))
     throw std::invalid_argument(
         "only unsplit column, matrix and prefill block tiles of whole stream tiles run the hyper-connection mix");
-  if (c.oneGateUpPass && ((c.tile != LinearTile::GgufStaged && c.tile != LinearTile::GgufColumn) ||
-                          workload_.rows > kMaximumPairRows || workload_.epilogue != LinearEpilogue::GateUp))
-    throw std::invalid_argument("only a staged or column block gate/up of up to 32 rows runs gate and up in one pass");
+  if (c.oneGateUpPass &&
+      ((c.tile != LinearTile::GgufStaged && c.tile != LinearTile::GgufColumn && c.tile != LinearTile::GgufMatrix) ||
+       workload_.rows > (c.tile == LinearTile::GgufMatrix ? kMaximumMatrixPairRows : kMaximumPairRows) ||
+       workload_.epilogue != LinearEpilogue::GateUp))
+    throw std::invalid_argument(
+        "only a staged, column or matrix block gate/up within its pair row limit runs gate and up in one pass");
   if (c.sixteenRows && (c.tile != LinearTile::GgufStaged || workload_.rows > 8))
     throw std::invalid_argument("only a staged block plan of at most 8 rows runs the 16-row tile");
   if (c.decodeInt8 && (c.tile != LinearTile::GgufStaged || !decodeInt8TakesSplits(k, c.splits)))
@@ -202,11 +220,9 @@ void LinearPlan::requireConfiguration() const {
   if (c.tile == LinearTile::GgufMatrix) {
     // The matrix tile splits K among its simdgroups and, split, its
     // partitions, each simdgroup of a partition at least one group; a gate/up
-    // runs as a gate pass and an up pass.
-    if (workload_.rows > kMaximumStagedRows || !c.validSplits() || k / 32 < c.splits * GGUF_COLUMN_SPLITS ||
-        c.oneGateUpPass)
-      throw std::invalid_argument(
-          "the matrix block tile takes up to two row groups' rows, a group per simdgroup, a gate/up in two passes");
+    // of up to kMaximumMatrixPairRows rows may run in one pass.
+    if (workload_.rows > kMaximumStagedRows || !c.validSplits() || k / 32 < c.splits * GGUF_COLUMN_SPLITS)
+      throw std::invalid_argument("the matrix block tile takes up to two row groups' rows and a group per simdgroup");
     return;
   }
   if (c.tile == LinearTile::GgufRegister) {
@@ -240,12 +256,14 @@ LinearScratchSize LinearPlan::scratchSize() const noexcept {
   // one-pass gate/up's of both tensors, and one counter per column tile.
   // Matrix tile: split, [split][row][column] fp32 partials of its rows and
   // one counter per 32 columns of each row group.
-  if (config_.tile == LinearTile::GgufMatrix)
+  if (config_.tile == LinearTile::GgufMatrix) {
+    const uint64_t columns = config_.oneGateUpPass ? 2 * uint64_t{n} : n;
     return config_.splits > 1
-               ? LinearScratchSize{0, 0, uint64_t{config_.splits} * workload_.rows * n * sizeof(float),
+               ? LinearScratchSize{0, 0, uint64_t{config_.splits} * workload_.rows * columns * sizeof(float),
                                    uint64_t{matrixRowGroups(workload_.rows).groups} * (n / GGUF_COLUMN_COLUMNS) *
                                        sizeof(uint32_t)}
                : LinearScratchSize{};
+  }
   if (config_.tile == LinearTile::GgufColumn) {
     const uint64_t columns = config_.oneGateUpPass ? 2 * uint64_t{n} : n;
     return config_.splits > 1 ? LinearScratchSize{0, 0, uint64_t{config_.splits} * workload_.rows * columns * sizeof(float),
@@ -404,8 +422,8 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
   // A fused projection's segments in one dispatch (gguf_decode_fused_m*),
   // in tile order (heaviestFirst).
   const auto fused = [&] {
-    const std::vector<const QuantizedSegment *> order = heaviestFirst(segments);
-    std::vector<metal::MetalBuffer> bindings{b.input};
+    const SegmentOrder order = heaviestFirst(segments);
+    metal::BufferList bindings{b.input};
     const GgufDecodeFusedParams params = decodeFusedSegments(plan, order, bindings);
     bindings.insert(bindings.end(), {b.output, partials, counters});
     if (config.decodeInt8) {
@@ -467,16 +485,16 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
   const uint32_t rowTiles = plan.storageRows() / GGUF_PREFILL_ROWS;
   if (w.epilogue == LinearEpilogue::None && !p.planeInputs()) {
     const std::vector<QuantizedSegment> &segments = p.blocks().segments;
-    std::vector<uint32_t> formats;
+    metal::InlineVector<uint32_t, kFusedSegments> formats;
     for (const QuantizedSegment &s : segments)
       if (std::find(formats.begin(), formats.end(), s.formatId) == formats.end()) formats.push_back(s.formatId);
     for (const uint32_t format : formats) {
-      std::vector<const QuantizedSegment *> group;
+      SegmentOrder group;
       for (const QuantizedSegment &s : segments)
         if (s.formatId == format) group.push_back(&s);
       if (group.size() > kFusedSegments) throw std::invalid_argument("a block prefill takes at most three segments");
       GgufPrefillSegmentsParams params{k, w.rows, n, {0, 0, 0}, {0, 0, 0}};
-      std::vector<metal::MetalBuffer> bindings{b.input};
+      metal::BufferList bindings{b.input};
       uint32_t columns = 0;
       for (size_t i = 0; i < kFusedSegments; ++i) {
         // Slots past the group's last segment bind its planes, which no tile reads.
@@ -509,7 +527,7 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
     return;
   }
   for (const QuantizedSegment &s : p.blocks().segments) {
-    std::vector<metal::MetalBuffer> bindings{b.input, s.plane0, s.plane1Slot(), s.meta, b.output};
+    metal::BufferList bindings{b.input, s.plane0, s.plane1Slot(), s.meta, b.output};
     if (w.epilogue != LinearEpilogue::None) bindings.push_back(epilogueInput(b, w.epilogue));
     const GgufPrefillParams params{k, w.rows, n, s.columnOffset};
     const metal::DispatchSize groups{rowTiles, s.outputSize / GGUF_TILE_COLUMNS, 1};
@@ -582,9 +600,9 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
   // The fused kernel writes bf16, as the staged tile's: fp32 rows of several
   // tensors run each tensor's own fp32 dispatch.
   if (segments.size() > 1 && plan.destination() == FloatOutput::BFloat16) {
-    std::vector<const QuantizedSegment *> order;
+    SegmentOrder order;
     for (const QuantizedSegment &s : segments) order.push_back(&s);
-    std::vector<metal::MetalBuffer> bindings{b.scratch.input, b.scratch.sums};
+    metal::BufferList bindings{b.scratch.input, b.scratch.sums};
     const GgufDecodeFusedParams params = decodeFusedSegments(plan, order, bindings);
     bindings.insert(bindings.end(), {b.output, partials, counters});
     graph.add("gguf_decode_sg_fused" + suffix, std::move(bindings), params,
@@ -618,7 +636,7 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
   const uint32_t splits = plan.configuration().splits;
   const auto [partials, counters] = splitScratch(b, splits);
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
-  const auto add = [&](std::string name, std::vector<metal::MetalBuffer> bindings, const QuantizedSegment &s) {
+  const auto add = [&](std::string name, metal::BufferList bindings, const QuantizedSegment &s) {
     bindings.insert(bindings.end(), {partials, counters});
     graph.add(std::move(name), std::move(bindings),
               GgufColumnParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.formatId, splits},
@@ -632,14 +650,15 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
     return;
   }
   if (segments.size() > 1 && w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16) {
-    std::vector<metal::MetalBuffer> bindings{b.input};
+    const SegmentOrder order = heaviestFirst(segments);
+    metal::BufferList bindings{b.input};
     const GgufColumnFusedParams params = fusedSegments(
         GgufColumnFusedParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, splits},
-        plan, heaviestFirst(segments), bindings);
+        plan, order, bindings);
     bindings.insert(bindings.end(), {b.output, partials, counters});
     graph.add("gguf_column_fused", std::move(bindings), params, {segmentColumns(p) / GGUF_COLUMN_COLUMNS, splits, 1},
               {GGUF_COLUMN_THREADS, 1, 1});
-    specializeFormats(graph, heaviestFirst(segments));
+    specializeFormats(graph, order);
     return;
   }
   if (w.epilogue == LinearEpilogue::HyperMix) {
@@ -663,8 +682,10 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
 }
 
 // One dispatch per tensor, each threadgroup GGUF_COLUMN_COLUMNS of the
-// tensor's columns over the plan's fragments, a gate/up as a gate pass and an
-// up pass (addDecodeTensor); a fused projection's segments in one dispatch
+// tensor's columns over the plan's fragments, a gate/up of one format and up
+// to kMaximumMatrixPairRows (16) rows in one pass (gguf_matrix_gate_up_m16,
+// onePassTensors) and other gate/up pairs as a gate pass and an up pass
+// (addDecodeTensor); a fused projection's segments in one dispatch
 // (gguf_matrix_fused_m<rows>), in tile order (heaviestFirst), as the column
 // tile runs them.
 void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, const Projection &p,
@@ -682,7 +703,7 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
                           const metal::MetalBuffer &aux) {
-    std::vector<metal::MetalBuffer> bindings{b.input, s.plane0, s.plane1Slot(), s.meta, output};
+    metal::BufferList bindings{b.input, s.plane0, s.plane1Slot(), s.meta, output};
     if (epilogue != 'a' && epilogue != 'l') bindings.push_back(aux);
     bindings.insert(bindings.end(), {partials, counters});
     graph.add((epilogue == 'a' ? kernelInstance("gguf_matrix_a", plan.destination())
@@ -693,6 +714,16 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
               {s.outputSize / GGUF_COLUMN_COLUMNS, splits, groups.groups}, {GGUF_COLUMN_THREADS, 1, 1});
     specializeFormats(graph, std::array{&s});
   };
+  if (plan.configuration().oneGateUpPass) {
+    const auto [g, u] = onePassTensors(p, *gate);
+    graph.add("gguf_matrix_gate_up" + rows,
+              {b.input, g.plane0, g.plane1Slot(), g.meta, b.output, u.plane0, u.plane1Slot(), u.meta, partials,
+               counters},
+              GgufColumnParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, u.columnOffset, u.formatId, splits},
+              {u.outputSize / GGUF_COLUMN_COLUMNS, splits, groups.groups}, {GGUF_COLUMN_THREADS, 1, 1});
+    specializeFormats(graph, std::array{&u});
+    return;
+  }
   if (w.epilogue == LinearEpilogue::HyperMix) {
     if (segments.size() != 1) throw std::invalid_argument("hyper-connection mix takes a single quantized segment");
     const QuantizedSegment &s = segments.front();
@@ -710,14 +741,15 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
     return;
   }
   if (w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16) {
-    std::vector<metal::MetalBuffer> bindings{b.input};
+    const SegmentOrder order = heaviestFirst(segments);
+    metal::BufferList bindings{b.input};
     const GgufColumnFusedParams params = fusedSegments(
         GgufColumnFusedParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, splits},
-        plan, heaviestFirst(segments), bindings);
+        plan, order, bindings);
     bindings.insert(bindings.end(), {b.output, partials, counters});
     graph.add("gguf_matrix_fused" + rows, std::move(bindings), params,
               {segmentColumns(p) / GGUF_COLUMN_COLUMNS, splits, groups.groups}, {GGUF_COLUMN_THREADS, 1, 1});
-    specializeFormats(graph, heaviestFirst(segments));
+    specializeFormats(graph, order);
     return;
   }
   for (const QuantizedSegment &s : segments)
@@ -734,6 +766,32 @@ void Linear::addGgufFloatSegments(metal::CommandGraph &graph, const LinearBuffer
     if (s.isFloat())
       addGgufFloat(graph, b.input, s, b.output, w.rows, w.matrix.outputSize, s.columnOffset, plan.destination(),
                    ggufFloatTile(w.rows, s.outputSize, s.formatId));
+}
+
+bool Linear::tryAddHyperMix(metal::CommandGraph &graph, const Projection &up, const LinearPlan &plan,
+                            const metal::MetalBuffer &low, const metal::MetalBuffer &normalized,
+                            const metal::MetalBuffer &mixed, HyperShape shape, LinearInput next) const {
+  const LinearWorkload w = plan.workload();
+  const auto &segments = up.blocks().segments;
+  if (plan.configuration().tile != LinearTile::GgufMatrix || plan.configuration().splits != 1 ||
+      !calibration_.projection.matrixSplits || w.rows > GGUF_ROW_GROUP_ROWS || next != LinearInput::Plain ||
+      shape.streams != HYPER_CONNECTION_MAXIMUM_STREAMS || !shape.hidden || shape.hidden % 8 ||
+      uint64_t{shape.hidden} * shape.streams != up.outputSize || shape.rank != up.inputSize ||
+      w.epilogue != LinearEpilogue::None || plan.destination() != FloatOutput::BFloat16 ||
+      up.rotation || up.planeInputs() || segments.size() != 1 || segments.front().isFloat() ||
+      segments.front().outputSize != up.outputSize)
+    return false;
+  requireSegments(up, w.matrix);
+  requireBytes(low, uint64_t{plan.storageRows()} * shape.rank * 2, "hyper mix matrix input");
+  requireBytes(normalized, uint64_t{w.rows} * up.outputSize * 2, "hyper mix normalized streams");
+  requireBytes(mixed, uint64_t{w.rows} * shape.hidden * 2, "hyper mix output");
+  const QuantizedSegment &s = segments.front();
+  graph.add("gguf_matrix_hyper_mix_m" + std::to_string(plan.storageRows()),
+            {low, s.plane0, s.plane1Slot(), s.meta, normalized, mixed},
+            GgufMatrixMixParams{w.rows, up.inputSize, shape.hidden, shape.streams, s.formatId},
+            {shape.hidden / 8, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
+  specializeFormats(graph, std::array{&s});
+  return true;
 }
 
 bool Linear::takesHyperLow(const LinearPlan &plan, const Projection &p) noexcept {
@@ -810,7 +868,7 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::spa
     const bool accelerator = lead.tile == FloatTile::NeuralAccelerator;
     const uint32_t columns = accelerator ? 32 : 8, tileRows = accelerator ? 64 : 32;
     GgufFloatParams params{rows, k, {}, {}, {}};
-    std::vector<metal::MetalBuffer> bindings{input};
+    metal::BufferList bindings{input};
     uint32_t tiles = 0;
     for (uint32_t slot = 0; slot < GGUF_FLOAT_PROJECTIONS; ++slot) {
       const FloatProjection &p = projections[first + std::min<size_t>(slot, count - 1)];

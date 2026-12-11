@@ -168,6 +168,13 @@ struct FmtQ6K {
     const uint pair = quant_scale_pair(mt.sc, j);   // the int8 scales of both 16-groups
     return {float2(d * float(as_type<char>(uchar(pair & 0xFFu))), d * float(as_type<char>(uchar(pair >> 8))))};
   }
+  // Targeted 4-byte meta read for group j (0..7) when striding across super-blocks (gguf_matrix_tile.h):
+  // reads only group j's 2-byte int8 scale pair and the 2-byte half d instead of the full 20-byte meta unit.
+  static QuantCoef loadCoefGroup(device const uchar *m, ushort j) {
+    const float d = float(as_type<half>(*((device const ushort *)(m + 16))));
+    const uint pair = *((device const ushort *)(m + 2u * j));
+    return {float2(d * float(as_type<char>(uchar(pair & 0xFFu))), d * float(as_type<char>(uchar(pair >> 8))))};
+  }
 };
 // Q3_K: plane0 low 2 bits (halfword c = chunk c), plane1 the hmask bits (byte c = chunk c); meta half d, 2 zero
 // bytes, the 12 packed scale bytes. value = d * (sc - 32) * (q - 4) with one scale per 16-group.

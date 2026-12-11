@@ -411,7 +411,7 @@ struct MoeConfig final {
   // A resident block's prefill passes on int8 activations where its expert
   // projections are af4g64 or af5g64 (MoE::addRouted, moe_int8.metal).
   bool int8Passes = false;
-  // The K partitions of the 8-row gate/up and down passes
+  // The K partitions of the 8- and 16-row gate/up and down passes
   // (moe_gguf_expert_tile): 1, or 2, a threadgroup of twice the simdgroups,
   // each summing half of K (selectMoe).
   uint8_t gateUpPartitions = 1;
@@ -436,11 +436,11 @@ public:
   // Whether the step is narrow, of at most MoeConfig::narrowRows rows (a
   // verify block on Apple10 and Apple11): its gate/up pass reads its input
   // rows in place, a column tile each route's row through the grouped routes,
-  // a staged tile all of the step's rows in one 8- or 16-row matmul
-  // (inputRows) whose routes' rows it stores, the bits of the gathered rows'
-  // (a row's sums are the same bits on every tile's matmul), so the step runs
-  // no gather: one dependent dispatch and the copy of its routed rows fewer
-  // (MoE::addRouted).
+  // a staged tile an 8- or 16-row window of the step's rows (shrunk to 8
+  // whenever the tile's routes span at most 8 input rows within inputRows)
+  // whose routes' rows it stores, the bits of the gathered rows' (a row's sums
+  // are the same bits on every tile's matmul), so the step runs no gather: one
+  // dependent dispatch and the copy of its routed rows fewer (MoE::addRouted).
   [[nodiscard]] bool narrow() const noexcept { return rows_ <= config_.narrowRows; }
   // The rows of the input the plan reads: its rows, or the rows of a narrow
   // step's in-place matmul (moe_matmul_rows), past its rows those of no

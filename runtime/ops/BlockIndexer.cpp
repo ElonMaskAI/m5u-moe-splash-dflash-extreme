@@ -127,14 +127,33 @@ void BlockIndexer::addSelect(metal::CommandGraph &graph, metal::MetalBuffer quer
   requireBytes(scores, uint64_t{std::min(scoreRows, sequence.rows)} * sequence.scoreStride * sizeof(float),
                "indexer score");
   requireBytes(mask, uint64_t{sequence.rows} * sequence.maskWords * sizeof(uint32_t), "indexer bitmap");
-  // The rows in batches of the scratch's rows.
-  for (uint32_t offset = 0; offset < sequence.rows; offset += scoreRows) {
+  // Keep each score->select working set within 32 MiB (8M floats) so scores
+  // stay cache-resident without multiplying dispatch count at 256K. Keep at
+  // least 256 threadgroups per dispatch so 80-core Ultra GPUs stay saturated
+  // at 32K while looping up to BLOCK_INDEXER_SCORE_STEPS steps at long history.
+  const uint32_t blockTiles = (blocks + BLOCK_INDEXER_SCORE_BLOCKS - 1) / BLOCK_INDEXER_SCORE_BLOCKS;
+  constexpr uint32_t kCacheFloats = 8u << 20;
+  constexpr uint32_t kMinScoreGroups = 256u;
+  const uint32_t cacheRows =
+      blocks ? std::max<uint32_t>(BLOCK_INDEXER_PREFILL_ROWS,
+                                  (kCacheFloats / blocks / BLOCK_INDEXER_PREFILL_ROWS) * BLOCK_INDEXER_PREFILL_ROWS)
+             : scoreRows;
+  const uint32_t batchLimit = std::min(scoreRows, cacheRows);
+  static_assert((BLOCK_INDEXER_PREFILL_ROWS & (BLOCK_INDEXER_PREFILL_ROWS - 1u)) == 0);
+  for (uint32_t offset = 0; offset < sequence.rows;) {
+    const uint32_t batch = std::min(batchLimit, sequence.rows - offset);
+    const bool wide = batch >= BLOCK_INDEXER_PREFILL_ROWS;
     params.row_offset = offset;
-    params.rows = std::min(scoreRows, sequence.rows - offset);
-    graph.add("block_indexer_score", {queries, sequence.indexTable, scores}, params,
-              {(blocks + BLOCK_INDEXER_SCORE_BLOCKS - 1) / BLOCK_INDEXER_SCORE_BLOCKS,
-               (params.rows + BLOCK_INDEXER_SCORE_ROWS - 1) / BLOCK_INDEXER_SCORE_ROWS, 1},
-              {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
+    params.rows = wide ? (batch & ~(BLOCK_INDEXER_PREFILL_ROWS - 1u)) : batch;
+    offset += params.rows;
+    const uint32_t tileRows = wide ? BLOCK_INDEXER_PREFILL_ROWS : BLOCK_INDEXER_SCORE_ROWS;
+    const uint32_t rowTiles = (params.rows + tileRows - 1) / tileRows;
+    const uint32_t steps = std::clamp<uint32_t>(
+        static_cast<uint32_t>((uint64_t{rowTiles} * blockTiles + kMinScoreGroups - 1) / kMinScoreGroups), 1u,
+        BLOCK_INDEXER_SCORE_STEPS);
+    const uint32_t blockGroups = blockTiles ? (blockTiles + steps - 1) / steps : 1u;
+    graph.add(wide ? "block_indexer_score" : "block_indexer_score_small", {queries, sequence.indexTable, scores},
+              params, {blockGroups, rowTiles, 1}, {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
     graph.add("block_indexer_select", {scores, mask}, params, {params.rows, 1, 1},
               {BLOCK_INDEXER_SELECT_THREADS, 1, 1});
   }
@@ -193,13 +212,16 @@ void BlockIndexer::addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer 
                "indexer queries");
   requireBytes(blockKeys, uint64_t{rows.rows} * kKeyBytes, "indexer block keys");
   requireBytes(scores, uint64_t{rows.rows} * rows.scoreStride * sizeof(float), "indexer score");
-  // The history's tiles, then each row of tiles' last, the step's own blocks.
-  graph.add("block_indexer_score_tree",
+  // The history's block-group tiles, then each lane's last tile, the step's own blocks.
+  constexpr uint32_t kMinScoreGroups = 256u;
+  const uint32_t historyTiles = (history + BLOCK_INDEXER_SCORE_BLOCKS - 1) / BLOCK_INDEXER_SCORE_BLOCKS;
+  const uint32_t steps = std::clamp<uint32_t>(
+      static_cast<uint32_t>((uint64_t{params.lanes} * historyTiles + kMinScoreGroups - 1) / kMinScoreGroups), 1u,
+      BLOCK_INDEXER_SCORE_STEPS);
+  const uint32_t historyGroups = historyTiles ? (historyTiles + steps - 1) / steps : 0u;
+  graph.add(rows.laneCap <= BLOCK_INDEXER_SCORE_ROWS ? "block_indexer_score_tree" : "block_indexer_score_tree16",
             {std::move(queries), std::move(blockKeys), rows.tree, rows.laneRows, scores},
-            params,
-            {(history + BLOCK_INDEXER_SCORE_BLOCKS - 1) / BLOCK_INDEXER_SCORE_BLOCKS + 1,
-             (rows.laneCap + BLOCK_INDEXER_SCORE_ROWS - 1) / BLOCK_INDEXER_SCORE_ROWS, params.lanes},
-            {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
+            params, {historyGroups + 1, 1, params.lanes}, {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
   graph.addresses(laneAddressTable(rows.index.tables), /*writes=*/false);
   addTreeRank(graph, std::move(scores), std::move(mask), std::move(rowMasks), rows, std::move(selectScratch));
 }
@@ -219,7 +241,9 @@ void BlockIndexer::addTreeRank(metal::CommandGraph &graph, metal::MetalBuffer sc
   // where the extra dispatches break even.
   if (selectScratch && history >= kShardedSelectBlocks) {
     requireBytes(selectScratch, uint64_t{rows.rows} * selectScratchRowBytes(), "indexer select scratch");
-    const uint32_t byRows = std::max<uint32_t>(2u, 64u / std::max<uint32_t>(1u, rows.laneCap * params.lanes));
+    static_assert(80u / SPLASH_TARGET_VERIFY_ROWS <= BLOCK_INDEXER_SELECT_MAX_SHARDS,
+                  "16-row single-lane shards fit scratch");
+    const uint32_t byRows = std::max<uint32_t>(2u, 80u / std::max<uint32_t>(1u, rows.laneCap * params.lanes));
     const uint32_t byBlocks = std::max<uint32_t>(1u, history / 1024u);
     params.select_shards = std::min<uint32_t>(BLOCK_INDEXER_SELECT_MAX_SHARDS, std::min(byRows, byBlocks));
   }
