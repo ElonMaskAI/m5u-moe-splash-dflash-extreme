@@ -12,7 +12,9 @@ dist/
 app/.build/
 install/download-token
 
-# Local planning & audit artifacts
+# Local planning, audit & RSI automation artifacts (never push to GitHub)
 deeplan/
 docs/plans/
 audit/
+dev/rsi/
+dev/tests/tools/test_rsi_*.py
