@@ -459,6 +459,31 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # where an attention tile's rows end, so that a score on a sparse-attention
 # model keeps its bits whatever shares its commands (Scheduler's kTileRows).
 ENGINE_LINE_BUDGET = 35_630
+# Domain production line budgets outside runtime/engine (C-03 anti-entropy guard).
+# Baselines measured at 2026-12-12: ops=17,473, model=38,317, metal=29,542, server=22,909.
+DOMAIN_LINE_BUDGETS: dict[str, int] = {
+    "runtime/ops": 17_973,
+    "runtime/model": 38_817,
+    "runtime/metal": 30_042,
+    "server": 23_409,
+}
+# Registered environment switches read directly by runtime/ or server/ outside
+# server/serve_options.py's Option registry.
+REGISTERED_ENV_SWITCHES: frozenset[str] = frozenset(
+    {
+        "HOME",
+        "SPLASH_APP_PID",
+        "SPLASH_CRASH_TRACE",
+        "SPLASH_ENGINE_STOPPED_BY_PARENT",
+        "SPLASH_SPARSE_G12_BLOCKS",
+    }
+)
+ENV_CALL = re.compile(
+    r"\"(?:\\.|[^\"\\\n])*\"|(?<!\w)'(?:\\.|[^'\\\n])*'"
+    r"|(?<![.>])(?:\bstd::|::|\b)getenv\s*\(\s*([^)]*)\)",
+    re.S,
+)
+ENV_STRING_LITERAL = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"')
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
@@ -691,6 +716,34 @@ def check_engine_size(lines: int) -> list[str]:
     return [
         f"runtime/engine holds {lines} production lines, over its budget "
         f"{ENGINE_LINE_BUDGET}"
+    ]
+
+
+def domain_lines() -> dict[str, int]:
+    """Production line counts for guarded domains outside runtime/engine."""
+    sources = production_sources()
+    counts: dict[str, int] = {}
+    for domain in DOMAIN_LINE_BUDGETS:
+        if domain == "server":
+            server_dir = ROOT / "server"
+            paths = sorted(server_dir.rglob("*.py")) if server_dir.is_dir() else []
+        else:
+            prefix = f"{domain}/"
+            paths = [path for path in sources if relative(path).startswith(prefix)]
+        counts[domain] = sum(
+            len(path.read_text(errors="replace").splitlines()) for path in paths
+        )
+    return counts
+
+
+def check_domain_sizes(counts: dict[str, int] | None = None) -> list[str]:
+    """Domains whose production lines exceed their budget."""
+    if counts is None:
+        counts = domain_lines()
+    return [
+        f"{domain} holds {counts.get(domain, 0)} production lines, over its budget {budget}"
+        for domain, budget in DOMAIN_LINE_BUDGETS.items()
+        if counts.get(domain, 0) > budget
     ]
 
 
@@ -983,8 +1036,150 @@ def check_frontend() -> list[str]:
     return errors
 
 
+def _runtime_env_switches(name: str, text: str) -> list[tuple[str, bool]]:
+    """Return (switch_or_expr, is_dynamic) for getenv calls in a runtime source."""
+    code, _ = split_prose(name, text)
+    found: list[tuple[str, bool]] = []
+    for match in ENV_CALL.finditer(code):
+        arg = match.group(1)
+        if arg is None:
+            continue
+        stripped = arg.strip()
+        literal = ENV_STRING_LITERAL.fullmatch(stripped)
+        if literal:
+            found.append((literal.group(1), False))
+        else:
+            found.append((stripped or "<empty>", True))
+    return found
+
+
+def _server_env_switches(name: str, text: str) -> list[tuple[str, bool]]:
+    """Return (switch_or_expr, is_dynamic) for os.environ/os.getenv reads in server/."""
+    tree = ast.parse(text)
+    os_aliases: set[str] = set()
+    environ_aliases: set[str] = set()
+    getenv_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "os":
+                    os_aliases.add(alias.asname or "os")
+        elif isinstance(node, ast.ImportFrom) and node.module == "os":
+            for alias in node.names:
+                if alias.name == "environ":
+                    environ_aliases.add(alias.asname or "environ")
+                elif alias.name == "getenv":
+                    getenv_aliases.add(alias.asname or "getenv")
+
+    def is_environ(expr: ast.AST) -> bool:
+        return (
+            isinstance(expr, ast.Attribute)
+            and isinstance(expr.value, ast.Name)
+            and expr.value.id in os_aliases
+            and expr.attr == "environ"
+        ) or (isinstance(expr, ast.Name) and expr.id in environ_aliases)
+
+    found: list[tuple[str, bool]] = []
+    for node in ast.walk(tree):
+        key_node: ast.AST | None = None
+        if isinstance(node, ast.Call):
+            func = node.func
+            matched = False
+            if isinstance(func, ast.Attribute):
+                if func.attr in ("get", "pop", "setdefault") and is_environ(func.value):
+                    matched = True
+                elif (
+                    func.attr == "getenv"
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id in os_aliases
+                ):
+                    matched = True
+            elif isinstance(func, ast.Name) and func.id in getenv_aliases:
+                matched = True
+            if matched:
+                key_node = (
+                    node.args[0]
+                    if node.args
+                    else next(
+                        (kw.value for kw in node.keywords if kw.arg == "key"), None
+                    )
+                )
+        elif (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.ctx, ast.Load)
+            and is_environ(node.value)
+        ):
+            key_node = node.slice
+        elif isinstance(node, ast.Compare):
+            left = node.left
+            for op, comp in zip(node.ops, node.comparators):
+                if isinstance(op, (ast.In, ast.NotIn)) and is_environ(comp):
+                    key_node = left
+                    break
+                left = comp
+        if key_node is None:
+            continue
+        if isinstance(key_node, ast.Constant) and isinstance(key_node.value, str):
+            found.append((key_node.value, False))
+        elif (
+            name == "server/serve_options.py"
+            and isinstance(key_node, ast.Attribute)
+            and isinstance(key_node.value, ast.Name)
+            and key_node.value.id == "self"
+            and key_node.attr == "environment"
+        ):
+            continue
+        else:
+            found.append((ast.unparse(key_node), True))
+    return found
+
+
+def _collect_env_switches() -> list[tuple[str, str, bool]]:
+    """Collect all (relative_path, switch_or_expr, is_dynamic) across runtime/ and server/."""
+    records: list[tuple[str, str, bool]] = []
+    for path in production_sources():
+        name = relative(path)
+        text = path.read_text(errors="replace")
+        for var, is_dynamic in _runtime_env_switches(name, text):
+            records.append((name, var, is_dynamic))
+    server_dir = ROOT / "server"
+    if server_dir.is_dir():
+        for path in sorted(server_dir.rglob("*.py")):
+            name = relative(path)
+            text = path.read_text(errors="replace")
+            for var, is_dynamic in _server_env_switches(name, text):
+                records.append((name, var, is_dynamic))
+    return records
+
+
+def check_env_switches() -> list[str]:
+    """Unregistered or dynamic environment variable switches in runtime/ and server/."""
+    errors: list[str] = []
+    for name, var, is_dynamic in _collect_env_switches():
+        if is_dynamic:
+            errors.append(f"{name}: reads dynamic environment switch ({var})")
+        elif var not in REGISTERED_ENV_SWITCHES:
+            errors.append(f"{name}: reads unregistered environment switch ({var})")
+    return errors
+
+
+def stale_env_switches() -> list[str]:
+    """Registered environment switches no longer read in runtime/ or server/."""
+    used = {
+        var
+        for _, var, is_dynamic in _collect_env_switches()
+        if not is_dynamic
+    }
+    return sorted(REGISTERED_ENV_SWITCHES - used)
+
+
 def check() -> list[str]:
-    errors = check_server_dependencies() + check_package_imports() + check_workflows()
+    errors = (
+        check_server_dependencies()
+        + check_package_imports()
+        + check_workflows()
+        + check_env_switches()
+    )
     client_names = re.compile(r"\b(?:Claude Code|OpenCode|Codex|Hermes)\b", re.I)
 
     for path in production_sources():
@@ -1080,9 +1275,17 @@ def main() -> int:
         f"rule names {path}, which is not in the repository: remove it"
         for path in missing_listed_paths()
     ]
+    errors += [
+        f"env switch {switch} is no longer read: remove it from REGISTERED_ENV_SWITCHES"
+        for switch in stale_env_switches()
+    ]
     lines = engine_lines()
     print(f"runtime/engine: {lines} production lines, budget {ENGINE_LINE_BUDGET}")
     errors += check_engine_size(lines)
+    counts = domain_lines()
+    for domain, budget in DOMAIN_LINE_BUDGETS.items():
+        print(f"{domain}: {counts[domain]} production lines, budget {budget}")
+    errors += check_domain_sizes(counts)
     if errors:
         for error in errors:
             print(f"architecture error: {error}", file=sys.stderr)
