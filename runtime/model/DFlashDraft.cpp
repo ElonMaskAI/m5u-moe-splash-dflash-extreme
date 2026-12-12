@@ -50,6 +50,15 @@ ops::Projection subsetRows(const metal::MetalBackend &backend, const ops::Projec
   return head.rows(backend, {rows[0], rows[1]});
 }
 
+// Whether `plan` for `projection` runs without an internal pre-dispatch
+// (rotation, int8 quantize, or table prepare) given `prepared`.
+bool isReadySingleWave(const ops::Projection &projection, const ops::LinearPlan &plan,
+                       const ops::PreparedInput &prepared, const metal::MetalBuffer &input) {
+  if (projection.rotation) return false;
+  if (plan.input() == ops::LinearInput::Plain) return plan.scratchSize().input == 0;
+  return prepared.layout == plan.input() && prepared.source.sameView(input);
+}
+
 } // namespace
 
 DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint32_t layers,
@@ -378,6 +387,17 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
   // bf16 activations.
   const ops::Linear &target = operators_.decodeLinear();
   const ops::Projection &vocabularyProjection = head(step.vocabulary);
+  const ops::LinearPlan selectorPlan = linear.plan(weights_.selectorProjection, rows);
+  const bool selectorSingleWave =
+      weights_.selectorProjection.blocks().segments.size() == 1 || selectorPlan.configuration().splits == 1;
+  auto finishConcurrentSelector = [&](const ops::PreparedInput &prepared) {
+    linear.add(graph,
+               {.input = buffers.finalHidden, .output = buffers.selectorHidden, .scratch = scratch,
+                .prepared = prepared},
+               weights_.selectorProjection, selectorPlan);
+    graph.endConcurrent();
+  };
+  bool selectorDone = false;
   ops::PreparedInput afterHead{};
   if (rows <= ops::kMaximumDecodeTileRows ||
       (rows <= ops::kMaximumStagedRows && !target.supportsWideMatrixHead(vocabularyProjection, rows))) {
@@ -385,9 +405,15 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
     const ops::PreparedInput finalHidden = ops::Normalization::addRms(
         graph, buffers.hidden[weights_.layout.layers & 1], weights_.finalNorm,
         buffers.finalHidden, layout.hiddenSize, rows, scratch, headPlan.input());
+    selectorDone =
+        headPlan.configuration().splits == 1 && selectorSingleWave &&
+        isReadySingleWave(vocabularyProjection, headPlan, finalHidden, buffers.finalHidden) &&
+        isReadySingleWave(weights_.selectorProjection, selectorPlan, finalHidden, buffers.finalHidden);
+    if (selectorDone) graph.beginConcurrent();
     afterHead = target.add(
         graph, {.input = buffers.finalHidden, .output = buffers.logits, .scratch = scratch, .prepared = finalHidden},
         vocabularyProjection, headPlan);
+    if (selectorDone) finishConcurrentSelector(finalHidden);
   } else if (target.supportsWideMatrixHead(vocabularyProjection, rows) &&
              target.wideMatrixHeadFits(vocabularyProjection, rows, scratch)) {
     // Weight-stationary single-pass multi-group decode matrix head (`grid.z == 1`):
@@ -395,7 +421,12 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
     ops::Normalization::addRms(
         graph, buffers.hidden[weights_.layout.layers & 1], weights_.finalNorm,
         buffers.finalHidden, layout.hiddenSize, rows, scratch, ops::LinearInput::Plain);
+    selectorDone =
+        target.wideMatrixHeadScratchSize(vocabularyProjection, rows).partials == 0 && selectorSingleWave &&
+        isReadySingleWave(weights_.selectorProjection, selectorPlan, {}, buffers.finalHidden);
+    if (selectorDone) graph.beginConcurrent();
     target.addWideMatrixHead(graph, buffers.finalHidden, vocabularyProjection, buffers.logits, rows, scratch);
+    if (selectorDone) finishConcurrentSelector({});
   } else {
     // Apple9 or fallback: run the vocabulary head in decode-tile passes of at most
     // kMaximumDecodeTileRows (64 rows).
@@ -423,10 +454,11 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
   // head to its whole vocabulary: a view of the head holds whole tiles of its
   // rows, QUANT_TILE_ROWS, which need not end at its tokens), and the softcap
   // waits for the selector's edges (addSelection).
-  linear.add(graph,
-             {.input = buffers.finalHidden, .output = buffers.selectorHidden, .scratch = scratch,
-              .prepared = afterHead},
-             weights_.selectorProjection, linear.plan(weights_.selectorProjection, rows));
+  if (!selectorDone)
+    linear.add(graph,
+               {.input = buffers.finalHidden, .output = buffers.selectorHidden, .scratch = scratch,
+                .prepared = afterHead},
+               weights_.selectorProjection, selectorPlan);
 }
 
 void DFlashDraft::addMaskRows(metal::CommandGraph &graph, metal::MetalBuffer rows, uint32_t lanes) const {
@@ -459,6 +491,12 @@ void DFlashDraft::addContextCommit(
   ops::PreparedInput hidden = ops::Normalization::addRms(
       graph, buffers.projected, weights_.hiddenNorm, buffers.hidden, layout.hiddenSize, rows,
       scratch, kvPlan.input());
+  const ops::Projection &firstKv = contextKvProjections_[0];
+  const bool hasWindow = std::any_of(buffers.windows.begin(), buffers.windows.begin() + lanes,
+                                     [](const metal::MetalBuffer &w) { return static_cast<bool>(w); });
+  const bool concurrentFirstKv = hasWindow && firstKv.blocks().segments.size() == 1 &&
+                                 isReadySingleWave(firstKv, kvPlan, hidden, buffers.hidden);
+  if (concurrentFirstKv) graph.beginConcurrent();
   // A lane holds at most the cap's rows and the step's: a one-lane step of
   // 9 to 15 rows takes the cap of 16.
   for (uint32_t lane = 0; lane < lanes; ++lane)
@@ -476,6 +514,7 @@ void DFlashDraft::addContextCommit(
                         {.input = buffers.hidden, .output = buffers.contextKv, .scratch = scratch,
                          .prepared = hidden},
                         projection, kvPlan);
+    if (concurrentFirstKv && !layer) graph.endConcurrent();
     ops::DraftAttention::addContextCommit(
         graph, buffers.contextKv, weights_.layers[layer].keyNorm, buffers.ropeCos,
         buffers.ropeSin, buffers.persistentKeys[layer],

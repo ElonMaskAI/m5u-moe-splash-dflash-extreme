@@ -51,6 +51,11 @@ struct DeviceCapabilities {
     // device that reports no core count: the matrix tile then takes no split (ops matrixSplits) and a decode
     // attention's page model no share of DRAM (ops::decodePassNanoseconds).
     uint64_t memoryBytesPerSecond = 0;
+    // Optional macOS 27+ runtime capability probes (all false on macOS 26.4).
+    bool supportsMetal41 = false;
+    bool supportsMultiPlaneTensors = false;
+    bool supportsPersistentKernelApi = false;
+    bool supportsSimdgroupForwardProgress = false;
 
     [[nodiscard]] constexpr GpuClass gpuClass() const noexcept {
         return appleGpuFamily >= 11   ? GpuClass::Apple11

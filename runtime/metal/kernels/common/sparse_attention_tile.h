@@ -94,23 +94,25 @@ inline uint splash_sparse_history_blocks(uint first_position, uint active_rows) 
          SplashSparseBlockTokens;
 }
 
-// The scratch of a sparse tile: the step's list entries and their pages, its
-// staged keys or values [token][dimension] and, for INT8, their scales, and
-// the page loop's scores, probabilities and row statistics. When q8q runs on
-// fewer softmax lanes per row than SplashAttentionLanesPerRow (e.g. G=12 at
-// Tokens=16), NeedRowScale holds row_scale[M]; otherwise a 1-float placeholder
-// fits inside the existing 12-byte tail padding after `rescale` at zero cost.
+// The scratch of a sparse tile: the step's list entries and their resolved
+// page tensors, its staged keys or values [token][dimension] and, for INT8,
+// their scales, and the page loop's scores, probabilities and row statistics.
+// When q8q runs on fewer softmax lanes per row than SplashAttentionLanesPerRow
+// (e.g. G=12 at Tokens=16), NeedRowScale holds row_scale[M]; otherwise a
+// 1-float placeholder fits inside the existing 12-byte tail padding after
+// `rescale` at zero cost.
 template <typename CacheElement, uint M, uint HeadDim,
           uint StepBlocks = SplashSparseStep<CacheElement, M>::Blocks,
           bool NeedRowScale = false>
 struct SplashSparseScratch {
   static constexpr constant uint Blocks = StepBlocks;
   static constexpr constant uint Tokens = Blocks * SplashSparseBlockTokens;
+  static constexpr constant bool HasTokenScales = SplashKvFormat<CacheElement>::TokenScales;
   uint entries[Blocks];
-  SplashKvPage pages[Blocks];
+  SplashKvPageTensors<CacheElement> resolved[Blocks];
   alignas(16) typename SplashKvFormat<CacheElement>::Staged stage[Tokens * HeadDim];
-  alignas(16) float key_scales[Tokens];
-  alignas(16) float value_scales[Tokens];
+  alignas(16) float key_scales[HasTokenScales ? Tokens : 1];
+  alignas(16) float value_scales[HasTokenScales ? Tokens : 1];
   alignas(16) float scores[M * Tokens];
   alignas(16) bfloat probabilities[M * Tokens];
   float row_max[M];
@@ -154,15 +156,14 @@ inline uint splash_sparse_place(threadgroup const uint *entries, threadgroup con
 // block of 16 dimensions, its 8 code bytes and scale byte, as 16 BF16s;
 // tokens of a slot past the list's end are zero, so that their products are
 // too.
-template <uint KVHeads, uint HeadDim, typename CacheElement, uint Tokens, bool Located>
+template <uint HeadDim, typename CacheElement, uint Tokens, bool Located>
 inline void splash_sparse_gather(
     threadgroup typename SplashKvFormat<CacheElement>::Staged *stage, threadgroup const uint *entries,
-    threadgroup const SplashKvPage *pages, threadgroup const uint *places,
-    const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing, bool values,
-    uint thread_index) {
+    threadgroup const SplashKvPageTensors<CacheElement> *resolved, threadgroup const uint *places,
+    bool values, uint thread_index) {
   constexpr uint D = HeadDim;
   using Format = SplashKvFormat<CacheElement>;
-  using Bytes = SplashKvPageBytes<KVHeads, HeadDim, CacheElement>;
+  using Bytes = SplashKvPageBytes<1, HeadDim, CacheElement>;
   if constexpr (is_same<CacheElement, SplashKvNvfp4>::value) {
     constexpr uint RowBlocks = D / Format::ScaleBlock;
     for (uint block = thread_index; block < Tokens * RowBlocks; block += 256) {
@@ -171,7 +172,7 @@ inline void splash_sparse_gather(
       if (entries[slot] != SplashSparseNoEntry) {
         const uint page_token = splash_sparse_place<Located>(entries, places, slot) * SplashSparseBlockTokens +
                                 token % SplashSparseBlockTokens;
-        const SplashKvPageTensors<CacheElement> tensors = addressing.page(pages[slot]);
+        const threadgroup SplashKvPageTensors<CacheElement> &tensors = resolved[slot];
         device const uchar *row = (values ? tensors.values : tensors.keys) + ulong(page_token) * Bytes::TokenData;
         device const uchar *scales =
             (values ? tensors.value_scales : tensors.key_scales) + ulong(page_token) * Bytes::TokenScale;
@@ -192,7 +193,7 @@ inline void splash_sparse_gather(
       if (entries[slot] != SplashSparseNoEntry) {
         const uint page_token = splash_sparse_place<Located>(entries, places, slot) * SplashSparseBlockTokens +
                                 token % SplashSparseBlockTokens;
-        const SplashKvPageTensors<CacheElement> tensors = addressing.page(pages[slot]);
+        const threadgroup SplashKvPageTensors<CacheElement> &tensors = resolved[slot];
         device const CacheElement *row =
             (values ? tensors.values : tensors.keys) + ulong(page_token) * D;
         data = reinterpret_cast<device const uint4 *>(row)[chunk % RowChunks];
@@ -446,18 +447,18 @@ inline void splash_sparse_attention_tile(
         entry = SplashSparseNoEntry;
       const uint block = entry >> SPLASH_ATTENTION_BLOCK_ROW_BITS;
       scratch.entries[thread_index] = entry;
+      SplashKvPageTensors<CacheElement> tensors{};
       if constexpr (Located) {
         const uint location = entry == SplashSparseNoEntry ? SPLASH_ATTENTION_PAGED : locations[index];
         const bool paged = location == SPLASH_ATTENTION_PAGED;
-        scratch.pages[thread_index] =
-            entry == SplashSparseNoEntry ? SplashKvPage(0)
-            : paged                      ? page_table[block / PageBlocks]
-                                         : location_pages[location >> SPLASH_ATTENTION_LOCATION_BLOCK_BITS];
+        if (entry != SplashSparseNoEntry)
+          tensors = addressing.page(paged ? page_table[block / PageBlocks]
+                                          : location_pages[location >> SPLASH_ATTENTION_LOCATION_BLOCK_BITS]);
         places[thread_index] = (paged ? block : location) % PageBlocks;
-      } else {
-        scratch.pages[thread_index] =
-            entry == SplashSparseNoEntry ? SplashKvPage(0) : page_table[block / PageBlocks];
+      } else if (entry != SplashSparseNoEntry) {
+        tensors = addressing.page(page_table[block / PageBlocks]);
       }
+      scratch.resolved[thread_index] = tensors;
     }
   };
   load_step_meta(begin);
@@ -467,15 +468,15 @@ inline void splash_sparse_attention_tile(
                                   : mem_flags::mem_threadgroup);
 
   for (uint step = begin; step < end; step += Blocks) {
-    splash_sparse_gather<KVHeads, HeadDim, CacheElement, N, Located>(scratch.stage, scratch.entries, scratch.pages,
-                                                                      places, addressing, false, thread_index);
+    splash_sparse_gather<HeadDim, CacheElement, N, Located>(scratch.stage, scratch.entries, scratch.resolved,
+                                                            places, false, thread_index);
     if constexpr (Quantized) {
       if (thread_index < N) {
         const uint slot_index = thread_index / SplashSparseBlockTokens;
         const uint entry = scratch.entries[slot_index];
         float key_scale = 0.0f, value_scale = 0.0f;
         if (entry != SplashSparseNoEntry) {
-          const SplashKvPageTensors<CacheElement> tensors = addressing.page(scratch.pages[slot_index]);
+          const threadgroup SplashKvPageTensors<CacheElement> &tensors = scratch.resolved[slot_index];
           const uint page_token =
               splash_sparse_place<Located>(scratch.entries, places, slot_index) * SplashSparseBlockTokens +
               thread_index % SplashSparseBlockTokens;
@@ -498,8 +499,8 @@ inline void splash_sparse_attention_tile(
 
     // The values replace the keys in the stage while the softmax reads only
     // the scores and scales.
-    splash_sparse_gather<KVHeads, HeadDim, CacheElement, N, Located>(scratch.stage, scratch.entries, scratch.pages,
-                                                                      places, addressing, true, thread_index);
+    splash_sparse_gather<HeadDim, CacheElement, N, Located>(scratch.stage, scratch.entries, scratch.resolved,
+                                                            places, true, thread_index);
     if constexpr (!TwoSoftmaxPasses) {
       if (thread_index < SoftmaxLanes) {
         float softmax_scale = score_scale0;

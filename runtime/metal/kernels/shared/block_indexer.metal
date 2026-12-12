@@ -684,6 +684,35 @@ struct IndexerSelectScratch {
 };
 static_assert(sizeof(IndexerSelectScratch) <= 32768, "select scratch fits 32 KiB");
 
+// Reduces per-thread `kRun` histogram counts in descending bin order, finds the
+// `wanted`-th highest bin across the threadgroup, and emits uint4(bin, rem, all, count).
+template <uint kRun, class Load, class Emit>
+inline void indexer_find_threshold(threadgroup uint *simd_counts, uint total_bins, uint wanted, uint tid, uint lane,
+                                   uint sg, Load load, Emit emit) {
+  uint run[kRun];
+  uint local = 0;
+  for (uint j = 0; j < kRun; ++j) {
+    const uint below = tid * kRun + j;
+    run[j] = below < total_bins ? load(total_bins - 1 - below) : 0u;
+    local += run[j];
+  }
+  const uint inclusive = simd_prefix_inclusive_sum(local);
+  if (lane == 31) simd_counts[sg] = inclusive;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint above = inclusive - local;
+  for (uint g = 0; g < sg; ++g) above += simd_counts[g];
+  if (above < wanted && above + local >= wanted) {
+    for (uint j = 0; j < kRun; ++j) {
+      if (above + run[j] >= wanted) {
+        const uint rem = wanted - above;
+        emit(uint4(total_bins - 1 - (tid * kRun + j), rem, run[j] == rem ? 1u : 0u, run[j]));
+        break;
+      }
+      above += run[j];
+    }
+  }
+}
+
 // A pass's threshold over its histogram of `bins` bins: the bin of the
 // `wanted`-th highest value and how many of it are wanted, in threshold[0]
 // and [1], in threshold[2] whether that is all of it, and in threshold[3]
@@ -694,48 +723,54 @@ inline void indexer_threshold(threadgroup IndexerSelectScratch &x, uint bins, ui
                               uint sg) {
   constexpr uint kRun = (1u << kSelectBits) / Threads;
   static_assert((1u << kSelectBits) % Threads == 0, "the threads share the bins out evenly");
-  // Thread t sums the t-th run of bins below the top.
-  uint run[kRun];
-  uint local = 0;
-  for (uint j = 0; j < kRun; ++j) {
-    const uint below = tid * kRun + j;
-    run[j] = below < bins ? atomic_load_explicit(&x.histogram[bins - 1 - below], memory_order_relaxed) : 0u;
-    local += run[j];
-  }
-  const uint inclusive = simd_prefix_inclusive_sum(local);
-  if (lane == 31) x.simd_counts[sg] = inclusive;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint above = inclusive - local;
-  for (uint g = 0; g < sg; ++g) above += x.simd_counts[g];
-  if (above < wanted && above + local >= wanted)
-    for (uint j = 0; j < kRun; ++j) {
-      if (above + run[j] >= wanted) {
-        x.threshold[0] = bins - 1 - (tid * kRun + j);
-        x.threshold[1] = wanted - above;
-        x.threshold[2] = run[j] == wanted - above;
-        x.threshold[3] = run[j];
-        break;
-      }
-      above += run[j];
-    }
+  indexer_find_threshold<kRun>(
+      x.simd_counts, bins, wanted, tid, lane, sg,
+      [&](uint bin) { return atomic_load_explicit(&x.histogram[bin], memory_order_relaxed); },
+      [&](uint4 meta) { for (uint i = 0; i < 4; ++i) x.threshold[i] = meta[i]; });
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-// Fast threshold over <=Threads bins (1 bin per thread, zero loop).
-inline void indexer_fast_threshold(threadgroup atomic_uint *hist, threadgroup uint *simd_counts,
-                                   threadgroup uint *out, uint bins, uint wanted, uint tid, uint lane, uint sg) {
-  const uint cnt = tid < bins ? atomic_load_explicit(&hist[bins - 1 - tid], memory_order_relaxed) : 0u;
-  const uint inclusive = simd_prefix_inclusive_sum(cnt);
-  if (lane == 31) simd_counts[sg] = inclusive;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint above = inclusive - cnt;
-  for (uint g = 0; g < sg; ++g) above += simd_counts[g];
-  if (above < wanted && above + cnt >= wanted) {
-    out[0] = bins - 1 - tid;
-    out[1] = wanted - above;
-    out[2] = cnt == wanted - above;
+// Runs radix-select passes of `StepBits` bits from `start_high`, delegating histogram
+// population and threshold reduction into `x.threshold` to `pass(bins, shift, prefix, prefix_mask, wanted)`.
+template <uint StepBits, class Pass>
+inline void indexer_radix_select(threadgroup IndexerSelectScratch &x, int start_high, thread uint &prefix,
+                                 thread uint &prefix_mask, thread uint &wanted, thread bool &all, Pass pass) {
+  for (int high = start_high; high >= 0 && !all; high -= int(StepBits)) {
+    const uint width = min(StepBits, uint(high) + 1), shift = uint(high) + 1 - width;
+    const uint bins = 1u << width;
+    pass(bins, shift, prefix, prefix_mask, wanted);
+    prefix |= x.threshold[0] << shift;
+    prefix_mask |= (bins - 1) << shift;
+    wanted = x.threshold[1];
+    all = x.threshold[2] != 0;
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Narrows `(prefix, prefix_mask, wanted, all)` over `count` candidates in
+// threadgroup histogram passes of `SubBits` bits per pass from `start_high`.
+template <uint Threads, uint SubBits, class Extract>
+inline void indexer_radix_fast_select(threadgroup IndexerSelectScratch &x, uint count, int start_high,
+                                      thread uint &prefix, thread uint &prefix_mask, thread uint &wanted,
+                                      thread bool &all, uint tid, uint lane, uint sg, Extract extract) {
+  indexer_radix_select<SubBits>(x, start_high, prefix, prefix_mask, wanted, all,
+                                [&](uint bins, uint shift, uint cur_prefix, uint cur_mask, uint cur_wanted) {
+                                  if (tid < bins) atomic_store_explicit(&x.histogram[tid], 0u, memory_order_relaxed);
+                                  threadgroup_barrier(mem_flags::mem_threadgroup);
+                                  for (uint i = tid; i < count; i += Threads) {
+                                    uint v = 0u;
+                                    if (extract(i, v) && (v & cur_mask) == cur_prefix)
+                                      atomic_fetch_add_explicit(&x.histogram[(v >> shift) & (bins - 1)], 1u,
+                                                                memory_order_relaxed);
+                                  }
+                                  threadgroup_barrier(mem_flags::mem_threadgroup);
+                                  indexer_find_threshold<1>(
+                                      x.simd_counts, bins, cur_wanted, tid, lane, sg,
+                                      [&](uint bin) {
+                                        return atomic_load_explicit(&x.histogram[bin], memory_order_relaxed);
+                                      },
+                                      [&](uint4 meta) { for (uint i = 0; i < 3; ++i) x.threshold[i] = meta[i]; });
+                                  threadgroup_barrier(mem_flags::mem_threadgroup);
+                                });
 }
 
 // Histograms `complete` scores with coalesced uint4 loads and simd-folded zero-skip.
@@ -889,23 +924,9 @@ inline void indexer_select_row(device const float *s, uint complete, uint words,
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint count = atomic_load_explicit(&x.candidate_count, memory_order_relaxed);
     constexpr uint kSubBits = Threads >= 1024u ? 10u : 8u;
-    for (int high = 30 - int(kSelectBits); high >= 0 && !all; high -= int(kSubBits)) {
-      const uint width = min(kSubBits, uint(high) + 1), shift = uint(high) + 1 - width;
-      const uint bins = 1u << width;
-      if (tid < bins) atomic_store_explicit(&x.histogram[tid], 0u, memory_order_relaxed);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      for (uint i = tid; i < count; i += Threads) {
-        const uint v = x.candidates[i];
-        if ((v & prefix_mask) == prefix)
-          atomic_fetch_add_explicit(&x.histogram[(v >> shift) & (bins - 1)], 1u, memory_order_relaxed);
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      indexer_fast_threshold(x.histogram, x.simd_counts, x.threshold, bins, wanted, tid, lane, sg);
-      prefix |= x.threshold[0] << shift;
-      prefix_mask |= (bins - 1) << shift;
-      wanted = x.threshold[1];
-      all = x.threshold[2] != 0;
-    }
+    indexer_radix_fast_select<Threads, kSubBits>(
+        x, count, 30 - int(kSelectBits), prefix, prefix_mask, wanted, all, tid, lane, sg,
+        [&](uint i, thread uint &v) { return (v = x.candidates[i]), true; });
     if (all) {
       threadgroup_barrier(mem_flags::mem_device);
       device atomic_uint *atomic_bits = reinterpret_cast<device atomic_uint *>(bits);
@@ -918,16 +939,12 @@ inline void indexer_select_row(device const float *s, uint complete, uint words,
       return;
     }
   } else {
-    for (int high = 30 - int(kSelectBits); high >= 0 && !all; high -= int(kSelectBits)) {
-      const uint width = min(kSelectBits, uint(high) + 1), shift = uint(high) + 1 - width;
-      const uint bins = 1u << width;
-      indexer_histogram_pass<Threads, true>(s, complete, bins, shift, prefix, prefix_mask, x, tid, lane);
-      indexer_threshold<Threads>(x, bins, wanted, tid, lane, sg);
-      prefix |= x.threshold[0] << shift;
-      prefix_mask |= (bins - 1) << shift;
-      wanted = x.threshold[1];
-      all = x.threshold[2] != 0;
-    }
+    indexer_radix_select<kSelectBits>(
+        x, 30 - int(kSelectBits), prefix, prefix_mask, wanted, all,
+        [&](uint bins, uint shift, uint cur_prefix, uint cur_mask, uint cur_wanted) {
+          indexer_histogram_pass<Threads, true>(s, complete, bins, shift, cur_prefix, cur_mask, x, tid, lane);
+          indexer_threshold<Threads>(x, bins, cur_wanted, tid, lane, sg);
+        });
   }
   // Exact fallback bitmap pass (only when bin0 > kCandidates or exact tie at rank top_blocks).
   const uint per = (words + kSimdgroups - 1) / kSimdgroups;
@@ -1086,33 +1103,14 @@ kernel void block_indexer_select_thresh_tree(device const SplashTreeRow *tree [[
   if (complete <= p.top_blocks) return;
   device uchar *row_scratch = indexer_select_row_scratch(scratch, row);
   device const uint *shard_hists = reinterpret_cast<device const uint *>(row_scratch);
-  uint run[kRun];
-  uint local = 0;
-  for (uint j = 0; j < kRun; ++j) {
-    const uint bin = kShardBins - 1 - (tid * kRun + j);
-    uint sum = 0;
-    for (uint s_idx = 0; s_idx < p.select_shards; ++s_idx)
-      sum += shard_hists[ulong(s_idx) * kShardBins + bin];
-    run[j] = sum;
-    local += sum;
-  }
-  const uint inclusive = simd_prefix_inclusive_sum(local);
-  if (lane == 31) simd_counts[sg] = inclusive;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint above = inclusive - local;
-  for (uint g = 0; g < sg; ++g) above += simd_counts[g];
-  if (above < p.top_blocks && above + local >= p.top_blocks) {
-    for (uint j = 0; j < kRun; ++j) {
-      if (above + run[j] >= p.top_blocks) {
-        const uint tbin = kShardBins - 1 - (tid * kRun + j);
-        const uint wanted = p.top_blocks - above;
-        *reinterpret_cast<device uint4 *>(row_scratch + BLOCK_INDEXER_SELECT_META_OFFSET) =
-            uint4(tbin, wanted, run[j] == wanted ? 1u : 0u, run[j]);
-        break;
-      }
-      above += run[j];
-    }
-  }
+  indexer_find_threshold<kRun>(
+      simd_counts, kShardBins, p.top_blocks, tid, lane, sg,
+      [&](uint bin) {
+        uint sum = 0;
+        for (uint s_idx = 0; s_idx < p.select_shards; ++s_idx) sum += shard_hists[ulong(s_idx) * kShardBins + bin];
+        return sum;
+      },
+      [&](uint4 meta) { *reinterpret_cast<device uint4 *>(row_scratch + BLOCK_INDEXER_SELECT_META_OFFSET) = meta; });
   if (tid == 0) {
     device atomic_uint *cand_count =
         reinterpret_cast<device atomic_uint *>(row_scratch + BLOCK_INDEXER_SELECT_COUNT_OFFSET);
@@ -1240,24 +1238,9 @@ kernel void block_indexer_select_tree(device const float *scores [[buffer(0)]],
             reinterpret_cast<device const uint2 *>(row_scratch + BLOCK_INDEXER_SELECT_CANDS_OFFSET);
         const uint count = atomic_load_explicit(cand_count_ptr, memory_order_relaxed);
         constexpr uint kFastBits = 8;
-        for (int high = 19; high >= 0 && !all; high -= int(kFastBits)) {
-          const uint width = min(kFastBits, uint(high) + 1), shift = uint(high) + 1 - width;
-          const uint bins = 1u << width;
-          atomic_store_explicit(&scratch.histogram[tid], 0u, memory_order_relaxed);
-          threadgroup_barrier(mem_flags::mem_threadgroup);
-          for (uint i = tid; i < count; i += kShardThreads) {
-            const uint v = cands[i].x;
-            if ((v & prefix_mask) == prefix)
-              atomic_fetch_add_explicit(&scratch.histogram[(v >> shift) & (bins - 1)], 1u, memory_order_relaxed);
-          }
-          threadgroup_barrier(mem_flags::mem_threadgroup);
-          indexer_fast_threshold(scratch.histogram, scratch.simd_counts, scratch.threshold, bins, wanted, tid, lane,
-                                 sg);
-          prefix |= scratch.threshold[0] << shift;
-          prefix_mask |= (bins - 1) << shift;
-          wanted = scratch.threshold[1];
-          all = scratch.threshold[2] != 0;
-        }
+        indexer_radix_fast_select<kShardThreads, kFastBits>(
+            scratch, count, 19, prefix, prefix_mask, wanted, all, tid, lane, sg,
+            [&](uint i, thread uint &v) { return (v = cands[i].x), true; });
         device atomic_uint *bits_atomic = reinterpret_cast<device atomic_uint *>(bits);
         for (uint i = tid; i < count; i += kShardThreads) {
           const uint2 entry = cands[i];
@@ -1268,28 +1251,13 @@ kernel void block_indexer_select_tree(device const float *scores [[buffer(0)]],
         if (!all) {
           uint tie_prefix = 0, tie_mask = 0, tie_wanted = wanted;
           bool tie_all = false;
-          for (int high = 30; high >= 0 && !tie_all; high -= int(kFastBits)) {
-            const uint width = min(kFastBits, uint(high) + 1), shift = uint(high) + 1 - width;
-            const uint bins = 1u << width;
-            atomic_store_explicit(&scratch.histogram[tid], 0u, memory_order_relaxed);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint i = tid; i < count; i += kShardThreads) {
-              const uint2 entry = cands[i];
-              if ((entry.x & prefix_mask) == prefix) {
-                const uint inv_b = 0x7fffffffu - entry.y;
-                if ((inv_b & tie_mask) == tie_prefix)
-                  atomic_fetch_add_explicit(&scratch.histogram[(inv_b >> shift) & (bins - 1)], 1u,
-                                            memory_order_relaxed);
-              }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            indexer_fast_threshold(scratch.histogram, scratch.simd_counts, scratch.threshold, bins, tie_wanted, tid,
-                                   lane, sg);
-            tie_prefix |= scratch.threshold[0] << shift;
-            tie_mask |= (bins - 1) << shift;
-            tie_wanted = scratch.threshold[1];
-            tie_all = scratch.threshold[2] != 0;
-          }
+          indexer_radix_fast_select<kShardThreads, kFastBits>(
+              scratch, count, 30, tie_prefix, tie_mask, tie_wanted, tie_all, tid, lane, sg,
+              [&](uint i, thread uint &inv_b) {
+                const uint2 entry = cands[i];
+                inv_b = 0x7fffffffu - entry.y;
+                return (entry.x & prefix_mask) == prefix;
+              });
           for (uint i = tid; i < count; i += kShardThreads) {
             const uint2 entry = cands[i];
             if ((entry.x & prefix_mask) == prefix && ((0x7fffffffu - entry.y) & tie_mask) >= tie_prefix)

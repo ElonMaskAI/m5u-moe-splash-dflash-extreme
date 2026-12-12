@@ -15,6 +15,7 @@ constant constexpr uint kSimdgroups = kRowThreads / 32;
 constant constexpr uint kStreams = HYPER_CONNECTION_MAXIMUM_STREAMS;
 
 // The sums of `values` (one per stream) over the threadgroup, in every thread.
+template <bool kTrailingBarrier = true>
 inline void reduce_streams(thread float (&values)[kStreams], uint streams, threadgroup float *scratch,
                            uint lane, uint sg) {
   for (uint s = 0; s < streams; ++s) {
@@ -27,5 +28,6 @@ inline void reduce_streams(thread float (&values)[kStreams], uint streams, threa
     for (uint g = 0; g < kSimdgroups; ++g) total += scratch[g * kStreams + s];
     values[s] = total;
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if constexpr (kTrailingBarrier)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 }

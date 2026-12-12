@@ -23,6 +23,13 @@
 namespace splash::ops {
 namespace {
 
+struct ConcurrentScope final {
+  metal::CommandGraph &graph;
+  bool active;
+  ConcurrentScope(metal::CommandGraph &g, bool on) : graph(g), active(on && !g.inConcurrentRegion()) { if (active) graph.beginConcurrent(); }
+  ~ConcurrentScope() { if (active) graph.endConcurrent(); }
+};
+
 // The segments one fused decode dispatch runs.
 constexpr size_t kFusedSegments = std::extent_v<decltype(GgufDecodeFusedParams::cols)>;
 static_assert(QUANT_TILE_ROWS % GGUF_TILE_COLUMNS == 0, "an int8 prefill column tile lies inside one plane tile");
@@ -222,10 +229,11 @@ void LinearPlan::requireConfiguration() const {
   if (c.spread && c.tile != LinearTile::GgufStaged)
     throw std::invalid_argument("only the staged block tile spreads its walks");
   if (workload_.epilogue == LinearEpilogue::HyperLow && c.tile != LinearTile::GgufColumn &&
-      c.tile != LinearTile::GgufMatrix)
-    throw std::invalid_argument("only the column and matrix block tiles run the hyper-connection low step");
+      c.tile != LinearTile::GgufMatrix && c.tile != LinearTile::GgufPrefillInt8)
+    throw std::invalid_argument("only the column, matrix and int8 prefill block tiles run the hyper-connection low step");
   if (workload_.epilogue == LinearEpilogue::HyperMix &&
-      ((c.tile != LinearTile::GgufColumn && c.tile != LinearTile::GgufMatrix && c.tile != LinearTile::GgufPrefill) ||
+      ((c.tile != LinearTile::GgufColumn && c.tile != LinearTile::GgufMatrix && c.tile != LinearTile::GgufPrefill &&
+        c.tile != LinearTile::GgufPrefillInt8) ||
        c.splits != 1 || workload_.matrix.outputSize % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS)))
     throw std::invalid_argument(
         "only unsplit column, matrix and prefill block tiles of whole stream tiles run the hyper-connection mix");
@@ -359,15 +367,20 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
     throw std::invalid_argument("only a rotated PQ2_0 projection takes int8 activations");
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
   if (std::any_of(segments.begin(), segments.end(), [](const QuantizedSegment &s) { return s.isFloat(); })) {
-    // The quantized segments, which precede the float ones, run the plan's tiles.
-    addGgufFloatSegments(graph, b, p, plan);
+    if (w.epilogue != LinearEpilogue::None) throw std::invalid_argument("float segments take no epilogue");
     BlockWeights weights{segments};
     std::erase_if(weights.segments, [](const QuantizedSegment &s) { return s.isFloat(); });
-    if (!weights.segments.empty()) {
-      Projection quantized(p.outputSize, p.inputSize, std::move(weights));
-      quantized.rotation = p.rotation;
-      addGguf(graph, b, quantized, plan, gate);
-    }
+    if (weights.segments.empty()) { addGgufFloatSegments(graph, b, p, plan); return; }
+    const LinearTile tile = plan.configuration().tile;
+    const bool prepared = b.prepared.source.sameView(b.input) &&
+        b.prepared.layout == (tile == LinearTile::GgufRegister ? LinearInput::Table16 : LinearInput::PrefillInt8);
+    const bool singleWave = !p.rotation && !gate &&
+        ((tile != LinearTile::GgufRegister && tile != LinearTile::GgufPrefillInt8) || prepared);
+    Projection quantized(p.outputSize, p.inputSize, std::move(weights));
+    quantized.rotation = p.rotation;
+    const ConcurrentScope concurrent(graph, singleWave);
+    addGgufFloatSegments(graph, b, p, plan);
+    addGguf(graph, b, quantized, plan, gate);
     return;
   }
   if (p.rotation) {
@@ -498,6 +511,7 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
   }
   if (w.epilogue == LinearEpilogue::GateUp && segments.size() != 1)
     throw std::invalid_argument("block gate/up takes single tensors");
+  const ConcurrentScope concurrent(graph, segments.size() > 1);
   for (const QuantizedSegment &s : segments) addDecodeTensor(b, w.epilogue, s, gate, tensor);
 }
 
@@ -522,6 +536,7 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
     metal::InlineVector<uint32_t, kFusedSegments> formats;
     for (const QuantizedSegment &s : segments)
       if (std::find(formats.begin(), formats.end(), s.formatId) == formats.end()) formats.push_back(s.formatId);
+    const ConcurrentScope concurrent(graph, formats.size() > 1);
     for (const uint32_t format : formats) {
       SegmentOrder group;
       for (const QuantizedSegment &s : segments)
@@ -560,6 +575,7 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
     specializeFormats(graph, std::array{&s});
     return;
   }
+  const ConcurrentScope concurrent(graph, p.blocks().segments.size() > 1);
   for (const QuantizedSegment &s : p.blocks().segments) {
     metal::BufferList bindings{b.input, s.plane0, s.plane1Slot(), s.meta, b.output};
     if (w.epilogue != LinearEpilogue::None) bindings.push_back(epilogueInput(b, w.epilogue));
@@ -590,7 +606,23 @@ void Linear::addGgufPrefillInt8(metal::CommandGraph &graph, const LinearBuffers 
       throw std::invalid_argument(std::string("the int8 prefill tile does not take ") + s.name() + " weights");
   if (b.prepared.layout != LinearInput::PrefillInt8 || !b.prepared.source.sameView(b.input))
     addGgufPrefillInt8Quantize(graph, b.input, b.scratch.input, b.scratch.sums, k, w.rows, storage);
+  if (w.epilogue == LinearEpilogue::HyperMix) {
+    const std::vector<QuantizedSegment> &segments = p.blocks().segments;
+    if (segments.size() != 1 || p.planeInputs() ||
+        n % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS) ||
+        segments.front().outputSize != n || segments.front().columnOffset != 0)
+      throw std::invalid_argument("hyper-connection mix takes a single quantized segment of whole stream tiles");
+    const QuantizedSegment &s = segments.front();
+    const uint32_t hidden = n / HYPER_CONNECTION_MAXIMUM_STREAMS, columnTiles = hidden / 32u;
+    graph.add(std::string("gguf_prefill_int8_") + s.name() + "_u",
+              {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual},
+              GgufPrefillInt8Params{k, w.rows, storage, hidden, 0, k, columnTiles},
+              {GGUF_PREFILL_INT8_WALK, (columnTiles * rowTiles + GGUF_PREFILL_INT8_WALK - 1) / GGUF_PREFILL_INT8_WALK, 1},
+              {HYPER_CONNECTION_MAXIMUM_STREAMS * 32u, 1, 1});
+    return;
+  }
   const std::string epilogue(1, epilogueSuffix(w.epilogue));
+  const ConcurrentScope concurrent(graph, p.blocks().segments.size() > 1);
   for (const QuantizedSegment &s : p.blocks().segments) {
     const uint32_t columnTiles = s.outputSize / GGUF_TILE_COLUMNS;
     graph.add(std::string("gguf_prefill_int8_") + s.name() + "_" + epilogue,
@@ -654,6 +686,7 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
     addDecodeTensor(b, w.epilogue, segments.front(), gate, tensor);
     return;
   }
+  const ConcurrentScope concurrent(graph, segments.size() > 1);
   for (const QuantizedSegment &s : segments) tensor(s, epilogueSuffix(w.epilogue), b.output, b.output);
 }
 
@@ -705,6 +738,7 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
     specializeFormats(graph, std::array{&s});
     return;
   }
+  const ConcurrentScope concurrent(graph, segments.size() > 1);
   for (const QuantizedSegment &s : segments) {
     if (w.epilogue == LinearEpilogue::Residual) {
       add("gguf_column_r", {b.input, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual}, s);
@@ -786,6 +820,7 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
     specializeFormats(graph, order);
     return;
   }
+  const ConcurrentScope concurrent(graph, segments.size() > 1);
   for (const QuantizedSegment &s : segments)
     tensor(s, epilogueSuffix(w.epilogue), b.output, epilogueInput(b, w.epilogue));
 }
@@ -796,6 +831,8 @@ void Linear::addGgufFloatSegments(metal::CommandGraph &graph, const LinearBuffer
                                     const Projection &p, const LinearPlan &plan) const {
   const LinearWorkload w = plan.workload();
   if (w.epilogue != LinearEpilogue::None) throw std::invalid_argument("float segments take no epilogue");
+  const ConcurrentScope concurrent(graph, std::count_if(p.blocks().segments.begin(), p.blocks().segments.end(),
+                                                        [](const QuantizedSegment &s) { return s.isFloat(); }) > 1);
   for (const QuantizedSegment &s : p.blocks().segments)
     if (s.isFloat())
       addGgufFloat(graph, b.input, s, b.output, w.rows, w.matrix.outputSize, s.columnOffset, plan.destination(),
@@ -833,20 +870,28 @@ bool Linear::tryAddHyperMix(metal::CommandGraph &graph, const Projection &up, co
 }
 
 bool Linear::takesHyperLow(const LinearPlan &plan, const Projection &p) noexcept {
-  const LinearTile tile = plan.configuration().tile;
+  const LinearConfig &config = plan.configuration();
+  const LinearTile tile = config.tile;
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
-  return (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix) &&
-         plan.destination() == FloatOutput::BFloat16 &&
-         std::none_of(segments.begin(), segments.end(), [](const QuantizedSegment &s) { return s.isFloat(); });
+  const bool int8Prefill = tile == LinearTile::GgufPrefillInt8;
+  return (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix || int8Prefill) &&
+         (!int8Prefill || config.splits == 1) && plan.destination() == FloatOutput::BFloat16 && !p.planeInputs() &&
+         !segments.empty() &&
+         std::none_of(segments.begin(), segments.end(), [&](const QuantizedSegment &s) {
+           return s.isFloat() || (int8Prefill && !quant_prefill_int8_format(s.formatId));
+         });
 }
 
 bool Linear::takesHyperMix(const LinearPlan &plan, const Projection &p) noexcept {
   const LinearConfig &config = plan.configuration();
   const LinearTile tile = config.tile;
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
-  return (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix || tile == LinearTile::GgufPrefill) &&
+  return (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix ||
+          tile == LinearTile::GgufPrefill || tile == LinearTile::GgufPrefillInt8) &&
          config.splits == 1 && plan.input() == LinearInput::Plain && plan.destination() == FloatOutput::BFloat16 &&
          segments.size() == 1 && !segments.front().isFloat() && !p.planeInputs() &&
+         segments.front().outputSize == p.outputSize && segments.front().columnOffset == 0 &&
+         (tile != LinearTile::GgufPrefillInt8 || quant_prefill_int8_format(segments.front().formatId)) &&
          p.outputSize % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS) == 0;
 }
 
@@ -884,6 +929,7 @@ void Linear::addWideMatrixHead(metal::CommandGraph &graph, metal::MetalBuffer in
   const auto [partials, counters] = splitScratch({.output = output, .scratch = scratch}, splits);
   const std::string suffix = rows <= kMaximumStagedRows ? "_m128" : "_m256";
   const std::string kernel = kernelInstance("gguf_matrix_a", projection.destination) + suffix;
+  const ConcurrentScope concurrent(graph, projection.blocks().segments.size() > 1);
   for (const QuantizedSegment &s : projection.blocks().segments) {
     graph.add(kernel, {input, s.plane0, s.plane1Slot(), s.meta, output, partials, counters},
               GgufColumnParams{rows, k, n, s.columnOffset, s.formatId, splits},
@@ -950,12 +996,15 @@ void Linear::addGreedyArgmax(metal::CommandGraph &graph, GreedyArgmaxBuffers buf
                               : rows <= kMaximumStagedRows ? kMaximumStagedRows
                                                            : kMaximumWideMatrixRows;
   const std::string kernel = "gguf_matrix_greedy_m" + std::to_string(suffixRows);
-  for (const QuantizedSegment &s : projection.blocks().segments) {
-    graph.add(kernel,
-              {buffers.input, s.plane0, s.plane1Slot(), s.meta, buffers.shardScratch, partials, counters},
-              GgufGreedyArgmaxParams{rows, k, n, s.columnOffset, s.formatId, splits, finish.tokens, finish.softcap},
-              {s.outputSize / GGUF_COLUMN_COLUMNS, splits, 1u}, {GGUF_COLUMN_THREADS, 1u, 1u});
-    specializeFormats(graph, std::array{&s});
+  {
+    const ConcurrentScope concurrent(graph, projection.blocks().segments.size() > 1);
+    for (const QuantizedSegment &s : projection.blocks().segments) {
+      graph.add(kernel,
+                {buffers.input, s.plane0, s.plane1Slot(), s.meta, buffers.shardScratch, partials, counters},
+                GgufGreedyArgmaxParams{rows, k, n, s.columnOffset, s.formatId, splits, finish.tokens, finish.softcap},
+                {s.outputSize / GGUF_COLUMN_COLUMNS, splits, 1u}, {GGUF_COLUMN_THREADS, 1u, 1u});
+      specializeFormats(graph, std::array{&s});
+    }
   }
   const metal::MetalBuffer &tokensOut = writeTokens ? buffers.outputTokens : buffers.argmaxIndices;
   graph.add("gguf_greedy_argmax_finalize",
@@ -994,9 +1043,12 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, const Qu
 // its last projection bind that one's buffers again and take no columns.
 void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::span<const FloatProjection> projections,
                   uint32_t rows, FloatOutput type) {
-  const uint32_t k = projections.empty() ? 0 : projections.front().weights->inputSize;
+  if (projections.empty() || !projections.front().weights)
+    throw std::invalid_argument("invalid float projection");
+  const uint32_t k = projections.front().weights->inputSize;
   if (!rows || !k || k % 8) throw std::invalid_argument("invalid float projection");
   for (const FloatProjection &p : projections) {
+    if (!p.weights) throw std::invalid_argument("invalid float projection");
     const QuantizedSegment &w = *p.weights;
     const uint32_t n = w.outputSize;
     if (!w.isFloat() || w.inputSize != k || !n || n % 8 || p.outOffset + uint64_t{n} > p.outStride ||
@@ -1010,6 +1062,23 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::spa
                  "float projection output");
   }
   requireBytes(input, uint64_t{rows} * k * 2, "float projection input");
+  size_t firstGroup = 1;
+  while (firstGroup < projections.size() && firstGroup < GGUF_FLOAT_PROJECTIONS &&
+         projections[firstGroup].weights->formatId == projections[0].weights->formatId &&
+         projections[firstGroup].tile == projections[0].tile) ++firstGroup;
+  bool concurrent = firstGroup < projections.size();
+  for (size_t i = 0; concurrent && i < projections.size(); ++i) {
+    concurrent = !projections[i].output.overlaps(input);
+    for (size_t j = i + 1; concurrent && j < projections.size(); ++j) {
+      const FloatProjection &a = projections[i], &b = projections[j];
+      concurrent = !a.output.overlaps(b.weights->plane0) && !b.output.overlaps(a.weights->plane0) &&
+          (!a.output.overlaps(b.output) ||
+           (a.output.sameView(b.output) && a.outStride == b.outStride &&
+            (a.outOffset + uint64_t{a.weights->outputSize} <= b.outOffset ||
+             b.outOffset + uint64_t{b.weights->outputSize} <= a.outOffset)));
+    }
+  }
+  const ConcurrentScope scope(graph, concurrent);
   for (size_t first = 0; first < projections.size();) {
     const FloatProjection &lead = projections[first];
     size_t count = 1;

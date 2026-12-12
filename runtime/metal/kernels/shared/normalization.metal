@@ -207,18 +207,20 @@ inline void norm_rms_staged_row(device const bfloat4 *input, device const WV *we
   for (uint column = tid; column < vectors; column += SPLASH_STAGED_NORM_THREADS)
     output[row * vectors + column] = bfloat4((float4(stage[column]) * inverse) * float4(weight[column]));
 }
-#define NORM_RMS_STAGED(Name, WV) \
+#define NORM_RMS_STAGED(Name, Width, WV) \
   kernel void Name(device const bfloat4 *input [[buffer(0)]], \
       device const WV *weight [[buffer(1)]], device bfloat4 *output [[buffer(2)]], \
       constant uint &width [[buffer(3)]], uint row [[threadgroup_position_in_grid]], \
       uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], \
       uint sg [[simdgroup_index_in_threadgroup]]) { \
-    threadgroup bfloat4 stage[SPLASH_STAGED_NORM_WIDTH / 4]; \
+    threadgroup bfloat4 stage[(Width) / 4]; \
     threadgroup float reductions[SPLASH_STAGED_NORM_THREADS / 32]; \
     norm_rms_staged_row(input, weight, output, width, row, tid, lane, sg, stage, reductions); \
   }
-NORM_RMS_STAGED(norm_rms_staged, bfloat4)
-NORM_RMS_STAGED(norm_rms_staged_f32, packed_float4)
+NORM_RMS_STAGED(norm_rms_staged, SPLASH_STAGED_NORM_WIDTH, bfloat4)
+NORM_RMS_STAGED(norm_rms_staged_f32, SPLASH_STAGED_NORM_WIDTH, packed_float4)
+NORM_RMS_STAGED(norm_rms_staged_2560, 2560u, bfloat4)
+NORM_RMS_STAGED(norm_rms_staged_2560_f32, 2560u, packed_float4)
 #undef NORM_RMS_STAGED
 
 // Keep the ordinary output for non-matrix consumers, and emit the consumer's

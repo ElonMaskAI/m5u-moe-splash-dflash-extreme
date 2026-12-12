@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace splash::ops {
 
@@ -489,6 +490,11 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
   // them that reads one is a dispatch of its own, on the planned dispatch's
   // partial slots.
   // A dispatch's sequences are the plan's from its first on (group).
+  struct PreparedRun {
+    std::string splitPipeline; metal::BufferList split, reduce; kv::AttentionParams params;
+    std::shared_ptr<const std::vector<metal::MetalBuffer>> tables; metal::DispatchSize splitGroups, reduceGroups;
+    uint32_t nextSlot;
+  };
   const auto encode = [&](const AttentionPlan::Dispatch &dispatch, SplashKvLayer layer, uint32_t firstSlot) {
     kv::AttentionParams params{.sequences = dispatch.sequences,
                                .first_sequence = dispatch.sequence[0],
@@ -547,13 +553,17 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       reduce.push_back(counts);
     }
     if (plan.sinks) reduce.push_back(sinks);
-    graph.add(std::string(plan.splitPipeline(static_cast<bool>(blocks.locations))), std::move(split), params,
-              plan.splitGroups(dispatch));
-    graph.addresses(laneAddressTable(std::span(tables).first(dispatch.sequences)), /*writes=*/false);
-    graph.add(reducePipeline, std::move(reduce), params, plan.reduceGroups(dispatch), reduceThreads(plan.layout));
-    return slot;
+    return PreparedRun{std::string(plan.splitPipeline(static_cast<bool>(blocks.locations))), std::move(split),
+                       std::move(reduce), params, laneAddressTable(std::span(tables).first(dispatch.sequences)),
+                       plan.splitGroups(dispatch), plan.reduceGroups(dispatch), slot};
   };
+  const auto emitSplit = [&](PreparedRun &r) {
+    graph.add(std::move(r.splitPipeline), std::move(r.split), r.params, r.splitGroups);
+    graph.addresses(std::move(r.tables), /*writes=*/false);
+  };
+  const auto emitReduce = [&](PreparedRun &r) { graph.add(reducePipeline, std::move(r.reduce), r.params, r.reduceGroups, reduceThreads(plan.layout)); };
   for (const AttentionPlan::Dispatch &dispatch : plan.dispatches()) {
+    std::vector<PreparedRun> runs;
     uint32_t slot = 0;
     for (uint32_t first = 0, end = 0; first < dispatch.sequences; first = end) {
       const SplashKvLayer layer = histories[dispatch.sequence[first]].kv;
@@ -566,7 +576,26 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
         run.splits = std::max(run.splits, sequence.splits);
         run.slots += tiles * sequence.splits;
       }
-      slot = encode(run, layer, slot);
+      PreparedRun r = encode(run, layer, slot);
+      slot = r.nextSlot;
+      if (first == 0 && end == dispatch.sequences) { emitSplit(r); emitReduce(r); break; }
+      runs.push_back(std::move(r));
+    }
+    if (runs.empty()) continue;
+    if (graph.inConcurrentRegion())
+      throw std::logic_error("PagedAttention::addAttention cannot run inside an active concurrent region");
+    struct Guard {
+      metal::CommandGraph &g;
+      Guard(metal::CommandGraph &graph) : g(graph) { g.beginConcurrent(); }
+      ~Guard() { if (g.inConcurrentRegion()) g.endConcurrent(); }
+    };
+    {
+      Guard wave(graph);
+      for (PreparedRun &r : runs) emitSplit(r);
+    }
+    {
+      Guard wave(graph);
+      for (PreparedRun &r : runs) emitReduce(r);
     }
   }
   return table ? PreparedInput{output.hidden, output.input} : PreparedInput{};

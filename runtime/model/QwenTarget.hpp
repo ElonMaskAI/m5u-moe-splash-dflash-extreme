@@ -682,6 +682,10 @@ protected:
     // not every row (planOutputRows): its state writes run on every row, its
     // output work on these alone, read row i as row i.
     std::vector<uint32_t> readRows{};
+    struct PendingAttention final {
+      const QwenAttentionWeights *mixer = nullptr; ops::PreparedInput input{}; std::optional<uint32_t> draftCaptureId{};
+    } pendingAttention{};
+    bool copyLoopAnchor = false;
     // A decode step's own buffers; none for a prompt chunk.
     const QwenTargetDecodeBuffers *decode = nullptr;
     [[nodiscard]] uint32_t outputRows() const noexcept {
@@ -805,9 +809,11 @@ protected:
   // reads of spilled K/V. The normalized rows are as `normalized` describes,
   // the input projection's plan's (a table its producer wrote, or plain).
   void addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer, ops::PreparedInput normalized,
-                       BlockOutput output) const;
+                       BlockOutput output, bool inputProjected = false) const;
   void addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &mixer, ops::PreparedInput normalized,
-                       BlockOutput output, std::span<const ops::AttentionBlocks> blocks = {}) const;
+                       BlockOutput output, std::span<const ops::AttentionBlocks> blocks = {},
+                       bool preProjected = false) const;
+  void addAttentionProjection(PrefillStep &step, const QwenAttentionWeights &mixer, uint32_t layer) const;
   // The FFNs of a layer whose residual is one row of hiddenSize values: each
   // reads the RMS norm `norm` of the mixer's `residual` rows and adds its
   // output to them into `output`. A dense SwiGLU, in a prefill on the

@@ -61,27 +61,22 @@ using MoeExpertGgufKernel = void(device bfloat *, device const MoeTileDescriptor
                                  device uchar *, device uchar *, device bfloat *, device const uint *,
                                  device const float *, constant MoeGgufExpertParams &, constant ulong *, uint2, uint,
                                  uint);
-template [[host_name("moe_expert_gguf_m8_down")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<8, 1, 1>;
-template [[host_name("moe_expert_gguf_m16_down")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<16, 1, 1>;
-template [[host_name("moe_expert_gguf_m32_down")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<32, 1, 1>;
-template [[host_name("moe_expert_gguf_m8_down_s2")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<8, 2, 1>;
-template [[host_name("moe_expert_gguf_m16_down_s2")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<16, 2, 1>;
-template [[host_name("moe_expert_gguf_m32_down_s2")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<32, 2, 1>;
-template [[host_name("moe_expert_gguf_m8_down_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<8, 0, 1>;
-template [[host_name("moe_expert_gguf_m16_down_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<16, 0, 1>;
-template [[host_name("moe_expert_gguf_m32_down_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<32, 0, 1>;
-// The 8-row passes of two K partitions (moe_gguf_expert_tile), decode steps' (ops::MoeConfig::gateUpPartitions, downPartitions).
-template [[host_name("moe_expert_gguf_m8k2_down")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<8, 1, 2>;
-template [[host_name("moe_expert_gguf_m8k2_down_s2")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<8, 2, 2>;
-template [[host_name("moe_expert_gguf_m8k2_down_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<8, 0, 2>;
-// The 16-row passes of two K partitions (moe_gguf_expert_tile), decode steps' (ops::MoeConfig::gateUpPartitions, downPartitions).
-template [[host_name("moe_expert_gguf_m16k2_down")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<16, 1, 2>;
-template [[host_name("moe_expert_gguf_m16k2_down_s2")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<16, 2, 2>;
-template [[host_name("moe_expert_gguf_m16k2_down_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<16, 0, 2>;
-// The 64-row passes, here and below, of a routing of one shared slice or none: two slices' (Flint's), whose prefill
-// chunks average at most 48 routes an expert (ops::selectMoe), run none (ops::MoePlan refuses them).
-template [[host_name("moe_expert_gguf_m64_down")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<64, 1, 1>;
-template [[host_name("moe_expert_gguf_m64_down_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<64, 0, 1>;
+#define MOE_DOWN(Name, R, S, P)                                                                                \
+  template [[host_name(#Name)]] kernel MoeExpertGgufKernel moe_expert_gguf_down<R, S, P>;
+#define MOE_DOWN_BASE(R, Tag, P)                                                                               \
+  MOE_DOWN(moe_expert_gguf_##Tag##_down, R, 1, P)                                                              \
+  MOE_DOWN(moe_expert_gguf_##Tag##_down_s0, R, 0, P)
+#define MOE_DOWN_ALL(R, Tag, P)                                                                                \
+  MOE_DOWN_BASE(R, Tag, P)                                                                                     \
+  MOE_DOWN(moe_expert_gguf_##Tag##_down_s2, R, 2, P)
+// 8- and 16-row two-K-partition decode steps (ops::MoeConfig::gateUpPartitions, downPartitions) and 64-row passes
+// of one shared slice or none (two slices' run none: ops::selectMoe, ops::MoePlan).
+#define MOE_GGUF_PASSES(ALL, BASE)                                                                             \
+  ALL(8, m8, 1) ALL(16, m16, 1) ALL(32, m32, 1) ALL(8, m8k2, 2) ALL(16, m16k2, 2) BASE(64, m64, 1)
+MOE_GGUF_PASSES(MOE_DOWN_ALL, MOE_DOWN_BASE)
+#undef MOE_DOWN_ALL
+#undef MOE_DOWN_BASE
+#undef MOE_DOWN
 
 // The gate and up passes in one (ops/MoE.cpp): threadgroup (x, y) runs a gate simdgroup and an up simdgroup on the same
 // 32 columns of tile y, grid (N / 32, tiles), each through its own stage in its own pass's formats, as in
@@ -283,76 +278,23 @@ using MoeExpertGgufGateUpKernel = void(device bfloat *, device const MoeTileDesc
                                        device uchar *, device bfloat *, device const uint *, device const float *,
                                        device const uint *, constant MoeGgufGateUpParams &, constant ulong *, uint2,
                                        uint, uint);
-template [[host_name("moe_expert_gguf_m8_gate_up")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<8, 1, 1, MoeSiluGate, 1>;
-// The 16-row passes, a decode step's of 9 to 16 rows on a GPU whose narrow
-// steps hold them (ops::selectMoe).
-template [[host_name("moe_expert_gguf_m16_gate_up")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<16, 1, 1, MoeSiluGate, 1>;
-template [[host_name("moe_expert_gguf_m16_gate_up_mixed")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<16, 2, 1, MoeSiluGate, 1>;
-template [[host_name("moe_expert_gguf_m16_gate_up_s2")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<16, 1, 2, MoeSiluGate, 1>;
-template [[host_name("moe_expert_gguf_m16_gate_up_mixed_s2")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<16, 2, 2, MoeSiluGate, 1>;
-template [[host_name("moe_expert_gguf_m16_gate_up_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<16, 1, 0, SoftcappedSwiglu<4, 25>, 1>;
-template [[host_name("moe_expert_gguf_m16_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<16, 2, 0, SoftcappedSwiglu<4, 25>, 1>;
-template [[host_name("moe_expert_gguf_m32_gate_up")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<32, 1, 1, MoeSiluGate, 1>;
-template [[host_name("moe_expert_gguf_m8_gate_up_mixed")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<8, 2, 1, MoeSiluGate, 1>;
-template [[host_name("moe_expert_gguf_m32_gate_up_mixed")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<32, 2, 1, MoeSiluGate, 1>;
-template [[host_name("moe_expert_gguf_m8_gate_up_s2")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<8, 1, 2, MoeSiluGate, 1>;
-template [[host_name("moe_expert_gguf_m32_gate_up_s2")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<32, 1, 2, MoeSiluGate, 1>;
-template [[host_name("moe_expert_gguf_m8_gate_up_mixed_s2")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<8, 2, 2, MoeSiluGate, 1>;
-template [[host_name("moe_expert_gguf_m32_gate_up_mixed_s2")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<32, 2, 2, MoeSiluGate, 1>;
-template [[host_name("moe_expert_gguf_m64_gate_up")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<64, 1, 1, MoeSiluGate, 1>;
-template [[host_name("moe_expert_gguf_m64_gate_up_mixed")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<64, 2, 1, MoeSiluGate, 1>;
-// A compiled routing's softcapped activation (ops::kCompiledMoeRoutings), without a shared expert.
-template [[host_name("moe_expert_gguf_m8_gate_up_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<8, 1, 0, SoftcappedSwiglu<4, 25>, 1>;
-template [[host_name("moe_expert_gguf_m32_gate_up_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<32, 1, 0, SoftcappedSwiglu<4, 25>, 1>;
-template [[host_name("moe_expert_gguf_m8_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<8, 2, 0, SoftcappedSwiglu<4, 25>, 1>;
-template [[host_name("moe_expert_gguf_m32_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<32, 2, 0, SoftcappedSwiglu<4, 25>, 1>;
-template [[host_name("moe_expert_gguf_m64_gate_up_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<64, 1, 0, SoftcappedSwiglu<4, 25>, 1>;
-template [[host_name("moe_expert_gguf_m64_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<64, 2, 0, SoftcappedSwiglu<4, 25>, 1>;
-// The 8-row passes of two K partitions, decode steps' (ops::MoeConfig::gateUpPartitions, downPartitions).
-template [[host_name("moe_expert_gguf_m8k2_gate_up")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<8, 1, 1, MoeSiluGate, 2>;
-template [[host_name("moe_expert_gguf_m8k2_gate_up_mixed")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<8, 2, 1, MoeSiluGate, 2>;
-template [[host_name("moe_expert_gguf_m8k2_gate_up_s2")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<8, 1, 2, MoeSiluGate, 2>;
-template [[host_name("moe_expert_gguf_m8k2_gate_up_mixed_s2")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<8, 2, 2, MoeSiluGate, 2>;
-template [[host_name("moe_expert_gguf_m8k2_gate_up_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<8, 1, 0, SoftcappedSwiglu<4, 25>, 2>;
-template [[host_name("moe_expert_gguf_m8k2_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<8, 2, 0, SoftcappedSwiglu<4, 25>, 2>;
-// The 16-row passes of two K partitions, decode steps' (ops::MoeConfig::gateUpPartitions, downPartitions).
-template [[host_name("moe_expert_gguf_m16k2_gate_up")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<16, 1, 1, MoeSiluGate, 2>;
-template [[host_name("moe_expert_gguf_m16k2_gate_up_mixed")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<16, 2, 1, MoeSiluGate, 2>;
-template [[host_name("moe_expert_gguf_m16k2_gate_up_s2")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<16, 1, 2, MoeSiluGate, 2>;
-template [[host_name("moe_expert_gguf_m16k2_gate_up_mixed_s2")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<16, 2, 2, MoeSiluGate, 2>;
-template [[host_name("moe_expert_gguf_m16k2_gate_up_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<16, 1, 0, SoftcappedSwiglu<4, 25>, 2>;
-template [[host_name("moe_expert_gguf_m16k2_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<16, 2, 0, SoftcappedSwiglu<4, 25>, 2>;
+using MoeSoftcap4_25 = SoftcappedSwiglu<4, 25>;
+#define MOE_GATE_UP(Name, R, T, S, Act, P)                                                                     \
+  template [[host_name(#Name)]] kernel MoeExpertGgufGateUpKernel moe_expert_gguf_gate_up<R, T, S, Act, P>;
+#define MOE_GATE_UP_PAIR(Tag, Suffix, R, S, Act, P)                                                            \
+  MOE_GATE_UP(moe_expert_gguf_##Tag##_gate_up##Suffix, R, 1, S, Act, P)                                        \
+  MOE_GATE_UP(moe_expert_gguf_##Tag##_gate_up_mixed##Suffix, R, 2, S, Act, P)
+#define MOE_GATE_UP_BASE(R, Tag, P)                                                                            \
+  MOE_GATE_UP_PAIR(Tag, , R, 1, MoeSiluGate, P)                                                                \
+  MOE_GATE_UP_PAIR(Tag, _s0_softcap4_25, R, 0, MoeSoftcap4_25, P)
+#define MOE_GATE_UP_ALL(R, Tag, P)                                                                             \
+  MOE_GATE_UP_BASE(R, Tag, P)                                                                                  \
+  MOE_GATE_UP_PAIR(Tag, _s2, R, 2, MoeSiluGate, P)
+// 16-row passes serve 9-16-row decode steps (ops::selectMoe); _s0_softcap4_25 serves compiled softcapped routings
+// (ops::kCompiledMoeRoutings) without a shared expert; k2 variants split K across two partitions.
+MOE_GGUF_PASSES(MOE_GATE_UP_ALL, MOE_GATE_UP_BASE)
+#undef MOE_GATE_UP_ALL
+#undef MOE_GATE_UP_BASE
+#undef MOE_GATE_UP_PAIR
+#undef MOE_GATE_UP
+#undef MOE_GGUF_PASSES

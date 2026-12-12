@@ -105,35 +105,67 @@ inline uint gdn_output_head(uint head, bool tiled) {
   return tiled ? (head % HeadsPerKey) * KeyHeads + head / HeadsPerKey : head;
 }
 
-// Gated RMSNorm of the recurrent row of one task (token, value head), one
-// thread per dimension, stored at the head's output position. Prefill
-// dispatches one task per threadgroup; decode runs gdn_decode_gate, which
-// reproduces these rows bitwise. The norm weights are read in their stored
-// type W: bfloat for an MLX target's, float for a GGUF's F32 norms.
+// Gated RMSNorm of one row (HeadDim = 128 dimensions, 32g + lane per lane)
+// by one simdgroup without barriers or threadgroup scratch. Reassociation is
+// off so prefill_gdn_gate, gdn_decode_gate, and verify_gdn_gate_split produce
+// bitwise identical outputs; recurrent_row and hidden_row may alias.
+template <uint HeadDim, class RecurrentRow, class W>
+inline void gdn_gate_simdgroup_row(RecurrentRow recurrent_row,
+                                   device const bfloat *packed_z_row,
+                                   device const W *norm_weight,
+                                   device bfloat *hidden_row,
+                                   bool sigmoid_gate, uint lane,
+                                   threadgroup bfloat *shared_row = nullptr) {
+#pragma clang fp reassociate(off)
+  static_assert(HeadDim % 32 == 0, "one lane per 32 head dimensions");
+  constexpr uint Groups = HeadDim / 32;
+  bfloat gate[Groups];
+  W weight[Groups];
+  float value[Groups];
+  for (uint g = 0; g < Groups; ++g) {
+    const uint dim = 32 * g + lane;
+    gate[g] = packed_z_row[dim];
+    weight[g] = norm_weight[dim];
+    value[g] = float(recurrent_row[dim]);
+  }
+  float total = 0.0f;
+  for (uint g = 0; g < Groups; ++g)
+    total += simd_sum(value[g] * value[g]);
+  const float inverse = rsqrt(total / HeadDim + kRmsEpsilon);
+  for (uint g = 0; g < Groups; ++g) {
+    const uint dim = 32 * g + lane;
+    const bfloat normalized = bfloat((value[g] * inverse) * float(weight[g]));
+    const float z = float(gate[g]);
+    // Qwen3.5 gates by silu(z), the Qwen4 architecture by sigmoid(z).
+    const bfloat gated = bfloat((float(normalized) * (sigmoid_gate ? 1.0f : z)) /
+                                (1.0f + fast::exp2(-1.44269504089f * z)));
+    hidden_row[dim] = gated;
+    if (shared_row)
+      shared_row[dim] = gated;
+  }
+}
+
+// Gated RMSNorm of four consecutive (token, value head) tasks per 128-thread
+// threadgroup (one task per simdgroup, zero barriers, zero threadgroup memory).
+// ValueHeads is a multiple of 4 for every compiled geometry, so every task in
+// the grid lies within tokens * ValueHeads.
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
           uint PackedWidth, class W>
-inline void
-gdn_gate_phase(device const bfloat *recurrent, device const bfloat *packed,
-               device const W *norm_weight, device bfloat *hidden, uint task,
-               bool tiled, threadgroup float *scratch, uint thread_index,
-               uint lane, uint simd_group, bool sigmoid_gate = false) {
-  constexpr uint Simdgroups = 4, ZOffset = ConvDim;
-  static_assert(HeadDim == Simdgroups * 32, "one thread per dimension");
-  uint token = task / ValueHeads;
-  uint head = task % ValueHeads;
-  ulong base = ulong(task) * HeadDim;
-  ulong hidden_base =
+inline void gdn_gate_phase(device const bfloat *recurrent,
+                           device const bfloat *packed,
+                           device const W *norm_weight, device bfloat *hidden,
+                           uint group, bool tiled, uint lane, uint simd_group,
+                           bool sigmoid_gate = false) {
+  static_assert(ValueHeads % 4 == 0, "four tasks per threadgroup tile every token");
+  const uint task = group * 4 + simd_group;
+  const uint token = task / ValueHeads;
+  const uint head = task % ValueHeads;
+  const ulong hidden_base =
       (ulong(token) * ValueHeads +
        gdn_output_head<KeyHeads, ValueHeads>(head, tiled)) *
       HeadDim;
-  float value = float(recurrent[base + thread_index]);
-  const float inverse = rms_inverse_of_sums<Simdgroups>(
-      value * value, HeadDim, scratch, thread_index, lane, simd_group);
-  bfloat normalized =
-      bfloat(value * inverse * float(norm_weight[thread_index]));
-  float gate = float(packed[token * PackedWidth + ZOffset + head * HeadDim +
-                            thread_index]);
-  // Qwen3.5 gates by silu(z), the Qwen4 architecture by sigmoid(z).
-  float gated = sigmoid_gate ? splash_sigmoid(gate) : splash_silu(gate);
-  hidden[hidden_base + thread_index] = bfloat(float(normalized) * gated);
+  gdn_gate_simdgroup_row<HeadDim>(
+      recurrent + ulong(task) * HeadDim,
+      packed + ulong(token) * PackedWidth + ConvDim + head * HeadDim,
+      norm_weight, hidden + hidden_base, sigmoid_gate, lane);
 }

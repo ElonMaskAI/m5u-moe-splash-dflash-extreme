@@ -300,29 +300,46 @@ void Sampling::addSelection(metal::CommandGraph &graph, const TargetSamplingPara
   // past a lane's rows, return at once.
   const uint32_t most = rows.laneCap;
   const uint32_t all = lanes >= 32 ? ~uint32_t{0} : (uint32_t{1} << lanes) - 1;
-  if (params.sampling_mask != all) {
-    graph.add("decode_sample_argmax_sharded",
-              {buffers.logits, buffers.constraintMasks, buffers.argmaxValues, buffers.argmaxIndices,
-               buffers.laneRows},
-              params, {most * kTargetShards, lanes, 1});
-    graph.add("decode_sample_argmax_reduce",
-              {buffers.argmaxValues, buffers.argmaxIndices, buffers.outputTokens, buffers.laneRows}, params,
-              {most, lanes, 1}, {32, 1, 1});
+  const bool greedy = params.sampling_mask != all, sampled = params.sampling_mask != 0;
+  if ((greedy || sampled) && graph.inConcurrentRegion())
+    throw std::logic_error("Sampling::addSelection cannot run inside an active concurrent region");
+  struct Guard {
+    metal::CommandGraph &g;
+    bool active;
+    Guard(metal::CommandGraph &graph, bool on) : g(graph), active(on) { if (active) g.beginConcurrent(); }
+    ~Guard() { if (active && g.inConcurrentRegion()) g.endConcurrent(); }
+  };
+  const bool concurrent = greedy && sampled;
+  {
+    Guard wave(graph, concurrent);
+    if (greedy)
+      graph.add("decode_sample_argmax_sharded",
+                {buffers.logits, buffers.constraintMasks, buffers.argmaxValues, buffers.argmaxIndices,
+                 buffers.laneRows},
+                params, {most * kTargetShards, lanes, 1});
+    if (sampled)
+      graph.add("decode_sample_mass_sharded",
+                {buffers.logits, buffers.constraintMasks, buffers.partialMasses, buffers.laneRows}, params,
+                {most * kTargetShards, lanes, 1});
   }
-  if (params.sampling_mask) {
-    graph.add("decode_sample_mass_sharded",
-              {buffers.logits, buffers.constraintMasks, buffers.partialMasses, buffers.laneRows}, params,
-              {most * kTargetShards, lanes, 1});
-    graph.add("decode_sample_vocabulary_search",
-              {buffers.logits, buffers.constraintMasks, buffers.partialMasses, buffers.vocabularyRows,
-               buffers.laneRows},
-              params, {most, lanes, 1}, {kVocabularyThreads, 1, 1});
+  {
+    Guard wave(graph, concurrent);
+    if (greedy)
+      graph.add("decode_sample_argmax_reduce",
+                {buffers.argmaxValues, buffers.argmaxIndices, buffers.outputTokens, buffers.laneRows}, params,
+                {most, lanes, 1}, {32, 1, 1});
+    if (sampled)
+      graph.add("decode_sample_vocabulary_search",
+                {buffers.logits, buffers.constraintMasks, buffers.partialMasses, buffers.vocabularyRows,
+                 buffers.laneRows},
+                params, {most, lanes, 1}, {kVocabularyThreads, 1, 1});
+  }
+  if (sampled)
     graph.add("decode_sample_vocabulary_draw",
               {buffers.logits, buffers.constraintMasks, buffers.vocabularyRows, buffers.uniforms,
                buffers.outputTokens, buffers.vocabularyRanges, buffers.vocabularyArrivals, buffers.laneRows,
                buffers.treeRows, buffers.verifySources, buffers.candidates, buffers.treeDraws, buffers.treeNext},
               params, {most * kVocabularyGroups, lanes, 1}, {kVocabularyThreads, 1, 1});
-  }
   // Only a selection that reaches a lane's thinking cutoff dispatches it.
   const ThinkingCutoffs cutoffs = thinkingCutoffs(policies, vocabulary_, rows.laneCap, params.mask_row);
   if (!cutoffs.cutLanes)

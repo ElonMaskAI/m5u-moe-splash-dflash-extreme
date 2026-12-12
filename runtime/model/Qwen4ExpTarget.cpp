@@ -94,6 +94,61 @@ void addStreamCapture(metal::CommandGraph &graph, const QwenTargetGeometry &geom
                                       {destinationRow, capturedWidth, slot * width}, hyperShape(geometry), rows);
 }
 
+struct ConcurrentScope final {
+  metal::CommandGraph &graph;
+  bool active;
+  explicit ConcurrentScope(metal::CommandGraph &g, bool on = true) : graph(g), active(on) { if (active) graph.beginConcurrent(); }
+  ~ConcurrentScope() { if (active) graph.endConcurrent(); }
+};
+
+// Single concurrent-safe wave: no rotation/float/prepare/quantize RAW or multi-segment split-K scratch race.
+bool singleWaveProjection(const ops::Projection &p, const ops::LinearPlan &plan,
+                          const ops::PreparedInput &prepared, const metal::MetalBuffer &input) {
+  const auto &s = p.blocks().segments;
+  if (p.rotation || p.planeInputs() || s.empty() || plan.workload().epilogue != ops::LinearEpilogue::None ||
+      plan.destination() != ops::FloatOutput::BFloat16 ||
+      std::any_of(s.begin(), s.end(), [](const ops::QuantizedSegment &seg) { return seg.isFloat(); }))
+    return false;
+  if (const auto scratch = plan.scratchSize(); scratch.input)
+    return plan.input() == ops::LinearInput::Table16 && prepared.layout == ops::LinearInput::Table16 &&
+           prepared.source.sameView(input);
+  const auto c = plan.configuration();
+  return s.size() <= 1 || c.splits == 1 || c.decodeInt8 || plan.workload().rows <= ops::kMaximumDecodeTileRows ||
+         plan.scratchSize().counters > uint64_t{2} * (plan.workload().matrix.outputSize / GGUF_TILE_COLUMNS) * 4;
+}
+
+template <class Pending, class Capture>
+bool addAttentionPhase1(metal::CommandGraph &graph, const ops::Linear &linear, const QwenTargetPrefillBuffers &b,
+                        const Qwen4Scratch &h, uint32_t rows, const Pending &pending,
+                        const Qwen4IndexerWeights &indexer, metal::MetalBuffer keys, bool sparse, Capture &&capture) {
+  const auto addQkv = [&](const ops::LinearPlan &p) {
+    linear.add(graph, {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch, .prepared = pending.input}, pending.mixer->inputProjection, p);
+  };
+  std::optional<ops::LinearPlan> plan;
+  bool concurrentQkv = false;
+  if (pending.mixer && !(concurrentQkv = singleWaveProjection(pending.mixer->inputProjection, plan.emplace(linear.plan(pending.mixer->inputProjection, rows)), pending.input, b.normalized)))
+    addQkv(*plan);
+  const ConcurrentScope scope(graph, concurrentQkv || pending.draftCaptureId.has_value());
+  if (concurrentQkv) addQkv(*plan);
+  const bool direct = sparse ? (addIndexerProjections(graph, linear, b.normalized, indexer, h.indexerQuery, h.indexerKey, rows), false)
+                             : addIndexerKeyProjection(graph, linear, b.normalized, indexer, h.indexerKey, std::move(keys), rows);
+  if (pending.draftCaptureId) capture(*pending.draftCaptureId);
+  return direct;
+}
+
+void addIndexerPostProject(metal::CommandGraph &graph, const metal::MetalBackend &backend,
+                           const QwenTargetPrefillBuffers &b, const Qwen4Scratch &h, const Qwen4IndexerWeights &indexer,
+                           const QwenTargetGeometry &g, metal::MetalBuffer queries, metal::MetalBuffer keys,
+                           const ops::LayoutRows &layout, bool sparse, bool directKeys) {
+  const auto f32 = [&](const metal::MetalBuffer &buf, uint32_t w) { return backend.view(buf, 0, uint64_t{layout.rows} * w * 4); };
+  if (sparse)
+    ops::BlockIndexer::addProject(graph, f32(h.indexerQuery, g.indexerHeads * g.indexerHeadDimension),
+                                  f32(h.indexerKey, g.indexerHeadDimension), indexer.queryNorm, f32(b.ropeCos, g.rotaryPairs),
+                                  f32(b.ropeSin, g.rotaryPairs), std::move(queries), std::move(keys), b.laneRows, layout);
+  else if (!directKeys)
+    ops::BlockIndexer::addProjectKeys(graph, f32(h.indexerKey, g.indexerHeadDimension), std::move(keys), b.laneRows, layout);
+}
+
 } // namespace
 
 Qwen4ExpTarget::Qwen4ExpTarget(const Qwen4ExpWeights &weights, const QwenTargetGeometry &geometry,
@@ -179,13 +234,15 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   const ops::LinearScratch scratch = step.buffers.linearScratch;
   const ops::Linear &linear = this->linear(step);
   const ops::HyperShape hs = hyperShape(geometry_);
-  ops::HyperConnection::addNorm(step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs,
-                                mixRows, combines ? h.branch : metal::MetalBuffer{});
-  // The down projection's plan runs the low step as its epilogue where its
-  // tile takes it and the up projection reads the low rows plain: the low
-  // step of its own took 1.0 us a mix at 16 rows on a 16-core M5 Pro, its
-  // dispatch. Else it runs apart, into the up projection's table where that
-  // reads one.
+  {
+    const bool copyAnchor = std::exchange(step.copyLoopAnchor, false) && !combines;
+    const ConcurrentScope scope(step.graph, copyAnchor);
+    if (copyAnchor)
+      ops::RowCopy::add(step.graph, h.streams, {0, 2 * geometry_.streamWidth(), 0}, h.loopAnchor,
+                        {0, 2 * geometry_.streamWidth(), 0}, mixRows, 2 * geometry_.streamWidth());
+    ops::HyperConnection::addNorm(step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs,
+                                  mixRows, combines ? h.branch : metal::MetalBuffer{});
+  }
   const ops::LinearPlan downPlan = linear.plan(hyper.down, mixRows), upPlan = linear.plan(hyper.up, mixRows);
   const bool lowInDown =
       upPlan.input() == ops::LinearInput::Plain && ops::Linear::takesHyperLow(downPlan, hyper.down);
@@ -260,7 +317,10 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
   };
   const Qwen4ExpLayerWeights &layer = *applications_[index];
   planLastLayerRows(step, index);
-  addLoop(step, index);
+  const bool combinesMixer = index && defersCombine(step, index - 1);
+  step.copyLoopAnchor = !layer.ple && !combinesMixer && loops(index) && weights_.layout.loop().pass(index) == 0 &&
+                        weights_.layout.loop().weightLayer(index) == weights_.layout.loop().first;
+  if (!step.copyLoopAnchor) addLoop(step, index);
   if (layer.ple) {
     const Qwen4PleWeights &ple = *layer.ple;
     const ops::NgramShape ps = ngramShape(geometry_);
@@ -297,17 +357,25 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
   }
   std::visit(
       [&](const auto &mixer) {
-        const ops::PreparedInput input = addMix(step, layer.mixerHyper, b.normalized,
-                                                index && defersCombine(step, index - 1), &mixer.inputProjection);
-        // A family whose drafts read the next layer's mix (draftReadsNextMix)
-        // captures the previous layer's id from the rows this mix wrote,
-        // which its plain and table layouts both write.
-        if (geometry_.draftReadsNextMix && index) addDraftCapture(step, index - 1, b.normalized);
-        if constexpr (std::is_same_v<std::remove_cvref_t<decltype(mixer)>, QwenGdnWeights>)
-          addPrefillMixer(step, mixer, input, {h.branch, {}});
-        else
-          addPrefillMixer(step, mixer, input, {h.branch, step.readRows.empty() ? metal::MetalBuffer{} : h.zeros},
-                          step.decode ? addDecodeQsa(step, *layer.indexer) : addPrefillQsa(step, *layer.indexer));
+        const ops::PreparedInput input = addMix(step, layer.mixerHyper, b.normalized, combinesMixer, &mixer.inputProjection);
+        const bool capturesDraft = geometry_.draftReadsNextMix && index && geometry_.captureSlot(index - 1).has_value();
+        if constexpr (std::is_same_v<std::remove_cvref_t<decltype(mixer)>, QwenGdnWeights>) {
+          bool overlap = false;
+          if (capturesDraft) {
+            const ops::Linear &lin = linear(step);
+            const ops::LinearPlan plan = lin.plan(mixer.inputProjection, rows);
+            const ConcurrentScope scope(step.graph, (overlap = singleWaveProjection(mixer.inputProjection, plan, input, b.normalized)));
+            if (overlap)
+              lin.add(step.graph, {.input = b.normalized, .output = b.gdnPacked, .scratch = b.linearScratch, .prepared = input}, mixer.inputProjection, plan);
+            addDraftCapture(step, index - 1, b.normalized);
+          }
+          addPrefillMixer(step, mixer, input, {h.branch, {}}, overlap);
+        } else {
+          step.pendingAttention = {&mixer, input, capturesDraft ? std::optional(index - 1) : std::nullopt};
+          const auto blocks = step.decode ? addDecodeQsa(step, *layer.indexer) : addPrefillQsa(step, *layer.indexer);
+          step.pendingAttention = {};
+          addPrefillMixer(step, mixer, {}, {h.branch, step.readRows.empty() ? metal::MetalBuffer{} : h.zeros}, blocks, true);
+        }
       },
       layer.mixer);
   if (!step.readRows.empty()) {
@@ -471,17 +539,29 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
     sparse =
         sparse || ops::BlockIndexer::sparse(static_cast<uint32_t>(sequence.chunk.committed_tokens), sequence.rows, topBlocks);
   const metal::MetalBuffer allKeys = rowsOf<uint16_t>(h.qsaKeys, 0, step.rows, keyWidth);
-  if (sparse) {
-    addIndexerProjections(step.graph, linear, b.normalized, indexer, h.indexerQuery, h.indexerKey, step.rows);
-    ops::BlockIndexer::addProject(step.graph, rowsOf<float>(h.indexerQuery, 0, step.rows, queryWidth),
-                                  rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), indexer.queryNorm,
-                                  rowsOf<float>(b.ropeCos, 0, step.rows, geometry_.rotaryPairs),
-                                  rowsOf<float>(b.ropeSin, 0, step.rows, geometry_.rotaryPairs),
-                                  rowsOf<uint16_t>(h.qsaQueries, 0, step.rows, queryWidth), allKeys, b.laneRows,
-                                  promptRows(step.sequences, step.rows));
-  } else if (!addIndexerKeyProjection(step.graph, linear, b.normalized, indexer, h.indexerKey, allKeys, step.rows)) {
-    ops::BlockIndexer::addProjectKeys(step.graph, rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), allKeys,
-                                      b.laneRows, promptRows(step.sequences, step.rows));
+  const bool directKeys = addAttentionPhase1(step.graph, linear, b, h, step.rows, step.pendingAttention, indexer,
+                                             allKeys, sparse, [&](uint32_t id) { addDraftCapture(step, id, b.normalized); });
+  const bool hasMixer = step.pendingAttention.mixer != nullptr;
+  const bool disjointAux = [&] {
+    std::vector<metal::MetalBuffer> writes;
+    writes.reserve(step.sequences.size() * 2);
+    for (const QwenTargetPrefillSequence &s : step.sequences) {
+      writes.push_back(s.auxiliaryOut);
+      for (const QwenTargetStateCapture &c : s.stateCaptures) writes.push_back(c.auxiliary);
+    }
+    for (size_t i = 0; i < writes.size(); ++i) {
+      for (const QwenTargetPrefillSequence &s : step.sequences)
+        if (writes[i].overlaps(s.auxiliaryIn)) return false;
+      for (size_t j = i + 1; j < writes.size(); ++j)
+        if (writes[i].overlaps(writes[j])) return false;
+    }
+    return true;
+  }();
+  const bool poolWithProjection = hasMixer && !sparse && directKeys && disjointAux;
+  if (!poolWithProjection) {
+    const ConcurrentScope scope(step.graph, hasMixer && (sparse || !directKeys));
+    if (hasMixer) addAttentionProjection(step, *step.pendingAttention.mixer, layer);
+    addIndexerPostProject(step.graph, backend_, b, h, indexer, geometry_, rowsOf<uint16_t>(h.qsaQueries, 0, step.rows, queryWidth), allKeys, promptRows(step.sequences, step.rows), sparse, directKeys);
   }
   std::vector<ops::AttentionBlocks> blocks(step.sequences.size());
   std::vector<ops::BlockListRows> sparseRows;
@@ -494,19 +574,26 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
           : nullptr;
   if (lastTileRows)
     std::memset(lastTileRows, 0, ExecutionLimits::maximumBatchWidth * sizeof(SplashLaneRows));
+  {
+    const ConcurrentScope scope(step.graph, disjointAux);
+    if (poolWithProjection) addAttentionProjection(step, *step.pendingAttention.mixer, layer);
+    for (size_t index = 0; index < step.sequences.size(); ++index) {
+      const QwenTargetPrefillSequence &sequence = step.sequences[index];
+      const metal::MetalBuffer keys = u16Rows(h.qsaKeys, sequence, keyWidth),
+                               pending = steps_.qsaPending(sequence.auxiliaryIn, layer);
+      const ops::IndexerSequence rows = qsaRows(sequence);
+      ops::BlockIndexer::addPool(step.graph, {step.blocks[index].records, step.blocks[index].count, keys, pending},
+                                 indexer.keyNorm, b.ropeInverseFrequencies, geometry_.ropeScaling.attentionFactor(), rows);
+      ops::BlockIndexer::addPending(step.graph, keys, pending, steps_.qsaPending(sequence.auxiliaryOut, layer),
+                                    rows.firstPosition, sequence.rows);
+      for (const QwenTargetStateCapture &capture : sequence.stateCaptures)
+        ops::BlockIndexer::addPending(step.graph, keys, pending, steps_.qsaPending(capture.auxiliary, layer),
+                                      rows.firstPosition, capture.row);
+    }
+  }
   for (size_t index = 0; index < step.sequences.size(); ++index) {
     const QwenTargetPrefillSequence &sequence = step.sequences[index];
-    const metal::MetalBuffer keys = u16Rows(h.qsaKeys, sequence, keyWidth);
-    const metal::MetalBuffer pending = steps_.qsaPending(sequence.auxiliaryIn, layer);
     const ops::IndexerSequence rows = qsaRows(sequence);
-    ops::BlockIndexer::addPool(step.graph, {step.blocks[index].records, step.blocks[index].count, keys, pending},
-                               indexer.keyNorm, b.ropeInverseFrequencies, geometry_.ropeScaling.attentionFactor(),
-                               rows);
-    ops::BlockIndexer::addPending(step.graph, keys, pending, steps_.qsaPending(sequence.auxiliaryOut, layer),
-                                  rows.firstPosition, sequence.rows);
-    for (const QwenTargetStateCapture &capture : sequence.stateCaptures)
-      ops::BlockIndexer::addPending(step.graph, keys, pending, steps_.qsaPending(capture.auxiliary, layer),
-                                    rows.firstPosition, capture.row);
     if (!ops::BlockIndexer::sparse(rows.firstPosition, sequence.rows, topBlocks)) continue;
     const auto &attentionSequence = step.attention->sequences()[index];
     const uint32_t tiles = attentionSequence.tiles();
@@ -606,22 +693,22 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
   const metal::MetalBuffer blockKeys = rowsOf<uint16_t>(h.qsaBlockKeys, layer * h.keyLayerRows, step.rows, keyWidth);
   std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> pending;
   for (uint32_t lane = 0; lane < lanes; ++lane) pending[lane] = steps_.qsaPending(step.sequences[lane].auxiliaryIn, layer);
-  if (sparse) {
-    addIndexerProjections(step.graph, linear, b.normalized, indexer, h.indexerQuery, h.indexerKey, step.rows);
-    ops::BlockIndexer::addProject(step.graph, rowsOf<float>(h.indexerQuery, 0, step.rows, queryWidth),
-                                  rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), indexer.queryNorm,
-                                  rowsOf<float>(b.ropeCos, 0, step.rows, geometry_.rotaryPairs),
-                                  rowsOf<float>(b.ropeSin, 0, step.rows, geometry_.rotaryPairs), queries, keys,
-                                  b.laneRows, {lanes, step.rows, laneCap});
-  } else if (!addIndexerKeyProjection(step.graph, linear, b.normalized, indexer, h.indexerKey, keys, step.rows)) {
-    ops::BlockIndexer::addProjectKeys(step.graph, rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), keys, b.laneRows,
-                                      {lanes, step.rows, laneCap});
+  const bool directKeys = addAttentionPhase1(step.graph, linear, b, h, step.rows, step.pendingAttention, indexer, keys,
+                                             sparse, [&](uint32_t id) { addDraftCapture(step, id, b.normalized); });
+  const bool hasMixer = step.pendingAttention.mixer != nullptr, poolInPhase2 = !sparse && directKeys;
+  const auto addTreePool = [&] {
+    ops::BlockIndexer::addTreePool(
+        step.graph, {step.laneBlocks.records, std::span(step.laneBlocks.counts).first(lanes),
+                     step.laneBlocks.laneRecords, keys, std::span(pending).first(lanes)},
+        blockKeys, indexer.keyNorm, b.ropeInverseFrequencies, geometry_.ropeScaling.attentionFactor(), tree);
+  };
+  {
+    const ConcurrentScope scope(step.graph, hasMixer);
+    if (hasMixer) addAttentionProjection(step, *step.pendingAttention.mixer, layer);
+    if (poolInPhase2) addTreePool();
+    else addIndexerPostProject(step.graph, backend_, b, h, indexer, geometry_, queries, keys, {lanes, step.rows, laneCap}, sparse, directKeys);
   }
-  ops::BlockIndexer::addTreePool(step.graph,
-                                 {step.laneBlocks.records, std::span(step.laneBlocks.counts).first(lanes),
-                                  step.laneBlocks.laneRecords, keys, std::span(pending).first(lanes)},
-                                 blockKeys, indexer.keyNorm, b.ropeInverseFrequencies,
-                                 geometry_.ropeScaling.attentionFactor(), tree);
+  if (!poolInPhase2) addTreePool();
   if (!sparse) return std::vector<ops::AttentionBlocks>(lanes, {h.qsaLists, h.qsaListCounts, 0, 0});
   const metal::MetalBuffer rowMasks = rowsOf<uint32_t>(h.qsaRowMasks, 0, step.rows, 1);
   const ops::AttentionBlocks lists{h.qsaLists, h.qsaListCounts, h.listStride, 0, {}, {}, rowMasks};
@@ -651,18 +738,9 @@ void Qwen4ExpTarget::addStateCommit(metal::CommandGraph &graph, QwenTargetCommit
                                     const ops::StepRows &step) const {
   QwenTarget::addStateCommit(graph, buffers, step);
   const uint32_t lanes = step.lanes;
-  // Every lane's PLE history after its accepted path in one dispatch, from
-  // the convolution inputs its verify wrote of its rows, by the step's
-  // layout.
   const ops::NgramShape shape = ngramShape(geometry_);
   const ops::LayoutRows rows{lanes, step.rows, step.laneCap};
   const Qwen4Scratch scratch = steps_.verifyScratch(rows.rows);
-  ops::NgramEmbedding::addCommit(graph, rowsOf<uint16_t>(scratch.pleConvolution, 0, rows.rows, shape.width()),
-                                 std::span(buffers.auxiliaryIn).first(lanes),
-                                 std::span(buffers.auxiliaryOut).first(lanes), buffers.retainedRows, shape,
-                                 buffers.laneRows, rows);
-  // Each lane's blocks its accepted path completes into the index, and its
-  // QSA pending keys after the path.
   const uint32_t layers = geometry_.kvLayout.attentionLayers;
   std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> in, out;
   for (uint32_t lane = 0; lane < lanes; ++lane) {
@@ -670,6 +748,11 @@ void Qwen4ExpTarget::addStateCommit(metal::CommandGraph &graph, QwenTargetCommit
     out[lane] = steps_.qsaPending(buffers.auxiliaryOut[lane], 0, layers);
   }
   const auto positions = steps_.verifyPositions(lanes);
+  const ConcurrentScope scope(graph);
+  ops::NgramEmbedding::addCommit(graph, rowsOf<uint16_t>(scratch.pleConvolution, 0, rows.rows, shape.width()),
+                                 std::span(buffers.auxiliaryIn).first(lanes),
+                                 std::span(buffers.auxiliaryOut).first(lanes), buffers.retainedRows, shape,
+                                 buffers.laneRows, rows);
   ops::BlockIndexer::addCommit(graph, {scratch.qsaKeys, scratch.qsaBlockKeys, layers, scratch.keyLayerRows,
                                        buffers.retainedRows, buffers.laneRows, std::span(positions).first(lanes),
                                        std::span(in).first(lanes), std::span(out).first(lanes),
@@ -678,20 +761,17 @@ void Qwen4ExpTarget::addStateCommit(metal::CommandGraph &graph, QwenTargetCommit
 
 void Qwen4ExpTarget::addStateFold(metal::CommandGraph &graph, QwenTargetFoldBuffers buffers, uint32_t rows,
                                   const ops::StepRows &step) const {
-  QwenTarget::addStateFold(graph, buffers, rows, step);
-  // The lane's PLE history and pending keys of every attention layer after
-  // its path's first `rows` rows, from the convolution inputs and raw keys
-  // its verify wrote of its block, as addStateCommit's dispatches write them
-  // where the lane retained exactly those rows.
   const ops::NgramShape shape = ngramShape(geometry_);
   const Qwen4Scratch scratch = steps_.verifyScratch(step.rows);
-  ops::NgramEmbedding::addFold(graph, rowsOf<uint16_t>(scratch.pleConvolution, 0, step.rows, shape.width()),
-                               buffers.auxiliaryIn, buffers.foldAuxiliary, buffers.retainedRows, shape,
-                               buffers.laneRows, step.rows, rows);
   const uint32_t layers = geometry_.kvLayout.attentionLayers;
   const std::array<uint32_t, 1> anchor{buffers.position};
   const std::array<metal::MetalBuffer, 1> in{steps_.qsaPending(buffers.auxiliaryIn, 0, layers)},
       out{steps_.qsaPending(buffers.foldAuxiliary, 0, layers)};
+  const ConcurrentScope scope(graph);
+  QwenTarget::addStateFold(graph, buffers, rows, step);
+  ops::NgramEmbedding::addFold(graph, rowsOf<uint16_t>(scratch.pleConvolution, 0, step.rows, shape.width()),
+                               buffers.auxiliaryIn, buffers.foldAuxiliary, buffers.retainedRows, shape,
+                               buffers.laneRows, step.rows, rows);
   ops::BlockIndexer::addFold(graph,
                              {.keys = scratch.qsaKeys,
                               .blockKeys = scratch.qsaBlockKeys,

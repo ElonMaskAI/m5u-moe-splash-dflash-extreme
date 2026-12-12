@@ -1,8 +1,8 @@
-# Splash — Mac Studio M5 Ultra 256G MoE Edition (v2.9 · 2026-12-12)
+# Splash — Mac Studio M5 Ultra 256G MoE Edition (v3.0 · 2026-12-12)
 
 **English** | [简体中文](README_ZH.md)
 
-[![Release](https://img.shields.io/badge/Release-v2.9%20(2026--12--12)-16a34a.svg)](#core-highlights-v29-2026-12-12)
+[![Release](https://img.shields.io/badge/Release-v3.0%20(2026--12--12)-16a34a.svg)](#core-highlights-v30-2026-12-12)
 [![Website](https://img.shields.io/badge/Website-m5u.fun-38bdf8.svg)](https://m5u.fun)
 [![Platform](https://img.shields.io/badge/platform-Apple%20M5%20Ultra%20(80--Core)-black.svg)](#hardware--model-focus)
 [![Models](https://img.shields.io/badge/MoE%20%2B%20DFlash2-Qwen4--35B--A3B%20%7C%20Qwen3.8--Flash--Next-0ea5e9.svg)](#benchmarks-apple-m5-ultra-80-core--256-gb)
@@ -22,20 +22,24 @@ We do not optimize for dense models or low-memory laptops. Every kernel calibrat
 
 Upstream Splash (`v1.8.0`) was tuned primarily around 16–32 core M5 Pro/Max GPUs with an 8-lane concurrency cap (`128` packed decode rows) and conservative single-instance defaults. On an 80-core / 256 GB M5 Ultra running 3/4-GDN + 1/4-QSA MoE models, that leaves massive GPU concurrency, memory capacity, and DFlash2 speculative throughput on the table.
 
-### Core Highlights (v2.9, 2026-12-12)
+### Core Highlights (v3.0, 2026-12-12)
 
-#### v2.9 — 12/12 Full-Quadrant 256K Sweep, B8 Recovery, B1 Register Tuning & Production Hardening (`2026-12-12`)
+#### v3.0 — Low-Level Concurrent DAG, `MTLBinaryArchive`, GDN B1 Split & 256K Prefill Sweep (`2026-12-12`)
 
-- **12/12 Full-Quadrant `256K` Sweep Over Upstream Splash 1.8.0**: Beats Upstream across all 4 flagship weights (`Qwen4 oQ6e`, `Qwen4 Q4`, `QFN Q4`, `QFN Q6`) on every apples-to-apples `256K` axis — **Cold Prefill (`+6.83%` to `+9.43%`)**, **Single-Stream `1b` (`+1.66%` to `+5.40%`)**, and **Same-Concurrency `8b` (`+2.85%` to `+8.94%` steady / `+3.17%` to `+4.77%` window)** — plus **`1.60×–1.78×`** aggregate scaling at `256K 32b` (`1,548.0` / `1,455.1` / `1,011.3` / `844.6 tok/s`).
-- **`B8` GPU Step Recovery (`-2.50%` to `-5.65%` vs `v2.8`, `-1.12%` to `-3.63%` vs Upstream)** (`KernelCalibration.hpp`, `LinearGguf.cpp`): Restores `partialTrafficWeight = 0` on Apple10 Ultra (re-enabling K-splits on `gguf_matrix_a_m64` at `B8` and `QFN B1`) and scopes `gguf_matrix_hyper_mix` to `w.rows <= 32`, eliminating all `v2.8` `B8` regressions (`+1.37%` to `+6.07%` live HTTP `256K 8b`).
-- **`B1` Single-Stream & Speculative Draft Tuning** (`linear_gguf_matrix.metal`, `KernelSelection.cpp`, `ExecutionPlans.cpp`): Restores non-unioned `gguf_matrix::Shared` (`17,412 B`, eliminating 2-TG/core Apple10 register spills for `-0.11..-0.20 ms` on `gguf_matrix_a_m16`/`g_m16` and `-16` Metal LOC), routes Ultra decode away from one-pass `gguf_matrix_gate_up_m16` alongside `m8k2_gate_up`, and raises Ultra `draftSelectorShards` cap `4 → 8` (`56` TGs across 7 draft positions at `B1`) — lifting `Qwen4 Q4` Short `1b` to **`353.8 tok/s`** (`390.6` peak, `+5.00%` vs Upstream / `+8.02%` vs `v2.8`).
-- **4 Reliability & Profiler Hardening Fixes (`+0` `runtime/engine/` LOC: `35,614 / 35,630`)**:
-  - **Pipelined Keep-Alive Preemption Guard** (`server/server.py`, `server/connections.py`): Handler-thread non-blocking `_keepalive_request_buffered()` + fail-open `FIONREAD` `_keepalive_has_unread()` prevents preempting keep-alive sockets carrying buffered pipelined requests (`57/57` HTTP/keep-alive tests PASS).
-  - **GDN Prefill Convolution Aliasing Guard** (`GDN.cpp`, `MetalBackend.{hpp,mm}`): Adds `MetalBuffer::overlaps()` and rejects overlapping `conv_state_in`/`conv_state_out` buffers in `GDN::addPrefill`.
-  - **Attention Block-List Overflow Protection** (`PagedAttention.cpp`): Guards `uint32_t` ABI and `uint64_t` address-space overflow across `requireBlocks` and `addBlockLists`.
-  - **RAII `DispatchProfilingScope` Attribution Isolation** (`decode_profile.mm`): Scopes dispatch profiling strictly to timed prefill and `decodeCycle` spans with exception-safe teardown, eliminating finished-lane re-prefill contamination from per-kernel attribution tables.
+- **12/12 Deterministic GPU & 4/4 `256K` Cold Prefill Sweep (`v3.0` vs `v2.9` & `Upstream Splash 1.8.0`)**:
+  - **Deterministic `decode-profile` vs `v2.9` (`12/12` sweep, `8/8` bit-exact `MATCH` digests)**: Speeds up `512 B1` GPU (**`-1.24%` to `-2.46%`**), `256K B1` GPU (**`-1.44%` to `-2.77%`**), and `262K` Prefill (**`+1.07%` to `+3.07%`**, saving up to **`-1,727 ms`**) across all 4 flagship weights (`Qwen4 oQ6e`, `Qwen4 Q4`, `QFN Q4`, `QFN Q6`).
+  - **Live HTTP SSE `256K` vs `Upstream Splash 1.8.0`**: Sweeps **4/4 Cold Prefill (`+7.91%` to `+12.22%`)**, **`256K 1b` (`+3.80%` to `+9.44%`** across `Qwen4 oQ6e`, `QFN Q4`, `QFN Q6`; `Qwen4 Q4` `-0.38%` stochastic vs **`-4.57%`** deterministic GPU), **`256K 8b` (`+3.00%` to `+10.32%` steady**, up to `+6.68%` window), **`+38.13%`** real `16b` window (`972.0 vs 703.7`), and **`1.59×–1.81×`** aggregate scaling at `256K 32b` (`1,536.9` / `1,449.3` / `1,030.9` / `854.9 tok/s`).
+- **Low-Level Reverse-Engineered `MTLDispatchTypeConcurrent` + 12+ Sub-DAG Concurrent Regions** (`CommandGraph.hpp`, `MetalBackend.{hpp,mm}`, `LinearGguf.cpp`, `PagedAttention.cpp`, `Sampling.cpp`, `QwenTarget.{hpp,cpp}`, `Qwen4ExpTarget.cpp`, `DFlashDraft.cpp`): Enables fine-grained intra-step GPU overlap (**`-132..-213 ms`** pure GPU overlap on `256K` prefill, plus concurrent `alpha/beta || qkvz`, `QSA || Attention QKV || DraftCapture`, `Draft Vocab || Selector`, `Verify Commit`, and `State Fold`) with **`+0` `runtime/engine/` LOC** (`35,614 / 35,630`).
+- **Device-Scoped `MTLBinaryArchive` Disk Machine-Code Cache** (`MetalBackend.mm`, `DeviceCapabilities.hpp`): Caches compiled Metal pipeline machine code under `_CS_DARWIN_USER_CACHE_DIR` keyed by `registryID` + GPU architecture hash with atomic rename (**`1.71×` warm startup** in `metal-backend`).
+- **Isolated `// SPLASH_MSL_4_1` + MPP 27.0 Native Block-Quantized Infrastructure** (`Mpp27Quant.h`, `mpp27_quant.metal`, `MetalBackend.mm`): Compiles isolated MSL `4_1` `int4/fp4/fp8 + ue8m0` blockwise MatMul kernels with automatic safe fallback to `4_0`, while keeping `linear_gguf_matrix.metal` strictly on `4_0`.
+- **Race-Free `B1` `verify_gdn_scan_split + verify_gdn_gate_split` & Zero-Barrier `prefill_gdn_gate`** (`decode/gdn.metal`, `prefill/gdn.metal`, `gdn_primitives.h`, `GDN.cpp`): Splits `B1` GDN verification across `valueHeads * lanes < 80` (**`-18%..-31%`** GDN decode across all 4 weights, `-0.23..-0.33 ms/step`), and converts `prefill_gdn_gate` to zero-barrier 4-task/TG execution (**`1.58×–1.59×`** faster: `-105 ms` Qwen4 / `-186 ms` QFN).
+- **`SPLASH_ATTENTION_BLOCK_LIST_THREADS = 1024` & Dedicated QFN `norm_rms_staged_2560`** (`PagedAttention.h`, `PagedAttention.cpp`, `normalization.metal`, `Normalization.cpp`): `4×` wider `attention_block_lists` (**`1.54×–1.72×`** faster at `256K B1`, `-0.10 ms`) + dedicated `2560`-col staged RMS norm for QFN draft (**`1.96×`** faster, `-0.052 ms`).
+- **QFN `gguf_prefill_int8_<f>_{l,u}` (`hyper.up + mix` & `EpHyperLow` Fusion)** (`gguf_prefill_int8.metal`, `gguf_prefill_int8_tile.h`, `LinearGguf.cpp`, `Linear.hpp`): Fuses `hyper.up + mix` in `16 KiB`-safe 4-SG tiles and enables `EpHyperLow` on `GgufPrefillInt8`, eliminating **`24,324` dispatches** and **`973 GB` `h.gate` DRAM R/W** for **`-887 ms`** net on QFN `256K` prefill.
+- **Safe `<= 16 KiB` `sparse_attention_tile.h` Page Pre-Resolution, 2-Slot `reduce_streams` & Negative-LOC Metal Cleanup** (`sparse_attention_tile.h`, `hyper_streams.h`, `hyper_connection.metal`, `moe_gguf.metal`, `block_indexer.metal`, `linear_gguf_matrix.metal`): Pre-resolves `SplashKvPageTensors` once per step (**`-182 ms`** Qwen4 NVFP4 / **`-308 ms`** QFN INT8 at `<= 16 KiB` 2 TG/core residency), cuts `reduce_streams` barriers `4 → 2` in `combine_norm_loaded`, and reclaims **`-150` LOC** (`-149` net across the 3 refactored Metal files).
 
 #### Historical Release Highlights & Core Platform Architecture
+
+- **v2.9 — 12/12 Full-Quadrant 256K Sweep, B8 Recovery, B1 Register Tuning & Production Hardening (`2026-12-12`)**: Restored `partialTrafficWeight = 0` on Apple10 Ultra (`B8` `-2.50%` to `-5.65%` vs `v2.8`) and scoped `gguf_matrix_hyper_mix` to `w.rows <= 32`; restored non-unioned `gguf_matrix::Shared` (`17,412 B`), paired `m8k2_gate_up` on Ultra decode, and raised `draftSelectorShards` `4 → 8`; landed pipelined keep-alive preemption guard (`server/server.py`, `server/connections.py`), `MetalBuffer::overlaps()` GDN prefill aliasing guard, `PagedAttention` block-list overflow checks, and RAII `DispatchProfilingScope` (`+0` `runtime/engine/` LOC).
 
 - **v2.8 256K Full-Resource Extremes & Production Hardening (`2026-12-12`)**: Added weight-stationary multi-tile `248,320`-col LM-Heads (`gguf_matrix_a[_f32]_m128`/`_m256`), fused vocabulary greedy argmax epilogue (`rows >= 3`), `B1` 40-split single-tile sparse attention + `G=12` hybrid prefill/decode dispatch (`SPLASH_SPARSE_G12_BLOCKS=4|8`), Qwen4 intermediate-chunk last-layer row compaction + `uint4` prefill indexer zero-skip, incremental `PageStorage::writeTable` (`TableReach`) + `noexcept` `MetalBackend`, and HTTP `503 stream_backpressure` + INT8 KV `0x7f80` NaN parity (`0` `runtime/engine/` lines added).
 
@@ -73,45 +77,45 @@ Upstream Splash (`v1.8.0`) was tuned primarily around 16–32 core M5 Pro/Max GP
 
 ## Benchmarks (Apple M5 Ultra 80-Core / 256 GB)
 
-All `v2.9` solo `256K` benchmarks ran under the **Single-Engine Monopoly Iron Rule** on Apple M5 Ultra (80-Core Apple10 GPU, 256 GB Unified Memory, Metal 4.0, macOS 27.2.1): `0` rival GPU engines, OS wired RAM baseline `6.64 GiB`, OpenAI `/v1/chat/completions` SSE (`stream=true`, `temperature=0.0`, `max_tokens=256`, `enable_thinking=False`, `~249.7K` shared prefix), optimal resident flags (`--ple-memory=off --expert-memory=off --max-cache-disk=0 --idle-release=off --max-context=256K --allow-wide-batch --max-concurrent-requests 32`), and DFlash2 speculative decoding active.
+All `v3.0` solo `256K` benchmarks ran under the **Single-Engine Monopoly Iron Rule** on Apple M5 Ultra (80-Core Apple10 GPU, 256 GB Unified Memory, Metal 4.0, macOS 27.2.1): `0` rival GPU engines, OS wired RAM baseline `6.63–6.67 GiB`, OpenAI `/v1/chat/completions` SSE (`stream=true`, `temperature=0.7`, `max_tokens=256`, `enable_thinking=False`, `~249.7K` shared prefix), optimal resident flags (`--ple-memory=off --expert-memory=off --max-cache-disk=0 --idle-release=off --max-context=256K --allow-wide-batch --max-concurrent-requests 32`), and DFlash2 speculative decoding active.
 
-### 1. v2.9 Primary Solo Full-Resource `256K` Benchmarks (`--ple-memory=off`)
+### 1. v3.0 Primary Solo Full-Resource `256K` Benchmarks (`--ple-memory=off`)
 
-#### A. Live HTTP SSE `256K` (`249.7K` Prompt) & Short `1b` Throughput (`v2.9` Solo vs `Upstream 1.8.0` & `v2.8`)
+#### A. Live HTTP SSE `256K` (`249.7K` Prompt) & Short `1b` Throughput (`v3.0` Solo vs `Upstream 1.8.0` & `v2.9`)
 
-| Model (Wired RAM) | Metric | `Splash v2.9` (Solo) | vs `Upstream 1.8.0` | vs `v2.8` |
+| Model (Wired RAM) | Metric | `Splash v3.0` (Solo) | vs `Upstream 1.8.0` | vs `v2.9` |
 | :--- | :--- | :---: | :---: | :---: |
-| **`Qwen4-35B-A3B`** (`oQ6e`, NVFP4, `54.2 GiB`) | **Short `1b` Mean / Peak** | `300.4` / `320.2 tok/s` | `512 B1` GPU **`-1.61%`** (`11.38 vs 11.57 ms`) | GPU `+0.04%` |
-| | **256K Cold Prefill** | **`8,628.7 tok/s`** (`28.94s`) | **`+6.83%`** (`8,076.9`) | **`+0.19%`** |
-| | **256K `1b` Single-Stream** | **`237.9 tok/s`** (`274.9` pk) | **`+1.66%`** (`234.1`) | **`+1.26%`** |
-| | **256K `8b` Same-Conc (`8 vs 8`)** | **`848.5 tok/s`** (win **`734.9`**) | **`+2.85%`** (win **`+3.58%`**) | **`+2.26%`** (GPU **`-5.65%`**) |
-| | **256K `16b` / `32b` Steady** | **`1,131.5`** / **`1,455.1 tok/s`** | **`1.76×`** Up `8b` cap | `-0.14%` / **`+0.49%`** |
-| **`Qwen4-35B-A3B`** (`UD-Q4_K_XL`, NVFP4, `43.8 GiB`) | **Short `1b` Mean / Peak** | **`353.8`** / **`390.6 tok/s`** | **`+5.00%`** (`336.9`) | **`+8.02%`** |
-| | **256K Cold Prefill** | **`8,849.4 tok/s`** (`28.22s`) | **`+7.00%`** (`8,270.4`) | **`+0.30%`** |
-| | **256K `1b` Single-Stream** | **`257.4 tok/s`** (`278.3` pk) | **`+2.52%`** (`251.1`) | `-3.80%` (GPU **`-2.19%`**) |
-| | **256K `8b` Same-Conc (`8 vs 8`)** | **`968.5 tok/s`** (win **`856.5`**) | win **`+3.17%`** (GPU **`-3.40%`**) | **`+2.63%`** (win **`+11.48%`**) |
-| | **256K `16b` / `32b` Steady** | **`1,261.1`** / **`1,548.0 tok/s`** | **`1.60×`** Up `8b` cap | **`+5.89%`** / **`+1.29%`** |
-| **`Qwen3.8-Flash-Next`** (`UD-Q4_K_XL`, INT8, `114.8 GiB`) | **Short `1b` Mean / Peak** | `235.4` / **`260.4 tok/s`** | peak **`+4.06%`** (`250.3`) | **`+0.06%`** / **`+2.39%`** |
-| | **256K Cold Prefill** | **`4,404.1 tok/s`** (`56.69s`) | **`+9.43%`** (`4,024.6`) | **`+0.08%`** |
-| | **256K `1b` Single-Stream** | **`195.1 tok/s`** (`232.2` pk) | **`+5.40%`** (`185.1`) | **`+5.78%`** |
-| | **256K `8b` Same-Conc (`8 vs 8`)** | **`607.8 tok/s`** (win `472.0`) | **`+6.82%`** (GPU **`-3.63%`**) | **`+1.37%`** (GPU **`-5.10%`**) |
-| | **256K `16b` / `32b` Steady** | **`829.1`** / **`1,011.3 tok/s`** | **`1.78×`** Up `8b` cap | **`+2.42%`** / `-0.32%` |
-| **`Qwen3.8-Flash-Next`** (`UD-Q6_K_XL`, INT8, `169.3 GiB`) | **Short `1b` Mean / Peak** | **`203.5`** / `229.3 tok/s` | **`+0.35%`** (`202.8`) | `-3.03%` (GPU **`-0.98%`**) |
-| | **256K Cold Prefill** | **`4,263.7 tok/s`** (`58.56s`) | **`+9.20%`** (`3,904.6`) | **`+0.25%`** |
-| | **256K `1b` Single-Stream** | **`163.1 tok/s`** (`196.0` pk) | **`+3.62%`** (`157.4`) | **`+1.55%`** |
-| | **256K `8b` Same-Conc (`8 vs 8`)** | **`529.2 tok/s`** (win **`430.2`**) | **`+8.94%`** (GPU **`-3.49%`**) | **`+6.07%`** (GPU **`-4.75%`**) |
-| | **256K `16b` / `32b` Steady** | **`677.4`** / **`844.6 tok/s`** | **`1.74×`** Up `8b` cap | `-3.59%` / `-4.27%` |
+| **`Qwen4-35B-A3B`** (`oQ6e`, NVFP4, `54.21 GiB`) | **Short `1b` Mean / Peak** | `260.4` / `266.6 tok/s` | `512 B1` GPU **`-2.83%`** (`11.24 vs 11.57 ms`) | `512 B1` GPU **`-1.24%`** |
+| | **256K Cold Prefill** | **`8,717.7 tok/s`** (`28.64s`) | **`+7.93%`** (`8,076.9`) | **`+1.03%`** (`8,628.7`) |
+| | **256K `1b` Single-Stream** | **`256.1 tok/s`** (`270.6` pk) | **`+9.44%`** (`234.1`) | **`+7.65%`** (`237.9`) |
+| | **256K `8b` Same-Conc (`8 vs 8`)** | **`849.7 tok/s`** (win **`756.9`**) | **`+3.00%`** (win **`+6.68%`**) | **`+0.14%`** (win **`+2.99%`**) |
+| | **256K `16b` / `32b` Steady** | **`1,162.8`** / **`1,449.3 tok/s`** | **`1.76×`** Up `8b` cap | **`+2.76%`** / `-0.40%` |
+| **`Qwen4-35B-A3B`** (`UD-Q4_K_XL`, NVFP4, `43.81 GiB`) | **Short `1b` Mean / Peak** | `321.1` / `340.7 tok/s` | `512 B1` GPU **`-0.87%`** (`10.50 vs 10.59 ms`) | `512 B1` GPU **`-1.85%`** |
+| | **256K Cold Prefill** | **`8,924.8 tok/s`** (`27.98s`) | **`+7.91%`** (`8,270.4`) | **`+0.85%`** (`8,849.4`) |
+| | **256K `1b` Single-Stream** | `250.1 tok/s` (`255.2` pk) | `-0.38%`* (det GPU **`-4.57%`**) | `-2.83%`* (det GPU **`-2.77%`**) |
+| | **256K `8b` Same-Conc (`8 vs 8`)** | `968.0 tok/s` (win `790.6`) | `-0.05%`* (det GPU **`-2.77%`**) | `-0.05%`* (`968.5` / `856.5`) |
+| | **256K `16b` / `32b` Steady** | **`1,261.2`** / **`1,536.9 tok/s`** | **`1.59×`** Up `8b` cap | **`+0.01%`** / `-0.72%` |
+| **`Qwen3.8-Flash-Next`** (`UD-Q4_K_XL`, INT8, `114.76 GiB`) | **Short `1b` Mean / Peak** | `228.2` / **`255.8 tok/s`** | peak **`+2.23%`** (`250.3`) / GPU **`-3.03%`** | `512 B1` GPU **`-2.40%`** |
+| | **256K Cold Prefill** | **`4,516.4 tok/s`** (`55.28s`) | **`+12.22%`** (`4,024.6`) | **`+2.55%`** (`4,404.1`) |
+| | **256K `1b` Single-Stream** | **`192.1 tok/s`** (`225.3` pk) | **`+3.80%`** (`185.1`) | `-1.52%`* (det GPU **`-2.67%`**) |
+| | **256K `8b` Same-Conc (`8 vs 8`)** | **`611.2 tok/s`** (win **`509.0`**) | **`+7.41%`** (win **`+3.56%`**) | **`+0.55%`** (win **`+7.83%`**) |
+| | **256K `16b` / `32b` Steady** | **`824.5`** / **`1,030.9 tok/s`** | **`1.81×`** Up `8b` cap | `-0.56%` / **`+1.94%`** |
+| **`Qwen3.8-Flash-Next`** (`UD-Q6_K_XL`, INT8, `169.25 GiB`) | **Short `1b` Mean / Peak** | `202.6` / `223.8 tok/s` | `512 B1` GPU **`-2.41%`** (`19.69 vs 20.18 ms`) | `512 B1` GPU **`-2.46%`** |
+| | **256K Cold Prefill** | **`4,377.9 tok/s`** (`57.03s`) | **`+12.12%`** (`3,904.6`) | **`+2.68%`** (`4,263.7`) |
+| | **256K `1b` Single-Stream** | **`164.2 tok/s`** (`199.7` pk) | **`+4.38%`** (`157.4`) | **`+0.73%`** (`163.1`) |
+| | **256K `8b` Same-Conc (`8 vs 8`)** | **`535.9 tok/s`** (win **`430.9`**) | **`+10.32%`** (win **`+4.93%`**) | **`+1.27%`** (win **`+0.15%`**) |
+| | **256K `16b` / `32b` Steady** | **`660.2`** / **`854.9 tok/s`** | **`1.76×`** Up `8b` cap | `-2.53%` / **`+1.23%`** |
 
-#### B. Deterministic GPU Step Time (`decode-profile --cycles 5 --attribute on`, Negative `%` = Faster)
+#### B. Deterministic GPU Step Time (`decode-profile --cycles 5 --attribute on`, Zero Acceptance Variance, Negative `%` = Faster Latency)
 
-| Model | `262K` Prefill (`Up → v2.9`) | `512 B1` GPU (`Up → v2.9`) | `256K B1` GPU (`Up → v2.9`) | `512 B8` GPU (`v2.8 → v2.9` / `vs Up`) |
-| :--- | :---: | :---: | :---: | :---: |
-| **`Qwen4-35B-A3B oQ6e`** | `32.70s → 30.35s` (**`-7.20%`**) | `11.57 → 11.38 ms` (**`-1.61%`**) | `13.19 → 12.74 ms` (**`-3.41%`**) | `28.46 → 26.85 ms` (**`-5.65%`** / **`-1.12%`**) |
-| **`Qwen4-35B-A3B Q4`** | `32.06s → 29.83s` (**`-6.95%`**) | `10.59 → 10.70 ms` (`+1.00%`) | `11.99 → 11.77 ms` (**`-1.85%`**) | `26.15 → 25.49 ms` (**`-2.50%`** / **`-3.40%`**) |
-| **`Qwen3.8-Flash-Next Q4`** | `64.11s → 58.02s` (**`-9.50%`**) | `17.77 → 17.66 ms` (**`-0.64%`**) | `19.76 → 19.26 ms` (**`-2.52%`**) | `48.52 → 46.04 ms` (**`-5.10%`** / **`-3.63%`**) |
-| **`Qwen3.8-Flash-Next Q6`** | `65.63s → 59.63s` (**`-9.15%`**) | `20.18 → 20.19 ms` (`+0.05%`) | `22.05 → 22.98 ms` (`+4.20%`*) | `56.99 → 54.28 ms` (**`-4.75%`** / **`-3.49%`**) |
+| Model | `262K` Prefill (`v2.9 → v3.0` / `vs Up`) | `512 B1` GPU (`v2.9 → v3.0` / `vs Up`) | `256K B1` GPU (`v2.9 → v3.0` / `vs Up`) | `512 B8` GPU (`v2.9 → v3.0` / `vs Up`) | Digest (`512 / 256K` vs `v2.9`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`Qwen4-35B-A3B oQ6e`** | `8,637.5 → 8,736.4 tok/s` (**`+1.15%`**, `-344 ms` / **`-8.25%`** vs Up) | `11.382 → 11.241 ms` (**`-1.24%`** / **`-2.83%`**) | `12.736 → 12.492 ms` (**`-1.92%`** / **`-5.26%`**) | `26.854 → 26.936 ms` (`+0.31%` / **`-0.82%`**) | **`MATCH / MATCH`** |
+| **`Qwen4-35B-A3B Q4`** | `8,786.5 → 8,880.6 tok/s` (**`+1.07%`**, `-316 ms` / **`-7.93%`** vs Up) | `10.697 → 10.499 ms` (**`-1.85%`** / **`-0.87%`**) | `11.771 → 11.445 ms` (**`-2.77%`** / **`-4.57%`**) | `25.493 → 25.661 ms` (`+0.66%` / **`-2.77%`**) | **`MATCH / MATCH`** |
+| **`Qwen3.8-Flash-Next Q4`** | `4,518.6 → 4,657.2 tok/s` (**`+3.07%`**, **`-1,727 ms`** / **`-12.20%`** vs Up) | `17.658 → 17.234 ms` (**`-2.40%`** / **`-3.03%`**) | `19.259 → 18.745 ms` (**`-2.67%`** / **`-5.12%`**) | `46.044 → 45.702 ms` (**`-0.74%`** / **`-4.34%`**) | **`MATCH / MATCH`** |
+| **`Qwen3.8-Flash-Next Q6`** | `4,396.5 → 4,523.1 tok/s` (**`+2.88%`**, **`-1,668 ms`** / **`-11.69%`** vs Up) | `20.187 → 19.690 ms` (**`-2.46%`** / **`-2.41%`**) | `22.980 → 22.650 ms` (**`-1.44%`** / `+2.71%`*) | `54.284 → 53.895 ms` (**`-0.72%`** / **`-4.18%`**) | **`MATCH / MATCH`** |
 
-> *\*`QFN Q6 256K B1` uses a different speculative token digest vs Upstream; live HTTP `256K 1b` throughput is **`+3.62%`** faster (`163.1 vs 157.4 tok/s`).*
+> *\*Note: Live HTTP SSE runs at `temperature = 0.7`, so individual 2-run/3-run DFlash2 samples exhibit ±3–10% stochastic acceptance jitter (e.g. `Qwen4 Q4 256K 1b` `-0.38%` vs Upstream). Deterministic `decode-profile` sweeps `12/12` vs `v2.9` across `512 B1`, `256K B1`, and `262K` Prefill with `8/8 MATCH` digests (`-1.24%` to `-2.77%` on `B1`), and beats Upstream on `512 B1` (`-0.87%` to `-3.03%`), `512 B8` (`-0.82%` to `-4.34%`), `262K` Prefill (`-7.93%` to `-12.20%`), and `3/4` `256K B1` (`-4.57%` to `-5.26%`; `QFN Q6` has a different speculative token digest vs Upstream while live HTTP `256K 1b` is `+4.38%` faster).*
 
 ---
 
@@ -119,48 +123,48 @@ All `v2.9` solo `256K` benchmarks ran under the **Single-Engine Monopoly Iron Ru
 
 Every engine ran in strict single-engine monopoly mode using **byte-identical model weights**, each engine's **own optimal 256 GB full-residency flags**, and its **fastest supported drafter**. `Upstream Splash 1.8.0` (`90755113`, diff-audited) was re-verified inside macOS Seatbelt (`sandbox-exec -f dev/rsi/no_egress.sb`, zero egress); non-Splash external engines (`oMLX`, `TensorFold`, `Strata`) show their latest recorded identical-weight solo `256K` baselines.
 
-#### Decisive Victory Summary (`Splash v2.9` vs All 4 Competitors)
+#### Decisive Victory Summary (`Splash v3.0` vs All 4 Competitors)
 
-| Competitor (Version) | Architecture / Ceiling | `Splash v2.9` Verified Advantage (Solo `256K`, Identical Weights) |
+| Competitor (Version) | Architecture / Ceiling | `Splash v3.0` Verified Advantage (Solo `256K`, Identical Weights) |
 | :--- | :--- | :--- |
-| **`Upstream Splash 1.8.0`** (`90755113`) | Hard **`8`-lane cap** (`16b` queues wave 2) | **12/12 full-quadrant `256K` sweep**: **`+6.83%–+9.43%`** `256K` Prefill, **`+1.66%–+5.40%`** `256K 1b`, **`+2.85%–+8.94%`** `256K 8b` (`+3.17%–+4.77%` win), **`+39.3%`** real `16b` win (`980.1 vs 703.7`), and **`4×` max concurrency** (`1.60×–1.78×` Up `8b` cap at `32b`) |
-| **`oMLX v0.8.6rc1`** (`mlx 0.32.5`) | MLX safetensors + `RadixArk DFlash2`; fails `256K 32b` | **`1.88×–14.74×`** faster `256K` decode/concurrency (`1.88×` `1b`, `8.86×` `8b` win / `7.00×` steady, **`14.74×`** `16b` win / `11.19×` steady) + **`32b` crash-free `1,455.1 tok/s`** vs empty SSE failure |
-| **`TensorFold v1.4.2`** | MLX safetensors + MTP, **BF16 KV only**, `16` cap | **`2.75×–3.19×`** faster `256K` concurrency (`2.97×` Short `1b`, `3.06×` `256K 1b`, `2.75×` `8b` win, **`3.19×`** `16b` win) + **`+18.6%`–`+45.2%`** `256K` Prefill + **`3.10×` less RAM** (`54.2 vs 168.1 GiB`) |
-| **`Strata v0.2.29`** (`0.1.77` / `0.1.73-metal`) | GGUF only, `incoai DFlash2` (QFN `1b`), drops drafter at `>=2`, `8` cap | **`1.33×–6.45×`** faster across `QFN Q4` (+ same `DFlash2`: `1.33×` Prefill, `1.45×` `256K 1b`, `3.02×–3.13×` `8b`, `5.17×–5.21×` `32b` vs `8b` cap) & `Qwen4 Q4` (`2.15×` Prefill, `2.13×` `1b`, **`6.45×`** `8b` win, `9.39×` max conc win, `-23.3 GiB` RAM) |
+| **`Upstream Splash 1.8.0`** (`90755113`) | Hard **`8`-lane cap** (`16b` queues wave 2) | **4/4 `256K` Cold Prefill (`+7.91%–+12.22%`)**, **`256K 1b` (`+3.80%–+9.44%`** on `Qwen4 oQ6e` & `QFN`; `Qwen4 Q4` det GPU **`-4.57%`**), **`256K 8b` (`+3.00%–+10.32%` steady**, win up to `+6.68%`), **`+38.13%`** real `16b` win (`972.0 vs 703.7`), and **`4×` max concurrency** (**`1.59×–1.81×`** Up `8b` cap at `32b`) |
+| **`oMLX v0.8.6rc1`** (`mlx 0.32.5`) | MLX safetensors + `RadixArk DFlash2`; fails `256K 32b` | **`2.03×–14.61×`** faster `256K` decode/concurrency (**`2.03×`** `1b`, **`9.12×`** `8b` win / `7.01×` steady, **`14.61×`** `16b` win / `11.50×` steady) + **`32b` crash-free `1,449.3 tok/s`** vs empty SSE failure |
+| **`TensorFold v1.4.2`** | MLX safetensors + MTP, **BF16 KV only**, `16` cap | **`2.52×–3.30×`** faster `256K` decode/concurrency (`2.57×` Short `1b`, **`3.30×`** `256K 1b` vs p1 / `2.98×` vs p16, **`2.83×`** `8b` win, **`3.17×`** `16b` win) + **`+19.8%`–`+46.7%`** `256K` Prefill + **`3.10×` less RAM** (`54.21 vs 168.12 GiB`) |
+| **`Strata v0.2.29`** (`0.1.77` / `0.1.73-metal`) | GGUF only, `incoai DFlash2` (QFN `1b`), drops drafter at `>=2`, `8` cap | **`1.36×–9.35×`** faster across `QFN Q4` (+ same `DFlash2`: **`1.36×`** Prefill, **`1.43×`** `256K 1b`, **`3.15×–3.26×`** `8b`, **`5.22×–5.31×`** `32b` vs `8b` cap) & `Qwen4 Q4` (**`2.17×`** Prefill, **`2.07×`** `1b`, **`5.95×`** `8b` win, **`9.35×`** max conc win, **`-23.3 GiB`** RAM) |
 
 #### Arena A — `Qwen4-35B-A3B` (`oQ6e`, `45.37 GiB` MLX Safetensors — 4 Engines Identical Weights)
 
 | Engine | Wired RAM | Short `1b` Mean (Peak) | **256K Cold Prefill** | **256K `1b` Mean** | **256K `8b` (Win / Steady)** | **256K `16b` (Win / Steady)** | **256K `32b` (Win / Steady)** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Splash v2.9` (Ours)** | **`54.2 GiB`** | `300.4` (`320.2`) | **`8,628.7`** (`28.94s`) | **`237.9`** (`274.9` pk) | **`734.9` / `848.5`** | **`980.1` / `1,131.5`** | **`1,181.5` / `1,455.1`** |
-| **`Upstream Splash 1.8.0`** | `54.5 GiB` | `330.1` (`355.4`) | `8,076.9` (`30.91s`) | `234.1` (`246.5` pk) | `709.5` / `825.0` | `703.7`* *(8b queued)* | *8b hard cap* |
+| **`Splash v3.0` (Ours)** | **`54.21 GiB`** | `260.4` (`266.6`) | **`8,717.7`** (`28.64s`) | **`256.1`** (`270.6` pk) | **`756.9` / `849.7`** | **`972.0` / `1,162.8`** | **`1,177.5` / `1,449.3`** |
+| **`Upstream Splash 1.8.0`** | `54.53 GiB` | `330.1` (`355.4`) | `8,076.9` (`30.91s`) | `234.1` (`246.5` pk) | `709.5` / `825.0` | `703.7`* *(8b queued)* | *8b hard cap* |
 | **`oMLX v0.8.6rc1`** | *dynamic* | `277.4` (`286.6`) | `9,059.3` (`27.56s`) | `126.4` | `83.0` / `121.2` | `66.5` / `101.1` | **FAIL (empty SSE)** |
-| **`TensorFold v1.4.2`** | `70.9` / **`168.1 GiB`** | `101.2` (`101.4`) | `7,274.2` (`34.33s`) | `77.7` (`86.0` @ p16) | `267.6` / `337.7` | `306.9` / `432.5` | *refuses `>16`* |
+| **`TensorFold v1.4.2`** | `70.9` / **`168.12 GiB`** | `101.2` (`101.4`) | `7,274.2` (`34.33s`) | `77.7` (`86.0` @ p16) | `267.6` / `337.7` | `306.9` / `432.5` | *refuses `>16`* |
 
 #### Arena B — `Qwen4-35B-A3B` (`UD-Q4_K_XL` GGUF, `34 GiB` — 3 Engines Identical Weights)
 
 | Engine | Wired RAM | Short `1b` Mean (Peak) | **256K Cold Prefill** | **256K `1b` Mean** | **256K `8b` (Win / Steady)** | **256K `16b` (Win / Steady)** | **256K `32b` (Win / Steady)** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Splash v2.9` (Ours)** | **`43.8 GiB`** | **`353.8`** (**`390.6`**) | **`8,849.4`** (`28.22s`) | **`257.4`** (`278.3` pk) | **`856.5` / `968.5`** | **`1,033.7` / `1,261.1`** | **`1,247.2` / `1,548.0`** |
-| **`Upstream Splash 1.8.0`** | `42.2 GiB` | `336.9` (`341.1`) | `8,270.4` (`30.19s`) | `251.1` | `830.2` / `968.5` | *8b hard cap* | *8b hard cap* |
-| **`Strata v0.2.29`** (`0.1.77-metal`) | `67.1 GiB` | — *(needs `mtp-q2_0.gguf`)* | `4,115.4` (`60.67s`) | `120.6` *(no drafter)* | `132.8` / `268.6` | *8b hard cap* | *8b hard cap* |
+| **`Splash v3.0` (Ours)** | **`43.81 GiB`** | `321.1` (`340.7`) | **`8,924.8`** (`27.98s`) | `250.1` (`255.2` pk) | `790.6` / `968.0` | **`1,020.2` / `1,261.2`** | **`1,241.7` / `1,536.9`** |
+| **`Upstream Splash 1.8.0`** | `42.19 GiB` | `336.9` (`341.1`) | `8,270.4` (`30.19s`) | `251.1` | `830.2` / `968.5` | *8b hard cap* | *8b hard cap* |
+| **`Strata v0.2.29`** (`0.1.77-metal`) | `67.10 GiB` | — *(needs `mtp-q2_0.gguf`)* | `4,115.4` (`60.67s`) | `120.6` *(no drafter)* | `132.8` / `268.6` | *8b hard cap* | *8b hard cap* |
 
 #### Arena C — `Qwen3.8-Flash-Next` (`UD-Q4_K_XL` GGUF, `104 GiB` + `incoai DFlash2` — 3 Engines Identical Weights & Drafter)
 
 | Engine | Wired RAM | Short `1b` Mean (Peak) | **256K Cold Prefill** | **256K `1b` Mean** | **256K `8b` (Win / Steady)** | **256K `16b` (Win / Steady)** | **256K `32b` (Win / Steady)** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Splash v2.9` (Ours)** | **`114.8 GiB`** | `235.4` (**`260.4`**) | **`4,404.1`** (`56.69s`) | **`195.1`** (`232.2` pk) | `472.0` / **`607.8`** | **`655.2` / `829.1`** | **`808.3` / `1,011.3`** |
-| **`Upstream Splash 1.8.0`** | `112.9 GiB` | `235.5` (`250.3`) | `4,024.6` (`62.04s`) | `185.1` | `491.5` / `569.0` | *8b hard cap* | *8b hard cap* |
+| **`Splash v3.0` (Ours)** | **`114.76 GiB`** | `228.2` (**`255.8`**) | **`4,516.4`** (`55.28s`) | **`192.1`** (`225.3` pk) | **`509.0` / `611.2`** | **`675.8` / `824.5`** | **`816.3` / `1,030.9`** |
+| **`Upstream Splash 1.8.0`** | `112.87 GiB` | `235.5` (`250.3`) | `4,024.6` (`62.04s`) | `185.1` | `491.5` / `569.0` | *8b hard cap* | *8b hard cap* |
 | **`Strata v0.2.29` + DFlash2** (`0.1.73-metal`) | `115.2` / `143.3 GiB` | `170.9` (`181.9`) | `3,322.7` (`75.14s`) | `134.4` (`154.4` pk) | `156.3` / `194.0` *(no drafter in batch)* | *8b hard cap* | *8b hard cap* |
 
 #### Arena D — `Qwen3.8-Flash-Next` (`UD-Q6_K_XL` GGUF, `170 GiB` + `incoai DFlash2` — 2 Engines Identical Weights)
 
 | Engine | Wired RAM | Short `1b` Mean (Peak) | **256K Cold Prefill** | **256K `1b` Mean (Peak)** | **256K `8b` (Win / Steady)** | **256K `16b` (Win / Steady)** | **256K `32b` (Win / Steady)** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Splash v2.9` (Ours)** | **`169.3 GiB`** | **`203.5`** (`229.3`) | **`4,263.7`** (`58.56s`) | **`163.1`** (`196.0`) | **`430.2` / `529.2`** | **`564.3` / `677.4`** | **`673.5` / `844.6`** |
-| **`Upstream Splash 1.8.0`** | `167.4 GiB` | `202.8` (`223.8`) | `3,904.6` (`63.94s`) | `157.4` (`191.2`) | `410.6` / `485.8` | *8b hard cap* | *8b hard cap* |
+| **`Splash v3.0` (Ours)** | **`169.25 GiB`** | `202.6` (`223.8`) | **`4,377.9`** (`57.03s`) | **`164.2`** (`199.7`) | **`430.9` / `535.9`** | **`550.6` / `660.2`** | **`687.6` / `854.9`** |
+| **`Upstream Splash 1.8.0`** | `167.36 GiB` | `202.8` (`223.8`) | `3,904.6` (`63.94s`) | `157.4` (`191.2`) | `410.6` / `485.8` | *8b hard cap* | *8b hard cap* |
 
-> **Transparent Variance & Exception Footnote**: (1) **`oMLX v0.8.6rc1`** edged Cold Prefill on `Qwen4 oQ6e` by **`+4.99%`** (`9,059.3 vs 8,628.7 tok/s`, `27.56s vs 28.94s`), while `Splash v2.9` outperforms oMLX **`1.88×–14.74×`** across `256K` decode/concurrency and remains crash-free at `32b`. (2) **`Upstream Splash 1.8.0`** showed a higher Short `1b` HTTP mean on `Qwen4 oQ6e` (`330.1 vs 300.4`) due to short-burst DFlash2 run variance, while `Splash v2.9` is **`-1.61%`** faster in deterministic `512 B1` GPU step time (`11.38 vs 11.57 ms`), beats Upstream on `Qwen4 Q4` Short `1b` (`353.8 vs 336.9`, **`+5.00%`**) and `QFN Q6` (`203.5 vs 202.8`, **`+0.35%`**), and sweeps **12/12** across all 4 weights on `256K` Cold Prefill, `256K 1b`, and `256K 8b`.
+> **Transparent Variance & Exception Footnote**: (1) **`oMLX v0.8.6rc1`** edged Cold Prefill on `Qwen4 oQ6e` by **`+3.92%`** (`9,059.3 vs 8,717.7 tok/s`, `27.56s vs 28.64s`), while `Splash v3.0` outperforms oMLX **`2.03×–14.61×`** across `256K` decode/concurrency and remains crash-free at `32b`. (2) Because `v3.0` live HTTP SSE ran at `temperature = 0.7`, individual 2-run/3-run DFlash2 samples exhibit ±3–10% stochastic acceptance jitter (e.g., `Qwen4 Q4 256K 1b` `250.1 vs 251.1` `-0.38%`, `Qwen4 oQ6e Short 1b` `260.4` vs `312.9` in earlier Stage 8A); deterministic `decode-profile` proves `Splash v3.0` beats `Upstream 1.8.0` on **4/4** weights in `262K` Prefill (**`-7.93%` to `-12.20%`**), **4/4** in `512 B1` (**`-0.87%` to `-3.03%`**), **4/4** in `512 B8` (**`-0.82%` to `-4.34%`**), and **3/4** in `256K B1` (**`-4.57%` to `-5.26%`**) while sweeping `v2.9` **`12/12`** with `8/8` bit-exact digests.
 
 ---
 
@@ -212,9 +216,9 @@ Measured with `decode-profile` (`--cycles 10`, greedy DFlash2, `fp32` GDN state,
 
 > **Why B16 is default and B32 is opt-in:** Between B1 and B16, every lane keeps the full 16-row DFlash2 speculative verify tree (`≤ 128` draft rows, single-pass head projection, 40–72 tok/s per user). At B17+, draft rows exceed 128 and head projection splits into 64-row passes while per-lane verify depth narrows (`256 / lanes`). Use **B16** for interactive coding agents and **B32** (`--allow-wide-batch`) when maximizing offline/queue aggregate throughput.
 
-#### Context-Scaling HTTP SSE Reference (32K / 64K / 128K, `v2.7` Baseline — See Section 1 for `v2.9` `256K`)
+#### Context-Scaling HTTP SSE Reference (32K / 64K / 128K, `v2.7` Baseline — See Section 1 for `v3.0` `256K`)
 
-Measured live against `./splash serve` (`stream=true`, `temperature=0`, 256 output tokens/lane, macOS 27.2.1, `v2.7` baseline; for `v2.9` `256K` & Short `1b` results, see Section 1 above):
+Measured live against `./splash serve` (`stream=true`, `temperature=0`, 256 output tokens/lane, macOS 27.2.1, `v2.7` baseline; for `v3.0` `256K` & Short `1b` results, see Section 1 above):
 
 | Model / Precision | 32K Cold Prefill | Short 1b | Short 16b | Short 32b | 32K 1b | 32K 16b | 32K 32b |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

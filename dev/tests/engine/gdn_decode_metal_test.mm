@@ -1480,30 +1480,31 @@ void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, Gdn
 // chain of that path leaves, bit for bit.
 void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnStateFormat format,
               uint32_t blockRows) {
+  constexpr uint32_t kTreeLanes = 8;
   const std::string what = std::string("tree rows vh") + std::to_string(shape.valueHeads) +
                            (float32 ? " f32 norm " : " bf16 norm ") + std::string(formatName(format)) + " blocks of " +
                            std::to_string(blockRows);
   const Cell cell(shape, format);
   const bool narrow = format == GdnStateFormat::BFloat16;
   Random random(0x7EE5 + shape.valueHeads + float32 + 2 * narrow + blockRows);
-  Fixture tree(backend, shape, kMaxLanes, float32);
+  Fixture tree(backend, shape, kTreeLanes, float32);
   if (narrow) narrowCells(tree, cell);
   // Narrow and wide trees, and a chain whose last row is its second last's
   // sibling; the last lane holds only its first rows.
-  std::array<BlockTree, kMaxLanes> trees{randomTree(random, blockRows, 3), randomTree(random, blockRows, blockRows),
-                                         randomTree(random, blockRows, 1), randomTree(random, blockRows, 4),
-                                         randomTree(random, blockRows, 2), randomTree(random, blockRows, blockRows),
-                                         randomTree(random, blockRows, 3), randomTree(random, blockRows, 4)};
+  std::array<BlockTree, kTreeLanes> trees{randomTree(random, blockRows, 3), randomTree(random, blockRows, blockRows),
+                                          randomTree(random, blockRows, 1), randomTree(random, blockRows, 4),
+                                          randomTree(random, blockRows, 2), randomTree(random, blockRows, blockRows),
+                                          randomTree(random, blockRows, 3), randomTree(random, blockRows, 4)};
   trees[2].parent.back() = blockRows - 3;
-  std::array<uint32_t, kMaxLanes> held;
+  std::array<uint32_t, kTreeLanes> held;
   held.fill(blockRows);
   held.back() = blockRows - 3;
   auto *rows = static_cast<TreeRow *>(tree.tree.contents());
-  for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
+  for (uint32_t lane = 0; lane < kTreeLanes; ++lane) {
     tree.blocks[lane].rows = held[lane];
     for (uint32_t row = 0; row < blockRows; ++row) rows[lane * kRows + row] = trees[lane].node(row);
   }
-  decodeStep(backend, tree, cell, tree.blocks);
+  decodeStep(backend, tree, cell, std::span(tree.blocks).first(kTreeLanes));
 
   const uint64_t hiddenRowBytes = uint64_t{shape.valueHeads} * kHeadDim * 2;
   const uint64_t packedRowBytes = uint64_t{shape.packedWidth} * 2;
@@ -1545,9 +1546,9 @@ void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnSta
   };
   // Each lane's deepest leaf first, one chain lane a tree lane, then the
   // other leaves four at a time.
-  std::array<uint32_t, kMaxLanes> deepest{};
+  std::array<uint32_t, kTreeLanes> deepest{};
   std::vector<std::pair<uint32_t, uint32_t>> others;
-  for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
+  for (uint32_t lane = 0; lane < kTreeLanes; ++lane) {
     const std::vector<uint32_t> leaves = trees[lane].leaves(held[lane]);
     deepest[lane] = *std::max_element(leaves.begin(), leaves.end(), [&](uint32_t a, uint32_t b) {
       return trees[lane].path(a).size() < trees[lane].path(b).size();
@@ -1555,14 +1556,14 @@ void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnSta
     for (const uint32_t leaf : leaves)
       if (leaf != deepest[lane]) others.emplace_back(lane, leaf);
   }
-  Fixture chain(backend, shape, kMaxLanes, float32);
-  for (uint32_t lane = 0; lane < kMaxLanes; ++lane) runPath(chain, lane, lane, deepest[lane]);
+  Fixture chain(backend, shape, kTreeLanes, float32);
+  for (uint32_t lane = 0; lane < kTreeLanes; ++lane) runPath(chain, lane, lane, deepest[lane]);
   chain.chains();
-  decodeStep(backend, chain, cell, chain.blocks);
-  for (uint32_t lane = 0; lane < kMaxLanes; ++lane) comparePath(chain, lane, lane, deepest[lane]);
-  for (size_t first = 0; first < others.size(); first += kMaxLanes) {
-    Fixture leaves(backend, shape, kMaxLanes, float32);
-    const size_t count = std::min<size_t>(kMaxLanes, others.size() - first);
+  decodeStep(backend, chain, cell, std::span(chain.blocks).first(kTreeLanes));
+  for (uint32_t lane = 0; lane < kTreeLanes; ++lane) comparePath(chain, lane, lane, deepest[lane]);
+  for (size_t first = 0; first < others.size(); first += kTreeLanes) {
+    Fixture leaves(backend, shape, kTreeLanes, float32);
+    const size_t count = std::min<size_t>(kTreeLanes, others.size() - first);
     for (uint32_t index = 0; index < count; ++index)
       runPath(leaves, others[first + index].first, index, others[first + index].second);
     leaves.chains();
@@ -1572,7 +1573,7 @@ void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnSta
   }
   // The rows past the last lane's, of no lane, stay as they were.
   for (uint32_t row = held.back(); row < blockRows; ++row) {
-    const uint16_t *hidden = tree.hiddenRow(kMaxLanes - 1, row, 0);
+    const uint16_t *hidden = tree.hiddenRow(kTreeLanes - 1, row, 0);
     require(std::all_of(hidden, hidden + hiddenRowBytes / 2, [](uint16_t value) { return value == 0; }),
             what + ": a tree row of no lane was written");
   }
@@ -1580,15 +1581,15 @@ void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnSta
 
   // The next step folds each tree lane's deepest path, the chain lane the
   // same rows of its own step, both over chains of the same new rows.
-  std::array<uint32_t, kMaxLanes> treePaths{}, chainPaths{};
-  for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
+  std::array<uint32_t, kTreeLanes> treePaths{}, chainPaths{};
+  for (uint32_t lane = 0; lane < kTreeLanes; ++lane) {
     treePaths[lane] = trees[lane].ancestors(deepest[lane]);
     chainPaths[lane] = chainPath(static_cast<uint32_t>(trees[lane].path(deepest[lane]).size()));
   }
   for (Fixture *fixture : {&tree, &chain}) {
     std::swap(fixture->current, fixture->next);
-    const std::array<uint32_t, kMaxLanes> &paths = fixture == &tree ? treePaths : chainPaths;
-    for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
+    const std::array<uint32_t, kTreeLanes> &paths = fixture == &tree ? treePaths : chainPaths;
+    for (uint32_t lane = 0; lane < kTreeLanes; ++lane) {
       auto &tape = fixture->blocks[lane].tape;
       tape = {tape.stepSlot, tape.pendingSlot, paths[lane]};
       fixture->blocks[lane].rows = blockRows;
@@ -1598,9 +1599,9 @@ void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnSta
   }
   tree.fillPacked();
   std::memcpy(chain.packed.contents(), tree.packed.contents(), tree.packed.sizeBytes());
-  decodeStep(backend, tree, cell, tree.blocks);
-  decodeStep(backend, chain, cell, chain.blocks);
-  for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
+  decodeStep(backend, tree, cell, std::span(tree.blocks).first(kTreeLanes));
+  decodeStep(backend, chain, cell, std::span(chain.blocks).first(kTreeLanes));
+  for (uint32_t lane = 0; lane < kTreeLanes; ++lane) {
     const std::string where = what + " fold lane " + std::to_string(lane);
     require(!std::memcmp(tree.next[lane].contents(), chain.next[lane].contents(), cell.bytes),
             where + ": folding a tree's path left another state than folding its chain");
@@ -2039,6 +2040,171 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
             << ": each count of a chain's rows and of a branched path's folds to the codes of the next step's state\n";
 }
 
+// Split B1 narrow plain decode (verify_gdn_scan_split + verify_gdn_gate_split)
+// reproduces verify_gdn_fused bit for bit across chains, trees, pending_path != 0,
+// grouped/tiled head orders, silu/sigmoid gates, fp32/bf16 state, and ragged
+// inactive rows, while B8, _r16, and Table16 remain single fused dispatches.
+void splitMatchesFused(MetalBackend &backend, const GdnShape &shape, uint32_t lanes, bool float32,
+                       GdnHeadOrder order, GdnStateFormat format) {
+  const std::string what = std::string("split B1 parity vh") + std::to_string(shape.valueHeads) + " lanes " +
+                           std::to_string(lanes) + (float32 ? " f32 norm" : " bf16 norm") +
+                           (order == GdnHeadOrder::Tiled ? " tiled" : " grouped") +
+                           (shape.sigmoidGate ? " sigmoid " : " silu ") + std::string(formatName(format));
+  const Cell cell(shape, format);
+  Fixture split(backend, shape, lanes, float32), fused(backend, shape, lanes, float32);
+  if (format == GdnStateFormat::BFloat16) {
+    narrowCells(split, cell);
+    narrowCells(fused, cell);
+  }
+  const uint32_t width = shape.valueHeads * shape.headDimension;
+  const PreparedTables tables(backend, LinearInput::Table16, width, lanes);
+  const std::array<GdnDecodeBlock, 2> initialBlocks{
+      lanes == 1 ? std::array<GdnDecodeBlock, 2>{{{2, 6, split.blocks[0].tape}, {}}}
+                 : std::array<GdnDecodeBlock, 2>{{{1, 6, split.blocks[0].tape}, {9, 5, split.blocks[1].tape}}}};
+  const uint32_t totalRows = lanes == 1 ? 10 : 15;
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    split.blocks[lane] = initialBlocks[lane];
+    fused.blocks[lane] = initialBlocks[lane];
+  }
+  std::memset(split.tape.contents(), 0xFF, split.tape.sizeBytes());
+  std::memset(fused.tape.contents(), 0xFF, fused.tape.sizeBytes());
+
+  Random random(0x5B17 + shape.valueHeads + lanes + float32 + 2 * (order == GdnHeadOrder::Tiled) +
+                4 * (format == GdnStateFormat::BFloat16));
+  const uint64_t hiddenRowBytes = uint64_t{width} * 2;
+  const auto runStep = [&](uint32_t stepIndex, bool useTree, std::span<const uint32_t> pending) {
+    const std::string where = what + " step " + std::to_string(stepIndex);
+    if (stepIndex) {
+      split.advance(pending);
+      fused.advance(pending);
+      split.fillPacked();
+      std::memcpy(fused.packed.contents(), split.packed.contents(), split.packed.sizeBytes());
+      split.clear();
+      fused.clear();
+    }
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+      split.blocks[lane].tape.pendingPath = pending[lane];
+      fused.blocks[lane].tape.pendingPath = pending[lane];
+    }
+    std::array<BlockTree, 2> trees;
+    if (useTree) {
+      for (uint32_t lane = 0; lane < lanes; ++lane) {
+        trees[lane] = randomTree(random, split.blocks[lane].rows, 3);
+        if (split.blocks[lane].rows > 2)
+          trees[lane].parent[2] = 0;
+        for (uint32_t row = 0; row < split.blocks[lane].rows; ++row) {
+          const TreeRow node = trees[lane].node(row);
+          static_cast<TreeRow *>(split.tree.contents())[split.blocks[lane].firstRow + row] = node;
+          static_cast<TreeRow *>(fused.tree.contents())[fused.blocks[lane].firstRow + row] = node;
+        }
+      }
+    } else {
+      split.chains(std::span(split.blocks).first(lanes));
+      fused.chains(std::span(fused.blocks).first(lanes));
+    }
+
+    StepBlocks splitBlocks(backend, std::span(split.blocks).first(lanes));
+    StepBlocks fusedBlocks(backend, std::span(fused.blocks).first(lanes));
+    splitBlocks.rows = totalRows;
+    fusedBlocks.rows = totalRows;
+    CommandGraph splitGraph, fusedGraph;
+    for (uint32_t layer = 0; layer < kLayers; ++layer) {
+      GdnDecodeBuffers splitBuffers = splitBlocks.into(split.decodeBuffers(layer));
+      GdnDecodeBuffers fusedBuffers = fusedBlocks.into(fused.decodeBuffers(layer));
+      splitBuffers.rows = totalRows;
+      fusedBuffers.rows = totalRows;
+      fusedBuffers.linearScratch = tables.scratch();
+      require(GDN::addDecode(splitGraph, splitBuffers, shape, layer, cell.strides(), order, LinearInput::Plain)
+                      .layout == LinearInput::Plain,
+              where + ": plain split GDN claimed a table");
+      require(GDN::addDecode(fusedGraph, fusedBuffers, shape, layer, cell.strides(), order, LinearInput::Table16)
+                      .layout == LinearInput::Table16,
+              where + ": fused reference did not report Table16");
+    }
+    require(splitGraph.dispatches().size() == 2 * kLayers, where + ": split path did not emit 2 dispatches/layer");
+    require(fusedGraph.dispatches().size() == kLayers, where + ": fused reference did not emit 1 dispatch/layer");
+    for (uint32_t layer = 0; layer < kLayers; ++layer) {
+      const auto &scanDispatch = splitGraph.dispatches()[2 * layer];
+      const auto &gateDispatch = splitGraph.dispatches()[2 * layer + 1];
+      const auto &refDispatch = fusedGraph.dispatches()[layer];
+      require(scanDispatch.pipelineName.starts_with("verify_gdn_scan_split") &&
+                  gateDispatch.pipelineName.starts_with("verify_gdn_gate_split"),
+              where + ": unexpected split dispatch pipeline names");
+      require(refDispatch.pipelineName.starts_with("verify_gdn_fused_table16") &&
+                  !refDispatch.pipelineName.ends_with("_r16"),
+              where + ": unexpected fused reference pipeline name");
+    }
+    (void)backend.submitCommandAsync(splitGraph.dispatches()).wait();
+    (void)backend.submitCommandAsync(fusedGraph.dispatches()).wait();
+
+    for (uint32_t lane = 0; lane < lanes; ++lane)
+      require(!std::memcmp(split.next[lane].contents(), fused.next[lane].contents(), cell.bytes),
+              where + ": state cell mismatch between split and fused");
+    require(!std::memcmp(split.tape.contents(), fused.tape.contents(), split.tape.sizeBytes()),
+            where + ": tape mismatch between split and fused");
+    require(!std::memcmp(split.hidden.contents(), fused.hidden.contents(), split.hidden.sizeBytes()),
+            where + ": hidden mismatch between split and fused");
+    for (uint32_t row = 0; row < kMaxLanes * kRows; ++row) {
+      bool active = false;
+      for (uint32_t lane = 0; lane < lanes; ++lane)
+        active = active || (row >= split.blocks[lane].firstRow &&
+                            row < split.blocks[lane].firstRow + split.blocks[lane].rows);
+      const auto *bytes = static_cast<const uint8_t *>(split.hidden.contents()) + row * hiddenRowBytes;
+      require(active || std::all_of(bytes, bytes + hiddenRowBytes, [](uint8_t byte) { return byte == 0; }),
+              where + ": inactive hidden row was written by split gate");
+    }
+    std::array<uint32_t, kMaxLanes> nextPending{};
+    for (uint32_t lane = 0; lane < lanes; ++lane)
+      nextPending[lane] = useTree ? trees[lane].ancestors(split.blocks[lane].rows - 1)
+                                  : chainPath(std::min<uint32_t>(split.blocks[lane].rows, 5));
+    return nextPending;
+  };
+
+  const std::array<uint32_t, kMaxLanes> zeroPending{};
+  const auto afterTree = runStep(0, true, zeroPending);
+  const auto afterChain = runStep(1, false, afterTree);
+  static_cast<void>(runStep(2, true, afterChain));
+}
+
+void splitTriggerContracts(MetalBackend &backend, const GdnShape &shape) {
+  const bool float32 = familyNorms(shape).front();
+  {
+    Fixture wide(backend, shape, kMaxLanes, float32);
+    for (uint32_t lane = 0; lane < kMaxLanes; ++lane)
+      wide.blocks[lane].rows = SPLASH_GDN_NARROW_ROWS;
+    CommandGraph graph;
+    (void)GDN::addDecode(graph, wide.decodeBuffers(0), shape, 0, wide.cell.strides(), GdnHeadOrder::Grouped,
+                         LinearInput::Plain);
+    require(graph.dispatches().size() == 1 &&
+                graph.dispatches()[0].pipelineName.starts_with("verify_gdn_fused") &&
+                !graph.dispatches()[0].pipelineName.ends_with("_r16"),
+            "B8 narrow plain GDN did not stay on verify_gdn_fused");
+  }
+  {
+    Fixture deep(backend, shape, 1, float32);
+    CommandGraph graph;
+    (void)GDN::addDecode(graph, deep.decodeBuffers(0), shape, 0, deep.cell.strides(), GdnHeadOrder::Grouped,
+                         LinearInput::Plain);
+    require(graph.dispatches().size() == 1 &&
+                graph.dispatches()[0].pipelineName.starts_with("verify_gdn_fused") &&
+                graph.dispatches()[0].pipelineName.ends_with("_r16"),
+            "B1 16-row plain GDN did not stay on verify_gdn_fused*_r16");
+  }
+  {
+    Fixture narrow(backend, shape, 1, float32);
+    narrow.blocks[0].rows = SPLASH_GDN_NARROW_ROWS;
+    const PreparedTables tables(backend, LinearInput::Table16, shape.valueHeads * shape.headDimension, 1);
+    auto buffers = narrow.decodeBuffers(0);
+    buffers.linearScratch = tables.scratch();
+    CommandGraph graph;
+    (void)GDN::addDecode(graph, buffers, shape, 0, narrow.cell.strides(), GdnHeadOrder::Grouped, LinearInput::Table16);
+    require(graph.dispatches().size() == 1 &&
+                graph.dispatches()[0].pipelineName.starts_with("verify_gdn_fused_table16") &&
+                !graph.dispatches()[0].pipelineName.ends_with("_r16"),
+            "B1 narrow Table16 GDN did not stay on verify_gdn_fused_table16");
+  }
+}
+
 } // namespace
 
 // A bf16 state's decode computes as the fp32 state's does. From recurrent
@@ -2215,6 +2381,15 @@ int main(int argc, char **argv) {
         narrowKernelsFoldPathsPastTheirRows(backend, shape, format);
     for (const GdnShape &shape : kShapes)
       for (bool float32 : familyNorms(shape)) chainHalves(backend, shape, float32);
+    for (const GdnShape &shape : kShapes) {
+      splitTriggerContracts(backend, shape);
+      for (const uint32_t lanes : shape.valueHeads == 32 ? std::vector<uint32_t>{1u, 2u}
+                                                         : std::vector<uint32_t>{1u})
+        for (bool float32 : familyNorms(shape))
+          for (GdnHeadOrder order : {GdnHeadOrder::Grouped, GdnHeadOrder::Tiled})
+            for (GdnStateFormat format : {GdnStateFormat::Float32, GdnStateFormat::BFloat16})
+              splitMatchesFused(backend, shape, lanes, float32, order, format);
+    }
     std::cout << "gdn_decode_metal_test: PASS\n";
     return 0;
   } catch (const std::exception &error) {

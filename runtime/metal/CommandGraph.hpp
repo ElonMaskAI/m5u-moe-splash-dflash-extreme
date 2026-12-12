@@ -137,6 +137,18 @@ public:
   // (alternate()).
   void prepareAlternates() noexcept { preparesAlternates_ = true; }
   [[nodiscard]] bool preparesAlternates() const noexcept { return preparesAlternates_; }
+  // Opens and closes a region whose dispatches may run concurrently on the GPU.
+  void beginConcurrent() {
+    if (inConcurrentRegion_) throw std::logic_error("already inside a concurrent region");
+    inConcurrentRegion_ = true;
+    concurrentRegionHasFirst_ = false;
+  }
+  void endConcurrent() {
+    if (!inConcurrentRegion_) throw std::logic_error("not inside a concurrent region");
+    inConcurrentRegion_ = false;
+    concurrentRegionHasFirst_ = false;
+  }
+  [[nodiscard]] bool inConcurrentRegion() const noexcept { return inConcurrentRegion_; }
   // In a graph that prepares alternates, adds a copy of the last dispatch
   // that names `pipeline`: a pipeline the dispatch's op picks for the same
   // step on other inputs, which a start creates too (a decode attention's
@@ -170,6 +182,7 @@ public:
   void host(std::function<void()> work, std::function<void(const HostStepTiming &)> timed = {},
             HostStepGpu gpu = HostStepGpu::Idle, std::function<void()> then = {},
             const std::function<void()> &beside = {}, std::vector<MetalBuffer> writes = {}) {
+    if (inConcurrentRegion_) throw std::logic_error("event step inside a concurrent region");
     joinHost();
     const size_t step = events_.size(), before = dispatches_.size();
     events_.push_back({before, {}, 0, EventStep::Kind::Host, std::move(work), std::move(timed), gpu,
@@ -192,6 +205,7 @@ public:
   // waits for the step.
   void joinHost() {
     if (!openHost_) return;
+    if (inConcurrentRegion_) throw std::logic_error("joinHost inside a concurrent region");
     events_[*openHost_].beside = dispatches_.size() - events_[*openHost_].before;
     openHost_.reset();
   }
@@ -203,6 +217,8 @@ public:
     events_.clear();
     openHost_.reset();
     preparesAlternates_ = false;
+    inConcurrentRegion_ = false;
+    concurrentRegionHasFirst_ = false;
     while (payloadChunks_.size() > kMaxRetainedPayloadChunks) {
       payloadChunks_.pop_back();
     }
@@ -257,6 +273,10 @@ private:
     dispatch.buffers.reserve(buffers.size());
     for (uint32_t index = 0; index < buffers.size(); ++index)
       dispatch.buffers.push_back({index, std::move(buffers[index])});
+    if (inConcurrentRegion_) {
+      dispatch.concurrentWithPrevious = concurrentRegionHasFirst_;
+      concurrentRegionHasFirst_ = true;
+    }
     return dispatch;
   }
 
@@ -303,6 +323,7 @@ private:
   }
 
   void step(SharedEvent event, uint64_t value, EventStep::Kind kind) {
+    if (inConcurrentRegion_) throw std::logic_error("event step inside a concurrent region");
     joinHost();
     events_.push_back({dispatches_.size(), std::move(event), value, kind});
   }
@@ -315,6 +336,8 @@ private:
   // The host step whose beside dispatches are open (hostBeside).
   std::optional<size_t> openHost_;
   bool preparesAlternates_ = false;
+  bool inConcurrentRegion_ = false;
+  bool concurrentRegionHasFirst_ = false;
 };
 
 } // namespace splash::metal

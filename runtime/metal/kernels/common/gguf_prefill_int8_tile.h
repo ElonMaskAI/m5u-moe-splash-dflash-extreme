@@ -33,25 +33,19 @@ inline uint prefill_int8_fifth(uint b) {
   return ((b & 1u) | ((b & 0x10u) << 4) | ((b & 2u) << 15) | ((b & 0x20u) << 19)) << 4;
 }
 
-// A tile of GGUF_PREFILL_INT8_SIMDGROUPS simdgroups, each 32 rows (two 16-row fragments) by 32 columns, at (column
-// tile, row tile) `tile`, its sums times `scale` (an expert pass's expert scale, moe_int8.metal) before the epilogue,
-// of weights in format F (GGUF_FMT_*, one of QUANT_PREFILL_INT8_FORMATS).
-template <uint F, GgufEpilogue Ep>
-inline void prefill_int8_tile(device const char *codes, device const float2 *scales, device const uchar *w0,
-                              device const uchar *w1, device const uchar *meta, device bfloat *output,
-                              device const bfloat *aux, PrefillInt8Shape p, uint2 tile, ushort lane,
-                              ushort simd_group, float scale = 1.0f) {
+// Accumulates a 32-row by 32-column tile of weights at `(row_base, col_base)` in format `F` into `cf`.
+template <uint F>
+inline void prefill_int8_accum(device const char *codes, device const float2 *scales, device const uchar *w0,
+                               device const uchar *w1, device const uchar *meta, PrefillInt8Shape p,
+                               int row_base, int col_base, ushort lane,
+                               thread float (&cf)[kInt8RowFrags][kInt8Elements]) {
   using namespace mpp::tensor_ops;
   // The codes' width; an affine format's group of 64 holds one s and z, Q8_0's 32-groups a d each.
   constexpr bool kAffine = quant_affine_format(F);
   constexpr int BITS = kAffine ? int(quant_affine_bits(F)) : 8;
-  constexpr int BM = kInt8RowFrags * kInt8FragM, BN = GGUF_TILE_COLUMNS;
-  static_assert(BN == kInt8FragN * GGUF_PREFILL_INT8_SIMDGROUPS, "the simdgroups cover the column tile");
-  static_assert(BM == GGUF_PREFILL_INT8_ROWS, "a simdgroup holds the tile's rows");
   constexpr uint T = QUANT_TILE_ROWS;
   const int K = int(p.input_size), M = int(p.rows), groups = K / GGUF_PREFILL_INT8_GROUP;
   const uint plane_groups32 = p.plane_input_size / 32, plane_units = p.plane_input_size / GGUF_PREFILL_INT8_GROUP;
-  const int row_base = int(tile.y) * BM, col_base = int(tile.x) * BN + simd_group * kInt8FragN;
   const short2 coord = prefill_int8_coord(lane);
   const int cx = coord.x >> 2;
 
@@ -66,7 +60,6 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
   auto acc0 = op.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
   auto acc1 = op.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
 
-  float cf[kInt8RowFrags][kInt8Elements];
 #pragma unroll
   for (int i = 0; i < kInt8RowFrags; ++i)
 #pragma unroll
@@ -211,13 +204,68 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
       affine_fold(g);
     }
   }
+}
+
+// A tile of GGUF_PREFILL_INT8_SIMDGROUPS simdgroups, each 32 rows (two 16-row fragments) by 32 columns, at (column
+// tile, row tile) `tile`, its sums times `scale` (an expert pass's expert scale, moe_int8.metal) before the epilogue,
+// of weights in format F (GGUF_FMT_*, one of QUANT_PREFILL_INT8_FORMATS).
+template <uint F, GgufEpilogue Ep>
+inline void prefill_int8_tile(device const char *codes, device const float2 *scales, device const uchar *w0,
+                              device const uchar *w1, device const uchar *meta, device bfloat *output,
+                              device const bfloat *aux, PrefillInt8Shape p, uint2 tile, ushort lane,
+                              ushort simd_group, float scale = 1.0f) {
+  constexpr int BM = kInt8RowFrags * kInt8FragM, BN = GGUF_TILE_COLUMNS;
+  static_assert(BN == kInt8FragN * GGUF_PREFILL_INT8_SIMDGROUPS, "the simdgroups cover the column tile");
+  static_assert(BM == GGUF_PREFILL_INT8_ROWS, "a simdgroup holds the tile's rows");
+  const int row_base = int(tile.y) * BM, col_base = int(tile.x) * BN + simd_group * kInt8FragN;
+  const short2 coord = prefill_int8_coord(lane);
+  float cf[kInt8RowFrags][kInt8Elements];
+  prefill_int8_accum<F>(codes, scales, w0, w1, meta, p, row_base, col_base, lane, cf);
 #pragma unroll
   for (int i = 0; i < kInt8RowFrags; ++i)
 #pragma unroll
     for (int e = 0; e < kInt8Elements; ++e) {
-      const int m = m_base + i * kInt8FragM + ((e & 7) >> 2) * 8;
-      if (m >= M) continue;
-      const ulong o = ulong(m) * p.out_stride + p.out_offset + n_run + (e & 3) + 16 * (e >> 3);
+      const int m = row_base + coord.y + i * kInt8FragM + ((e & 7) >> 2) * 8;
+      if (m >= int(p.rows)) continue;
+      const ulong o = ulong(m) * p.out_stride + p.out_offset + col_base + coord.x + (e & 3) + 16 * (e >> 3);
       output[o] = gguf_epilogue<Ep>(cf[i][e] * scale, aux, o);
     }
+}
+
+// Fused hyper-connection up projection + stream average (LinearEpilogue::HyperMix): 4 simdgroups (128 threads), one
+// per stream s = 0..3, compute 32 rows x 32 columns at s * hidden + tile.x * 32, stage bf16 gates (8 KiB), and fold
+// cooperatively in left-associative FMA order matching gguf_prefill_int8_<f>_a + hyper_connection_mix bit for bit.
+template <uint F>
+inline void prefill_int8_hyper_mix_tile(
+    device const char *codes, device const float2 *scales, device const uchar *w0, device const uchar *w1,
+    device const uchar *meta, device bfloat *output, device const bfloat *aux, PrefillInt8Shape p, uint2 tile,
+    ushort lane, ushort simd_group,
+    threadgroup bfloat (&gates)[HYPER_CONNECTION_MAXIMUM_STREAMS][kInt8RowFrags * kInt8FragM][kInt8FragN]) {
+  constexpr int BM = kInt8RowFrags * kInt8FragM;
+  constexpr uint kThreads = HYPER_CONNECTION_MAXIMUM_STREAMS * 32u;
+  const uint hidden = p.out_stride, col0 = tile.x * uint(kInt8FragN);
+  const int row_base = int(tile.y) * BM, col_base = int(simd_group * hidden + col0);
+  const short2 coord = prefill_int8_coord(lane);
+  float cf[kInt8RowFrags][kInt8Elements];
+  prefill_int8_accum<F>(codes, scales, w0, w1, meta, p, row_base, col_base, lane, cf);
+#pragma unroll
+  for (int i = 0; i < kInt8RowFrags; ++i)
+#pragma unroll
+    for (int e = 0; e < kInt8Elements; ++e)
+      gates[simd_group][coord.y + i * kInt8FragM + ((e & 7) >> 2) * 8][coord.x + (e & 3) + 16 * (e >> 3)] =
+          bfloat(cf[i][e]);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint idx = uint(simd_group) * 32u + lane; idx < uint(BM * kInt8FragN); idx += kThreads) {
+    const uint lm = idx >> 5, ln = idx & 31, m = uint(row_base) + lm;
+    if (m >= p.rows) break;
+    {
+#pragma clang fp reassociate(off)
+      float sum = 0.0f;
+      for (uint s = 0; s < HYPER_CONNECTION_MAXIMUM_STREAMS; ++s)
+        sum = hyper_mix_accum(
+            sum, float(aux[ulong(m) * (HYPER_CONNECTION_MAXIMUM_STREAMS * hidden) + s * hidden + col0 + ln]),
+            float(gates[s][lm][ln]));
+      output[ulong(m) * p.out_stride + p.out_offset + col0 + ln] = hyper_mix_finish(sum);
+    }
+  }
 }

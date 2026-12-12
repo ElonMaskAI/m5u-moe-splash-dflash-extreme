@@ -1290,7 +1290,17 @@ void producerTableContract(metal::MetalBackend &backend) {
                 GDN::addDecode(graph, buffers, shape, 0, strides, GdnHeadOrder::Grouped, LinearInput::Plain)
                         .layout == LinearInput::Plain &&
                 plainKernel(graph, "verify_gdn_fused_vh32"),
-            "the GDN decode's table contract");
+            "the GDN decode's aliased-state fallback contract");
+    std::array<metal::MetalBuffer, SPLASH_MAXIMUM_BATCH_WIDTH> nextStates{};
+    nextStates[0] = allocate(backend, strides.convolutionStateBytes + strides.recurrentLayerBytes);
+    buffers.nextStates = nextStates;
+    metal::CommandGraph splitGraph;
+    require(GDN::addDecode(splitGraph, buffers, shape, 0, strides, GdnHeadOrder::Grouped, LinearInput::Plain)
+                    .layout == LinearInput::Plain &&
+                splitGraph.dispatches().size() == 2 &&
+                splitGraph.dispatches()[0].pipelineName == "verify_gdn_scan_split_vh32" &&
+                splitGraph.dispatches()[1].pipelineName == "verify_gdn_gate_split_vh32",
+            "the GDN decode's disjoint-state split contract");
   }
   {
     // The 27B's attention: 24 query heads over 4 KV heads of 256, a lane's

@@ -319,15 +319,13 @@ GDN_PREPARE_PREFILL_ENTRY(prefill_gdn_prepare_p16512, 16, 48, 128, 10240, 16512)
       device const W *norm_weight [[buffer(2)]],                              \
       device bfloat *hidden [[buffer(3)]],                                    \
       constant GDNGatePrefillParams &params [[buffer(4)]],                    \
-      uint task [[threadgroup_position_in_grid]],                             \
-      uint thread_index [[thread_index_in_threadgroup]],                      \
+      uint group [[threadgroup_position_in_grid]],                            \
       uint lane [[thread_index_in_simdgroup]],                                \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                   \
-    threadgroup float reductions[4];                                          \
     gdn_gate_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth>(      \
-        recurrent, packed, norm_weight, hidden, task,                         \
-        (params.flags & GDN_TILED_HEADS) != 0, reductions, thread_index,      \
-        lane, simd_group, (params.flags & GDN_SIGMOID_GATE) != 0);            \
+        recurrent, packed, norm_weight, hidden, group,                        \
+        (params.flags & GDN_TILED_HEADS) != 0, lane, simd_group,              \
+        (params.flags & GDN_SIGMOID_GATE) != 0);                              \
   }
 
 GDN_GATE_PREFILL_ENTRY(prefill_gdn_gate, 16, 48, 128, 10240, 16640, bfloat)

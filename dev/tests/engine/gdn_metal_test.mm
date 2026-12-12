@@ -210,6 +210,10 @@ void submitPrefill(MetalBackend &backend, const GdnPrefillBuffers &buffers,
   GDN::addPrefill(graph, backend, buffers, shape, tokens, state, order);
   require(graph.dispatches().size() == 3,
           label + "prefill is not three dispatches");
+  const auto &gate = graph.dispatches().back();
+  require(gate.threadgroups.x == uint64_t{tokens} * shape.valueHeads / 4 &&
+              gate.threadsPerThreadgroup.x == 128,
+          label + "prefill gate did not dispatch four tasks per 128-thread group");
   (void)backend.submitCommandAsync(graph.dispatches()).wait();
 }
 

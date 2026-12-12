@@ -9,6 +9,8 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
 
 #include <IOKit/IOKitLib.h>
 #include <dispatch/dispatch.h>
@@ -18,8 +20,10 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -108,6 +112,26 @@ void readMacosVersion(DeviceCapabilities &capabilities) {
     capabilities.macosPatch = component(os.patchVersion);
 }
 
+bool readBoolSelector(id target, NSString *selectorName) noexcept {
+    if (!target || !selectorName) return false;
+    const SEL selector = NSSelectorFromString(selectorName);
+    if (!selector || ![target respondsToSelector:selector]) return false;
+    Method method = class_getInstanceMethod([target class], selector);
+    if (!method || method_getNumberOfArguments(method) != 2) return false;
+    const char *raw = method_getTypeEncoding(method);
+    if (!raw) return false;
+    std::string types;
+    for (const char *p = raw; *p; ++p)
+        if (*p < '0' || *p > '9') types.push_back(*p);
+    if (types != "B@:" && types != "c@:") return false;
+    @try {
+        using Getter = BOOL (*)(id, SEL);
+        return reinterpret_cast<Getter>(objc_msgSend)(target, selector) != NO;
+    } @catch (id) {
+        return false;
+    }
+}
+
 // The backend and probeDeviceCapabilities() share one reading of the device,
 // so the probe judges a Mac by the values the engine validates.
 void readDeviceCapabilities(id<MTLDevice> device,
@@ -131,6 +155,13 @@ void readDeviceCapabilities(id<MTLDevice> device,
     MTLSize maximumThreads = device.maxThreadsPerThreadgroup;
     capabilities.maxThreadgroupWidth = maximumThreads.width;
     capabilities.hasUnifiedMemory = device.hasUnifiedMemory;
+    capabilities.supportsMetal41 = capabilities.macosMajor >= 27;
+    capabilities.supportsMultiPlaneTensors = readBoolSelector(device, @"supportsMultiPlaneTensors");
+    capabilities.supportsSimdgroupForwardProgress = readBoolSelector(device, @"supportsSIMDGroupParallelForwardProgress");
+    const SEL persistentSel = NSSelectorFromString(@"setOptimizeForPersistentKernel:");
+    capabilities.supportsPersistentKernelApi =
+        persistentSel && ([MTLComputePipelineDescriptor instancesRespondToSelector:persistentSel] ||
+                          [[MTLComputePipelineDescriptor new] respondsToSelector:persistentSel]);
 }
 
 // Every uint64_t size, offset and length passes to Metal as it is.
@@ -316,10 +347,121 @@ NSString *checkedNSString(std::string_view value, std::string_view field) {
     return result;
 }
 
+// Persistent disk-backed MTLBinaryArchive keyed by library bytes, OS build,
+// device name, and language version. Mutations and atomic serialization are
+// mutex-guarded so concurrent pipeline creation threads stay race-free, and
+// any open or save failure degrades silently without breaking startup.
+class PipelineBinaryArchive final {
+public:
+    PipelineBinaryArchive(id<MTLDevice> device, NSData *libraryBytes, std::string_view languageTag) {
+        try {
+            char dir[PATH_MAX];
+            const size_t size = confstr(_CS_DARWIN_USER_CACHE_DIR, dir, sizeof dir);
+            if (!size || size > sizeof dir) return;
+            uint64_t hash = 14695981039346656037ULL;
+            const auto mixBytes = [&](const void *data, size_t len) noexcept {
+                const auto *bytes = static_cast<const uint8_t *>(data);
+                for (size_t i = 0; i < len; ++i) hash = (hash ^ bytes[i]) * 1099511628211ULL;
+                hash = (hash ^ uint8_t{0}) * 1099511628211ULL;
+            };
+            const auto mixStr = [&](std::string_view part) noexcept { mixBytes(part.data(), part.size()); };
+            mixBytes(libraryBytes.bytes, libraryBytes.length);
+            mixStr(stringFromNSString(NSProcessInfo.processInfo.operatingSystemVersionString));
+            mixStr(stringFromNSString(device.name));
+            const uint64_t regId = device.registryID;
+            mixBytes(&regId, sizeof(regId));
+            if (device.architecture) mixStr(stringFromNSString(device.architecture.name));
+            mixStr(languageTag);
+            std::ostringstream hex;
+            hex << "v1-" << std::hex << std::setfill('0') << std::setw(16) << hash << ".metallib";
+            path_ = std::filesystem::path(dir) / "com.splash.pipeline-cache" / hex.str();
+            MTLBinaryArchiveDescriptor *desc = [MTLBinaryArchiveDescriptor new];
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(path_, ec)) {
+                if (NSString *nsPath = [NSString stringWithUTF8String:path_.c_str()]) {
+                    desc.url = [NSURL fileURLWithPath:nsPath];
+                    NSError *openError = nil;
+                    if ((archive_ = [device newBinaryArchiveWithDescriptor:desc error:&openError])) {
+                        hasEntries_.store(true, std::memory_order_release);
+                        return;
+                    }
+                }
+            }
+            desc.url = nil;
+            NSError *createError = nil;
+            archive_ = [device newBinaryArchiveWithDescriptor:desc error:&createError];
+        } catch (...) {
+            archive_ = nil;
+        }
+    }
+    ~PipelineBinaryArchive() { flush(); }
+    PipelineBinaryArchive(const PipelineBinaryArchive &) = delete;
+    PipelineBinaryArchive &operator=(const PipelineBinaryArchive &) = delete;
+
+    id<MTLComputePipelineState> lookup(id<MTLDevice> device, id<MTLFunction> function) {
+        if (!hasEntries_.load(std::memory_order_acquire)) return nil;
+        std::lock_guard lock(mutex_);
+        if (!archive_) return nil;
+        MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
+        desc.computeFunction = function;
+        desc.binaryArchives = @[archive_];
+        NSError *missError = nil;
+        return [device newComputePipelineStateWithDescriptor:desc
+                                                     options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                  reflection:nil
+                                                       error:&missError];
+    }
+
+    void record(id<MTLFunction> function) {
+        std::lock_guard lock(mutex_);
+        if (!archive_) return;
+        MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
+        desc.computeFunction = function;
+        NSError *addError = nil;
+        if ([archive_ addComputePipelineFunctionsWithDescriptor:desc error:&addError]) {
+            dirty_ = true;
+            hasEntries_.store(true, std::memory_order_release);
+        }
+    }
+
+    void flush() noexcept {
+        try {
+            @autoreleasepool {
+                std::lock_guard lock(mutex_);
+                if (!archive_ || !dirty_ || path_.empty()) return;
+                std::error_code ec;
+                std::filesystem::create_directories(path_.parent_path(), ec);
+                if (ec) return;
+                uint64_t tid = 0;
+                pthread_threadid_np(nullptr, &tid);
+                std::filesystem::path tmp = path_;
+                tmp += ".tmp." + std::to_string(getpid()) + "." + std::to_string(tid);
+                NSString *nsTmp = [NSString stringWithUTF8String:tmp.c_str()];
+                NSError *saveError = nil;
+                if (nsTmp && [archive_ serializeToURL:[NSURL fileURLWithPath:nsTmp] error:&saveError] &&
+                    std::rename(tmp.c_str(), path_.c_str()) == 0) {
+                    dirty_ = false;
+                } else {
+                    ::unlink(tmp.c_str());
+                }
+            }
+        } catch (...) {
+        }
+    }
+
+private:
+    std::mutex mutex_;
+    __strong id<MTLBinaryArchive> archive_ = nil;
+    std::filesystem::path path_;
+    std::atomic<bool> hasEntries_{false};
+    bool dirty_ = false;
+};
+
 struct LoadedLibrary {
     __strong id<MTLLibrary> single = nil;
     std::vector<__strong id<MTLLibrary>> bundleLibs;
     std::unordered_map<std::string, __strong id<MTLLibrary>> byFunction;
+    std::shared_ptr<PipelineBinaryArchive> archive;
 
     [[nodiscard]] id<MTLLibrary> libraryFor(std::string_view name) const {
         if (single) return single;
@@ -335,7 +477,8 @@ struct LoadedLibrary {
     }
 };
 
-LoadedLibrary loadLibrary(id<MTLDevice> device, const std::string &metallibPath) {
+LoadedLibrary loadLibrary(id<MTLDevice> device, const std::string &metallibPath,
+                          bool supportsMetal41) {
     NSString *path = checkedNSString(metallibPath, "metallib path");
     NSError *error = nil;
     NSData *fileData = [NSData dataWithContentsOfFile:path
@@ -378,11 +521,21 @@ LoadedLibrary loadLibrary(id<MTLDevice> device, const std::string &metallibPath)
         auto *libsData = out.bundleLibs.data();
         auto *errsData = errors.data();
         const auto *entriesData = entries.data();
+        // Keep MSL 4.0 as default; only opt-in entries marked // SPLASH_MSL_4_1
+        // attempt 4.1 on macOS 27+ and fall back to 4.0 on any compile error.
+        constexpr std::string_view kOptInMsl41 = "// SPLASH_MSL_4_1";
+        constexpr auto kMetalLanguageVersion4_1 =
+            static_cast<MTLLanguageVersion>((4u << 16) | 1u);
+        std::atomic<bool> usedMetal41{false};
+        std::atomic<bool> *usedMetal41Ptr = &usedMetal41;
         dispatch_apply(entries.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
                        ^(size_t idx) {
                            @autoreleasepool {
                                MTLCompileOptions *opts = [MTLCompileOptions new];
-                               opts.languageVersion = MTLLanguageVersion4_0;
+                               const bool try41 =
+                                   supportsMetal41 &&
+                                   entriesData[idx].source.find(kOptInMsl41) != std::string::npos;
+                               opts.languageVersion = try41 ? kMetalLanguageVersion4_1 : MTLLanguageVersion4_0;
                                NSString *src = [[NSString alloc] initWithBytes:entriesData[idx].source.data()
                                                                         length:entriesData[idx].source.size()
                                                                       encoding:NSUTF8StringEncoding];
@@ -392,11 +545,18 @@ LoadedLibrary loadLibrary(id<MTLDevice> device, const std::string &metallibPath)
                                }
                                NSError *compileErr = nil;
                                id<MTLLibrary> lib = [device newLibraryWithSource:src options:opts error:&compileErr];
+                               if (!lib && try41) {
+                                   opts.languageVersion = MTLLanguageVersion4_0;
+                                   compileErr = nil;
+                                   lib = [device newLibraryWithSource:src options:opts error:&compileErr];
+                               }
                                if (!lib) {
                                    errsData[idx] = "unable to compile Metal source " + entriesData[idx].name + ": " +
                                                    errorDescription(compileErr);
                                } else {
                                    libsData[idx] = lib;
+                                   if (try41 && opts.languageVersion == kMetalLanguageVersion4_1)
+                                       usedMetal41Ptr->store(true, std::memory_order_relaxed);
                                }
                            }
                        });
@@ -405,6 +565,8 @@ LoadedLibrary loadLibrary(id<MTLDevice> device, const std::string &metallibPath)
             for (NSString *fn in out.bundleLibs[i].functionNames)
                 out.byFunction[fn.UTF8String] = out.bundleLibs[i];
         }
+        out.archive = std::make_shared<PipelineBinaryArchive>(
+            device, fileData, usedMetal41.load(std::memory_order_relaxed) ? "msl-4.1" : "msl-4.0");
         return out;
     }
     // The library keeps the bytes read here, whatever later replaces the
@@ -420,14 +582,15 @@ LoadedLibrary loadLibrary(id<MTLDevice> device, const std::string &metallibPath)
     }
     LoadedLibrary out;
     out.single = library;
+    out.archive = std::make_shared<PipelineBinaryArchive>(device, fileData, "metallib");
     return out;
 }
 
 // The pipeline of function `name` of `source` at these function constants,
 // and with `stagedExpertTiles` (an instrumented backend's,
 // BackendInstrumentation::stageExpertTiles) kMoeStagedOnly true where the
-// function declares it. It touches no backend state, and Metal's device and
-// library are thread-safe, so any thread may create one.
+// function declares it. It touches no backend state, and Metal's device,
+// library, and archive wrapper are thread-safe, so any thread may create one.
 id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, const LoadedLibrary &loaded,
                                            std::string_view name, std::span<const uint32_t> constants,
                                            [[maybe_unused]] bool stagedExpertTiles) {
@@ -457,13 +620,23 @@ id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, const LoadedLib
             "missing Metal function: " + std::string(name) +
             (error ? ": " + errorDescription(error) : ""));
     }
+    if (loaded.archive) {
+        if (id<MTLComputePipelineState> cached = loaded.archive->lookup(device, function))
+            return cached;
+    }
+    MTLComputePipelineDescriptor *descriptor = [MTLComputePipelineDescriptor new];
+    descriptor.computeFunction = function;
     id<MTLComputePipelineState> result =
-        [device newComputePipelineStateWithFunction:function error:&error];
+        [device newComputePipelineStateWithDescriptor:descriptor
+                                              options:MTLPipelineOptionNone
+                                           reflection:nil
+                                                error:&error];
     if (!result) {
         throw MetalBackendError(
             "unable to create Metal pipeline " + std::string(name) +
             ": " + errorDescription(error));
     }
+    if (loaded.archive) loaded.archive->record(function);
     return result;
 }
 
@@ -2216,7 +2389,9 @@ struct MetalBackend::Impl {
     // the backend's, created once and reused by every check, with a release
     // buffer whose counter starts at zero.
     HostStepSpin newHostStepSpin() {
-        if (!hostStepWait) hostStepWait = newPipeline(loadLibrary(device, hostStepLibraryPath), "host_step_wait");
+        if (!hostStepWait)
+            hostStepWait = newPipeline(loadLibrary(device, hostStepLibraryPath, capabilities.supportsMetal41),
+                                       "host_step_wait");
         HostStepSpin spin;
         spin.pipeline = hostStepWait;
         spin.releases = newBuffer(kHostStepSeenOffset + 2 * sizeof(uint32_t), BufferStorage::Shared,
@@ -2380,16 +2555,27 @@ struct MetalBackend::Impl {
                     EncoderResidency encoderResidency(
                         encoderStamps, tables, tableReachCache_, reachGeneration,
                         accounting->detachCount.load(std::memory_order_acquire));
+                    const bool anyConcurrent = std::ranges::any_of(
+                        dispatches, [](const PreparedDispatch &d) {
+                            return d.source->concurrentWithPrevious;
+                        });
+                    bool encodedInThisEncoder = false;
                     for (size_t index = 0; index < dispatches.size(); ++index) {
                         encodeSteps(index);
                         const PreparedDispatch &item = dispatches[index];
                         const ComputeDispatch &dispatch = *item.source;
                         if (!encoder) {
-                            encoder = [command computeCommandEncoder];
+                            encoder = anyConcurrent
+                                ? [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                                : [command computeCommandEncoder];
                             if (!encoder) {
                                 failEncoding("unable to create Metal compute encoder");
                             }
                             encoderResidency.begin(encoder);
+                            encodedInThisEncoder = false;
+                        }
+                        if (anyConcurrent && encodedInThisEncoder && !dispatch.concurrentWithPrevious) {
+                            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
                         }
                         [encoder setComputePipelineState:item.pipeline];
                         for (const BufferBinding &binding : dispatch.buffers) {
@@ -2433,6 +2619,7 @@ struct MetalBackend::Impl {
                             [encoder dispatchThreadgroups:item.groups
                                      threadsPerThreadgroup:item.threads];
                         }
+                        encodedInThisEncoder = true;
                     }
                     encodeSteps(dispatches.size());
                     if (encoder) [encoder endEncoding];
@@ -2764,7 +2951,7 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
                     DISPATCH_QUEUE_SERIAL,
                     DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM))];
 
-        impl_->library = loadLibrary(impl_->device, metallibPath);
+        impl_->library = loadLibrary(impl_->device, metallibPath, impl_->capabilities.supportsMetal41);
         impl_->hostStepLibraryPath =
             std::filesystem::path(metallibPath).replace_filename(kHostStepLibrary).string();
         // Ending residency dispatches a kernel built here, so no pipeline or
@@ -3117,6 +3304,7 @@ PipelineHandle MetalBackend::resolvePipeline(
 
 void MetalBackend::beginServing() noexcept {
     impl_->serving.store(true, std::memory_order_relaxed);
+    if (impl_->library.archive) impl_->library.archive->flush();
 }
 
 uint64_t MetalBackend::pipelinesCreatedWhileServing() const noexcept {

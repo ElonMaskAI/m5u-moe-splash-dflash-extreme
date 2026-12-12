@@ -52,6 +52,9 @@ constexpr std::array kCompiledGdn{
     CompiledGdn{{16, 48, 128, 10240, 16512}, "_p16512", ""},
     CompiledGdn{{16, 64, 128, 12288, 20736}, "_vh64", "_vh64"},
 };
+static_assert(std::all_of(kCompiledGdn.begin(), kCompiledGdn.end(),
+                          [](const CompiledGdn &compiled) { return compiled.shape.valueHeads % 4 == 0; }),
+              "four tasks per threadgroup tile every token's value heads");
 
 [[nodiscard]] const CompiledGdn &compiledGdn(const GdnShape &shape) {
   if (!shape.valid())
@@ -226,7 +229,7 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
     begin = end;
   }
   graph.add(gate, {buffers.recurrentRows, buffers.packed, buffers.mixerNorm.buffer, buffers.hidden},
-            GDNGatePrefillParams{headFlags(shape, order)}, {uint64_t{tokens} * shape.valueHeads, 1, 1},
+            GDNGatePrefillParams{headFlags(shape, order)}, {(uint64_t{tokens} * shape.valueHeads) / 4, 1, 1},
             {128, 1, 1});
 }
 
@@ -284,7 +287,6 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
         throw std::invalid_argument("invalid GDN decode tape");
     requireBytes(buffers.tape, std::max(params.pending_tape[lane], params.step_tape[lane]) + tapeBytes, "GDN tape");
   }
-  metal::BufferList bindings{buffers.packed, buffers.convolutionWeights};
   const bool prepare = input != LinearInput::Plain;
   if (prepare)
     requireTableScratch(buffers.linearScratch, input, shape.valueHeads * shape.headDimension, rows);
@@ -292,6 +294,24 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
       buffers.nextStates.size() != SPLASH_MAXIMUM_BATCH_WIDTH)
     throw std::invalid_argument("lane bindings must cover every lane");
   requireStates(shape, state, layer, lanes, buffers.currentStates, buffers.nextStates);
+  bool statesDisjoint = true;
+  for (uint32_t lane = 0; statesDisjoint && lane < lanes; ++lane)
+    statesDisjoint = !buffers.currentStates[lane].overlaps(buffers.nextStates[lane]);
+  if (shape.valueHeads * lanes < 80 && most <= SPLASH_GDN_NARROW_ROWS && !prepare && statesDisjoint &&
+      !graph.inConcurrentRegion()) {
+    const std::string gate = normKernel(std::string("verify_gdn_gate_split") + std::string(kernel.suffix),
+                                        buffers.mixerNorm, shape.headDimension);
+    graph.add(stateKernel(std::string("verify_gdn_scan_split") + std::string(kernel.suffix), state.format),
+              {buffers.packed, buffers.convolutionWeights, buffers.tape, buffers.decayWeights, buffers.timeBias,
+               buffers.hidden, buffers.tree, buffers.laneRows},
+              params, {shape.valueHeads, lanes, 4});
+    graph.addresses(laneAddressTable(buffers.currentStates, buffers.nextStates), /*writes=*/true);
+    const std::array<uint32_t, 2> gateParams{headFlags(shape, order), lanes};
+    graph.add(gate, {buffers.packed, buffers.mixerNorm.buffer, buffers.hidden, buffers.laneRows}, gateParams,
+              {(uint64_t{rows} * shape.valueHeads) / 4, 1, 1}, {128, 1, 1});
+    return {};
+  }
+  metal::BufferList bindings{buffers.packed, buffers.convolutionWeights};
   bindings.insert(bindings.end(), {buffers.tape, buffers.decayWeights, buffers.timeBias, buffers.mixerNorm.buffer,
                                    buffers.hidden, buffers.tree, buffers.laneRows});
   if (prepare)

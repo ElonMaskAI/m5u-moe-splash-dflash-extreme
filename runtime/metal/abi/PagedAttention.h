@@ -87,7 +87,7 @@ static_assert(SPLASH_TARGET_KV_BLOCK_TOKENS / SPLASH_ATTENTION_BLOCK_TOKENS ==
 // rest; its tile t's entries go to list `list` + t, `stride` entries each,
 // and a tile of its bound past its rows lists nothing. A threadgroup of
 // SPLASH_ATTENTION_BLOCK_LIST_THREADS threads lists one tile.
-#define SPLASH_ATTENTION_BLOCK_LIST_THREADS 256u
+#define SPLASH_ATTENTION_BLOCK_LIST_THREADS 1024u
 struct SplashAttentionBlockListSequence {
   uint32_t sequence;
   uint32_t row_bound;

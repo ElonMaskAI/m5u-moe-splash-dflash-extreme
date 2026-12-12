@@ -455,18 +455,17 @@ public:
   [[nodiscard]] static LinearPlan plan(LinearWorkload workload, LinearConfig config,
                                        FloatOutput destination);
   // Whether a plain `plan` of `projection` takes the HyperLow epilogue: into
-  // bf16 on the column or matrix tile, whose kernels decode every quantized
-  // format at run time, of quantized segments alone. The policy plans a
-  // HyperLow workload as it plans the plain one, so its sums are the plain
-  // plan's bit for bit.
+  // bf16 on the column, matrix or int8 prefill tile, of quantized segments
+  // alone. The policy plans a HyperLow workload as it plans the plain one, so
+  // its sums are the plain plan's bit for bit.
   [[nodiscard]] static bool takesHyperLow(const LinearPlan &plan, const Projection &projection) noexcept;
   // Append the unsplit matrix up projection and its four-stream plain mix as one dispatch when eligible.
   [[nodiscard]] bool tryAddHyperMix(metal::CommandGraph &graph, const Projection &up, const LinearPlan &plan,
                                     const metal::MetalBuffer &low, const metal::MetalBuffer &normalized,
                                     const metal::MetalBuffer &mixed, HyperShape shape, LinearInput next) const;
   // Whether a plain `plan` of `projection` takes the HyperMix epilogue: unsplit
-  // from plain rows into bf16 on the column, matrix or prefill tile of a single
-  // quantized segment of whole rows whose columns are
+  // from plain rows into bf16 on the column, matrix, prefill or int8 prefill
+  // tile of a single quantized segment of whole rows whose columns are
   // HYPER_CONNECTION_MAXIMUM_STREAMS streams of whole 64-column tiles. The
   // policy plans a HyperMix workload as it plans the plain one, so its gate
   // sums and stream average match the two dispatches bit for bit.

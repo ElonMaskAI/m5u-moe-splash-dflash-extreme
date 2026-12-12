@@ -95,9 +95,28 @@ inline uint2 prefill_int8_walk(uint at, uint2 grid) {
                              {p.input_size, p.rows, p.storage_rows, p.out_stride, p.out_offset, p.plane_input_size},    \
                              prefill_int8_walk(at, uint2(p.column_tiles, rows)), lane, simd_group);                    \
   }
+#define GGUF_PREFILL_INT8_HYPER_MIX(F, f)                                                                              \
+  kernel void gguf_prefill_int8_##f##_u(                                                                               \
+      device const char *codes [[buffer(0)]], device const float2 *scales [[buffer(1)]],                               \
+      device const uchar *w0 [[buffer(2)]], device const uchar *w1 [[buffer(3)]],                                      \
+      device const uchar *meta [[buffer(4)]], device bfloat *output [[buffer(5)]],                                     \
+      device const bfloat *aux [[buffer(6)]], constant GgufPrefillInt8Params &p [[buffer(7)]],                         \
+      uint2 tid [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],                           \
+      ushort simd_group [[simdgroup_index_in_threadgroup]]) {                                                          \
+    const uint rows = (p.rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS,                                  \
+               at = tid.y * GGUF_PREFILL_INT8_WALK + tid.x;                                                            \
+    if (at >= p.column_tiles * rows) return;                                                                           \
+    threadgroup bfloat gates[HYPER_CONNECTION_MAXIMUM_STREAMS][kInt8RowFrags * kInt8FragM][kInt8FragN];               \
+    prefill_int8_hyper_mix_tile<F>(codes, scales, w0, w1, meta, output, aux,                                           \
+                                   {p.input_size, p.rows, p.storage_rows, p.out_stride, p.out_offset,                  \
+                                    p.plane_input_size},                                                               \
+                                   prefill_int8_walk(at, uint2(p.column_tiles, rows)), lane, simd_group, gates);       \
+  }
 #define GGUF_PREFILL_INT8_FORMAT(F, f)                                                                                 \
   GGUF_PREFILL_INT8_KERNEL(F, f, a, EpNone) GGUF_PREFILL_INT8_KERNEL(F, f, r, EpResidual)                              \
-  GGUF_PREFILL_INT8_KERNEL(F, f, g, EpUpWithGate)
+  GGUF_PREFILL_INT8_KERNEL(F, f, g, EpUpWithGate) GGUF_PREFILL_INT8_KERNEL(F, f, l, EpHyperLow)                        \
+  GGUF_PREFILL_INT8_HYPER_MIX(F, f)
 QUANT_PREFILL_INT8_FORMATS(GGUF_PREFILL_INT8_FORMAT)
 #undef GGUF_PREFILL_INT8_FORMAT
+#undef GGUF_PREFILL_INT8_HYPER_MIX
 #undef GGUF_PREFILL_INT8_KERNEL

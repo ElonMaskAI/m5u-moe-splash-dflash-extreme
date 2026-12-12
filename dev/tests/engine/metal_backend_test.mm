@@ -3848,6 +3848,195 @@ void residencyCacheInvalidatesOnReleaseRestoreAndReach(const std::string &metall
     std::cout << "PASS residency cache invalidates on releaseMemory, restoreMemory, and setTableReach\n";
 }
 
+// Explicit concurrent regions (beginConcurrent/endConcurrent) run independent
+// branch dispatches concurrently inside MTLDispatchTypeConcurrent encoders with
+// explicit buffer barriers before serial joins, matching serial execution bit
+// for bit and rejecting malformed nesting or event steps inside a region.
+void concurrentRegionMatchesSerialBitExact(const std::string &metallibPath) {
+    MetalBackend backend(metallibPath);
+    constexpr uint32_t kBranches = 3, kLayers = 16, kWords = 4096;
+    constexpr uint64_t kBytes = uint64_t{kWords} * sizeof(uint32_t);
+    constexpr std::array<uint32_t, 2> kSeeds{0x13579BDFu, 0x2468ACE0u};
+    struct TableParams {
+        uint32_t words;
+        uint32_t seed;
+    };
+
+    // Guard rails on CommandGraph::beginConcurrent / endConcurrent.
+    {
+        CommandGraph guard;
+        MetalBuffer scratch = sharedBuffer(backend, sizeof(uint32_t));
+        SharedEvent event = backend.newSharedEvent();
+        rejects([&] { guard.endConcurrent(); }, "not inside a concurrent region",
+                "endConcurrent() outside a concurrent region did not throw");
+        guard.beginConcurrent();
+        rejects([&] { guard.beginConcurrent(); }, "already inside a concurrent region",
+                "nested beginConcurrent() did not throw");
+        rejects([&] { guard.signal(event, 1); }, "event step inside a concurrent region",
+                "signal() inside a concurrent region did not throw");
+        rejects([&] { guard.wait(event, 1); }, "event step inside a concurrent region",
+                "wait() inside a concurrent region did not throw");
+        rejects([&] { guard.host([] {}); }, "event step inside a concurrent region",
+                "host() inside a concurrent region did not throw");
+        guard.add("test_copy_u32", {scratch, scratch}, uint32_t{1}, {1, 1, 1}, {1, 1, 1});
+        guard.add("test_copy_u32", {scratch, scratch}, uint32_t{1}, {1, 1, 1}, {1, 1, 1});
+        guard.endConcurrent();
+        guard.add("test_copy_u32", {scratch, scratch}, uint32_t{1}, {1, 1, 1}, {1, 1, 1});
+        require(!guard.dispatches()[0].concurrentWithPrevious &&
+                    guard.dispatches()[1].concurrentWithPrevious &&
+                    !guard.dispatches()[2].concurrentWithPrevious,
+                "CommandGraph concurrentWithPrevious flags did not match region boundaries");
+        guard.hostBeside([] {}, HostStepGpu::Idle, {});
+        guard.beginConcurrent();
+        rejects([&] { guard.joinHost(); }, "joinHost inside a concurrent region",
+                "joinHost() inside a concurrent region did not throw");
+        guard.reset();
+        guard.beginConcurrent();
+        guard.endConcurrent();
+    }
+
+    std::array<std::array<MetalBuffer, kBranches>, 2> sources;
+    for (uint32_t phase = 0; phase < 2; ++phase) {
+        for (uint32_t b = 0; b < kBranches; ++b) {
+            sources[phase][b] = sharedBuffer(backend, kBytes);
+            auto *words = static_cast<uint32_t *>(sources[phase][b].contents());
+            for (uint32_t x = 0; x < kWords; ++x)
+                words[x] = kSeeds[phase] ^ (b * 131071u + x);
+        }
+    }
+
+    const PipelineHandle copyHandle = backend.resolvePipeline("test_copy_u32");
+    const PipelineHandle checkHandle = backend.resolvePipeline("address_table_check_u32");
+    const auto runMode = [&](bool concurrent) {
+        auto outputs = std::make_shared<std::vector<MetalBuffer>>();
+        outputs->reserve(kBranches);
+        for (uint32_t b = 0; b < kBranches; ++b) {
+            outputs->push_back(sharedBuffer(backend, kBytes));
+            std::memset(outputs->back().contents(), 0, kBytes);
+        }
+        MetalBuffer mismatches = sharedBuffer(backend, sizeof(uint32_t));
+        *static_cast<uint32_t *>(mismatches.contents()) = 0;
+
+        uint32_t hostMidpointObserved = 0;
+        CommandGraph graph(kLayers * (kBranches + 1));
+        for (uint32_t layer = 0; layer < kLayers; ++layer) {
+            if (layer == kLayers / 2) {
+                graph.host([&] {
+                    hostMidpointObserved = *static_cast<const uint32_t *>(mismatches.contents()) + 1u;
+                });
+            }
+            const uint32_t phase = layer & 1u;
+            if (concurrent) graph.beginConcurrent();
+            for (uint32_t b = 0; b < kBranches; ++b) {
+                graph.add(copyHandle, {sources[phase][b], (*outputs)[b]}, kWords,
+                          {kWords / 256, 1, 1}, {256, 1, 1});
+            }
+            if (concurrent) graph.endConcurrent();
+            graph.add(checkHandle, {mismatches}, TableParams{kWords, kSeeds[phase]},
+                      {kWords / 256, kBranches, 1}, {256, 1, 1});
+            graph.addresses(outputs);
+        }
+        (void)backend.submitCommandAsync(graph.command()).wait();
+        require(*static_cast<const uint32_t *>(mismatches.contents()) == 0,
+                std::string(concurrent ? "concurrent" : "serial") +
+                    " region join saw stale or mismatched branch data");
+        require(hostMidpointObserved == 1u, "host step between concurrent regions did not observe zero mismatches");
+        std::vector<uint32_t> snapshot;
+        snapshot.reserve(kBranches * kWords);
+        for (uint32_t b = 0; b < kBranches; ++b) {
+            const auto *words = static_cast<const uint32_t *>((*outputs)[b].contents());
+            snapshot.insert(snapshot.end(), words, words + kWords);
+        }
+        return snapshot;
+    };
+
+    const std::vector<uint32_t> serialOut = runMode(false);
+    const std::vector<uint32_t> concurrentOut = runMode(true);
+    require(serialOut == concurrentOut, "concurrent region output differed from serial output");
+    require(backend.healthy(), "concurrent region execution marked backend unhealthy");
+    std::cout << "PASS concurrent region matches serial bit-exact\n";
+}
+
+// Measures 100 layers of 3 parallel branches + 1 join via beginConcurrent /
+// endConcurrent against serial encoding, verifying bit-exact output and
+// reporting exact GPU execution times for both paths.
+void concurrentRegionMeasuresOverlapSpeedup(const std::string &metallibPath) {
+    MetalBackend backend(metallibPath);
+    constexpr uint32_t kBranches = 3, kLayers = 100, kWords = 4096;
+    constexpr uint64_t kBytes = uint64_t{kWords} * sizeof(uint32_t);
+    constexpr uint32_t kWarmup = 3, kSamples = 11;
+    constexpr std::array<uint32_t, 2> kSeeds{0xCAFEBABEu, 0xDEADBEEFu};
+    struct TableParams {
+        uint32_t words;
+        uint32_t seed;
+    };
+
+    std::array<std::array<MetalBuffer, kBranches>, 2> sources;
+    for (uint32_t phase = 0; phase < 2; ++phase) {
+        for (uint32_t b = 0; b < kBranches; ++b) {
+            sources[phase][b] = sharedBuffer(backend, kBytes);
+            auto *words = static_cast<uint32_t *>(sources[phase][b].contents());
+            for (uint32_t x = 0; x < kWords; ++x)
+                words[x] = kSeeds[phase] ^ (b * 131071u + x);
+        }
+    }
+    auto outputs = std::make_shared<std::vector<MetalBuffer>>();
+    outputs->reserve(kBranches);
+    for (uint32_t b = 0; b < kBranches; ++b)
+        outputs->push_back(sharedBuffer(backend, kBytes));
+    MetalBuffer mismatches = sharedBuffer(backend, sizeof(uint32_t));
+
+    const PipelineHandle copyHandle = backend.resolvePipeline("test_copy_u32");
+    const PipelineHandle checkHandle = backend.resolvePipeline("address_table_check_u32");
+    const auto buildGraph = [&](bool concurrent) {
+        CommandGraph graph(kLayers * (kBranches + 1));
+        for (uint32_t layer = 0; layer < kLayers; ++layer) {
+            const uint32_t phase = layer & 1u;
+            if (concurrent) graph.beginConcurrent();
+            for (uint32_t b = 0; b < kBranches; ++b) {
+                graph.add(copyHandle, {sources[phase][b], (*outputs)[b]}, kWords,
+                          {kWords / 256, 1, 1}, {256, 1, 1});
+            }
+            if (concurrent) graph.endConcurrent();
+            graph.add(checkHandle, {mismatches}, TableParams{kWords, kSeeds[phase]},
+                      {kWords / 256, kBranches, 1}, {256, 1, 1});
+            graph.addresses(outputs);
+        }
+        return graph;
+    };
+
+    const CommandGraph serialGraph = buildGraph(false);
+    const CommandGraph concurrentGraph = buildGraph(true);
+    const auto measure = [&](const CommandGraph &graph, std::vector<uint32_t> &outSnapshot) {
+        std::vector<double> gpuUs;
+        gpuUs.reserve(kSamples);
+        for (uint32_t i = 0; i < kWarmup + kSamples; ++i) {
+            *static_cast<uint32_t *>(mismatches.contents()) = 0;
+            const CommandTiming timing = backend.submitCommandAsync(graph.command()).wait();
+            require(*static_cast<const uint32_t *>(mismatches.contents()) == 0,
+                    "overlap benchmark join detected a barrier mismatch");
+            require(timing.gpuSeconds > 0.0, "overlap benchmark reported non-positive GPU time");
+            if (i >= kWarmup) gpuUs.push_back(timing.gpuSeconds * 1e6);
+        }
+        outSnapshot.clear();
+        outSnapshot.reserve(kBranches * kWords);
+        for (uint32_t b = 0; b < kBranches; ++b) {
+            const auto *words = static_cast<const uint32_t *>((*outputs)[b].contents());
+            outSnapshot.insert(outSnapshot.end(), words, words + kWords);
+        }
+        std::ranges::sort(gpuUs);
+        return gpuUs[gpuUs.size() / 2];
+    };
+
+    std::vector<uint32_t> serialOut, concurrentOut;
+    const double serialUs = measure(serialGraph, serialOut);
+    const double concurrentUs = measure(concurrentGraph, concurrentOut);
+    require(serialOut == concurrentOut, "100-layer concurrent region output differed from serial");
+    const double speedup = serialUs / concurrentUs;
+    std::cout << "PASS concurrent region overlap (100 layers x 3+1 dispatches): serial=" << serialUs
+              << " us concurrent=" << concurrentUs << " us speedup=" << speedup << "x\n";
+}
+
 // The test library every test loads: main's first argument.
 std::string metallib;
 
@@ -3912,6 +4101,8 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"pipelineHandleDispatchAndValidation", [] { pipelineHandleDispatchAndValidation(metallib); }},
         {"commandGraphResetReusesStorage", [] { commandGraphResetReusesStorage(metallib); }},
         {"residencyCacheInvalidatesOnReleaseRestoreAndReach", [] { residencyCacheInvalidatesOnReleaseRestoreAndReach(metallib); }},
+        {"concurrentRegionMatchesSerialBitExact", [] { concurrentRegionMatchesSerialBitExact(metallib); }},
+        {"concurrentRegionMeasuresOverlapSpeedup", [] { concurrentRegionMeasuresOverlapSpeedup(metallib); }},
         {"run", [] { run(metallib); }},
     };
     return kTests;

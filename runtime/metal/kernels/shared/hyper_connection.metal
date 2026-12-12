@@ -78,7 +78,7 @@ inline void hyper_norm_loaded_row(device float *streams, device const float *nor
   float sums[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
   for (uint s = 0; s < kStreams; ++s)
     for (uint i = 0; i < kNormValues; ++i) sums[s] += xs[s][i] * xs[s][i];
-  reduce_streams(sums, kStreams, scratch, lane, sg);
+  reduce_streams<false>(sums, kStreams, scratch, lane, sg);
   float scale[kStreams];
   for (uint s = 0; s < kStreams; ++s) scale[s] = rsqrt(sums[s] / kNormHidden + kRmsEpsilon);
   float dots[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -95,7 +95,7 @@ inline void hyper_norm_loaded_row(device float *streams, device const float *nor
     }
   }
   if (!p.inject) return;
-  reduce_streams(dots, kStreams, scratch, lane, sg);
+  reduce_streams<false>(dots, kStreams, scratch + kSimdgroups * kStreams, lane, sg);
   if (tid < kStreams) weights[row * kStreams + tid] = 2.0f * splash_sigmoid(dots[tid] / kStreams);
 }
 
@@ -170,12 +170,11 @@ inline void hyper_norm_quarter_row(device float *streams, device const float *no
   }
   if (!p.inject) return;
   dot = simd_sum(dot);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (lane == 0) scratch[simdgroup] = dot;
+  if (lane == 0) scratch[kStreams * kSimdgroups + simdgroup] = dot;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid != 0) return;
   float total = 0.0f;
-  for (uint g = 0; g < kSimdgroups; ++g) total += scratch[q * kSimdgroups + g];
+  for (uint g = 0; g < kSimdgroups; ++g) total += scratch[kStreams * kSimdgroups + q * kSimdgroups + g];
   weights[row * kStreams + q] = 2.0f * splash_sigmoid(total / kStreams);
 }
 
@@ -192,7 +191,7 @@ inline void hyper_norm_quarter_row(device float *streams, device const float *no
       HYPER_NORM_ARGUMENTS, constant HyperConnectionParams &p [[buffer(6)]],                                      \
       uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                        \
       uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {                      \
-    threadgroup float scratch[kSimdgroups * kStreams];                                                            \
+    threadgroup float scratch[2 * kSimdgroups * kStreams];                                                        \
     hyper_norm_loaded_row<hidden, combines>(streams, norm, inject, normalized, weights, branch, p, row, tid,      \
                                             lane, sg, scratch);                                                   \
   }                                                                                                               \
@@ -200,7 +199,7 @@ inline void hyper_norm_quarter_row(device float *streams, device const float *no
       HYPER_NORM_ARGUMENTS, constant HyperConnectionParams &p [[buffer(6)]],                                      \
       uint row [[threadgroup_position_in_grid]], uint thread_id [[thread_index_in_threadgroup]],                  \
       uint lane [[thread_index_in_simdgroup]], uint simdgroup [[simdgroup_index_in_threadgroup]]) {               \
-    threadgroup float scratch[kStreams * kSimdgroups];                                                            \
+    threadgroup float scratch[2 * kStreams * kSimdgroups];                                                        \
     threadgroup float scales[kStreams];                                                                           \
     hyper_norm_quarter_row<hidden, combines>(streams, norm, inject, normalized, weights, branch, p, row,          \
                                              thread_id, lane, simdgroup, scratch, scales);                        \

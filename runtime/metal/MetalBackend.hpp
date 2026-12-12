@@ -186,6 +186,10 @@ struct ComputeDispatch {
   // Optional pre-resolved pipeline handle from MetalBackend::resolvePipeline;
   // bypasses name/constant hashing on submission.
   PipelineHandle pipeline{};
+  // When true, this dispatch may run concurrently with the immediately
+  // preceding dispatch inside a concurrent Metal compute encoder; when false
+  // inside a concurrent encoder, a buffer memory barrier precedes it.
+  bool concurrentWithPrevious = false;
 };
 
 // A host step's round trip on the host clock (AwakeClock, the time base of

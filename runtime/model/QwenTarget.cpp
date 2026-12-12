@@ -249,14 +249,15 @@ void QwenTarget::addReadRows(const PrefillStep &step, const metal::MetalBuffer &
 // lane's state into its tape (ops::GDN::addDecode); a prompt sequence's scans
 // its rows in order from its states into theirs, capturing those inside.
 void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer, ops::PreparedInput normalized,
-                                 BlockOutput output) const {
+                                 BlockOutput output, bool inputProjected) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
   const ops::Linear &linear = this->linear(step);
   const uint32_t layer = step.gdnLayer++;
-  linear.add(step.graph,
-             {.input = b.normalized, .output = b.gdnPacked, .scratch = b.linearScratch,
-              .prepared = std::move(normalized)},
-             mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+  if (!inputProjected)
+    linear.add(step.graph,
+               {.input = b.normalized, .output = b.gdnPacked, .scratch = b.linearScratch,
+                .prepared = std::move(normalized)},
+               mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
   const ops::LinearPlan outputPlan = linear.plan(
       mixer.outputProjection, step.rows, output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None);
   ops::PreparedInput hidden;
@@ -305,8 +306,19 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
 // pages once stored; a decode step whose lanes hold Index pages attends
 // through its lists, which those reads locate (SpilledKvReads::verify): its
 // rows that read their page tables read only Full pages (SparseKvShape).
+void QwenTarget::addAttentionProjection(PrefillStep &step, const QwenAttentionWeights &mixer, uint32_t layer) const {
+  const QwenTargetPrefillBuffers &b = step.buffers;
+  const auto sequences = step.attentionSequences();
+  ops::PagedAttention::addProjection(
+      step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, b.ropeCos, b.ropeSin, b.fullQueries,
+      step.kvLayers[layer], std::span(step.pageTables[geometry_.kvLayout.blockPage(layer)]).first(sequences.size()),
+      sequences, {b.laneRows, step.rows, step.decode ? step.decode->tree : metal::MetalBuffer{}},
+      geometry_.attentionQueryHeads, geometry_.kvLayout, geometry_.attentionVariant(layer));
+}
+
 void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &mixer, ops::PreparedInput normalized,
-                                 BlockOutput output, std::span<const ops::AttentionBlocks> blocks) const {
+                                 BlockOutput output, std::span<const ops::AttentionBlocks> blocks,
+                                 bool preProjected) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
   const ops::Linear &linear = this->linear(step);
   const uint32_t layer = step.attentionLayer++;
@@ -321,14 +333,13 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   const ops::AttentionRows rows{b.laneRows, step.rows, step.decode ? step.decode->tree : metal::MetalBuffer{}};
   const std::span<const metal::MetalBuffer> pageTables =
       std::span(step.pageTables[geometry_.kvLayout.blockPage(layer)]).first(sequences.size());
-  linear.add(step.graph,
-             {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch,
-              .prepared = std::move(normalized)},
-             mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
-  // The q/k projection stores each row's key and value in its page slot.
-  ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, b.ropeCos, b.ropeSin,
-                                     b.fullQueries, step.kvLayers[layer], pageTables, sequences, rows,
-                                     geometry_.attentionQueryHeads, geometry_.kvLayout, variant);
+  if (!preProjected) {
+    linear.add(step.graph,
+               {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch,
+                .prepared = std::move(normalized)},
+               mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+    addAttentionProjection(step, mixer, layer);
+  }
   std::array<ops::AttentionHistory, ExecutionLimits::maximumBatchWidth> histories{};
   if (step.decode) {
     std::array<ops::AttentionBlocks, ExecutionLimits::maximumBatchWidth> attended{};
