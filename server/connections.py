@@ -2,10 +2,13 @@
 threads that serve them, the requests and request body bytes it admits, and
 the closing of the connections it answers."""
 
+import array
+import fcntl
 import queue
 import re
 import select
 import socket
+import termios
 import threading
 import time
 import weakref
@@ -99,6 +102,24 @@ def _ready(connection):
     if version is None or (int(version[1]), int(version[2])) >= (2, 0):
         return True
     return b"\n\n" in sent or b"\n\r\n" in sent
+
+
+def _keepalive_has_unread(connection):
+    """Whether an idle keep-alive `connection` already has unread request bytes
+    waiting in its kernel receive buffer, checked non-blockingly even when
+    `connection` carries a keep-alive timeout. Fails open on socket errors so
+    dead/reset sockets remain evictable."""
+    if isinstance(connection, socket.socket):
+        fd = connection.fileno()
+        if fd < 0:
+            return False
+        available = array.array("i", [0])
+        try:
+            fcntl.ioctl(fd, termios.FIONREAD, available)
+        except OSError:
+            return False
+        return available[0] > 0
+    return _ready(connection)
 
 
 def _drain(connection):
@@ -408,13 +429,16 @@ class ConnectionSlots:
         has arrived."""
         with self.lock:
             if len(self.holders) >= self.capacity:
-                # Preempt the oldest idle keep-alive connection first so idle
-                # keep-alive connections never starve new requests or cause 503.
+                # Preempt the oldest truly idle keep-alive connection first so
+                # idle keep-alive connections never starve new requests or
+                # cause 503, while skipping any that already have unread
+                # request bytes ready in their reader buffer or socket.
                 giving_way = next(
                     (
                         held
                         for held, state in self.holders.items()
                         if state == self.IDLE_KEEPALIVE
+                        and not _keepalive_has_unread(held)
                     ),
                     None,
                 )

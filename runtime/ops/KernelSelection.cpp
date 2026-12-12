@@ -264,6 +264,16 @@ LinearConfig stagedProjection(const KernelCalibration &calibration, StepKind ste
   return config;
 }
 
+// Whether a matrix-tile gate/up pair runs in one pass (gguf_matrix_gate_up_m16).
+// On Apple10 Ultra (64+ cores), decode runs two passes instead of the one-pass
+// kernel, eliminating the B1 gguf_matrix_gate_up_m16 regression while leaving
+// non-Ultra GPUs, prefill core laws, and staged onePassFromCores untouched.
+bool matrixOneGateUpPass(const KernelCalibration &calibration, StepKind step, LinearWorkload w,
+                         const UnitFormats &unit) noexcept {
+  return w.epilogue == LinearEpilogue::GateUp && unit.oneFormat && w.rows <= kMaximumMatrixPairRows &&
+         !(step == StepKind::Decode && calibration.cores >= kApple10UltraGpuCores);
+}
+
 // A dense GGUF projection's configuration in bf16 activations. A plan of
 // more rows than `step`'s decode tiles hold (decodeTileRows) runs the
 // prefill tile unsplit. On the decode tiles, a plan runs the column tile at up
@@ -299,7 +309,7 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
     return {.tile = LinearTile::GgufMatrix,
             .splits = matrixSplits(*p.matrixSplits, n, k, step == StepKind::Decode ? w.rows : 0u, unit.weightBits16,
                                    calibration.memoryBytesPerSecond),
-            .oneGateUpPass = gateUp && unit.oneFormat && w.rows <= kMaximumMatrixPairRows};
+            .oneGateUpPass = matrixOneGateUpPass(calibration, step, w, unit)};
   return stagedProjection(calibration, step, w, unit, pairTensors);
 }
 
@@ -436,7 +446,7 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
   if (configurations.front().tile == LinearTile::GgufMatrix) {
     configurations.front().splits =
         matrixSplits(*p.matrixSplits, n, k, 0u, kLeastWeightBits16, calibration.memoryBytesPerSecond);
-    if (w.epilogue == LinearEpilogue::GateUp && unit.oneFormat && w.rows <= kMaximumMatrixPairRows) {
+    if (matrixOneGateUpPass(calibration, step, w, unit)) {
       LinearConfig onePass = configurations.front();
       onePass.oneGateUpPass = true;
       configurations.push_back(onePass);
@@ -590,15 +600,22 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
       }
     }
     const double tiles = distinct + shape.sharedSlices * double((rows + 7) / 8);
-    const auto partitions = [&](uint32_t columns) -> uint8_t {
+    // On Apple10 Ultra single-lane B1 (lanes <= 1, rows <= 8), restore
+    // m8k2_gate_up within the wave cap while keeping downPartitions on
+    // fromWaves = 2 and leaving multi-lane or wider steps unchanged.
+    const bool ultraSingleLaneGateUp =
+        calibration.cores >= kApple10UltraGpuCores && lanes == 1 && rows <= uint32_t(MoeExpertTile::M8);
+    const auto partitions = [&](uint32_t columns, bool splitUnderCap = false) -> uint8_t {
       const double perCore = columns * tiles / calibration.cores;
+      if (splitUnderCap)
+        return perCore <= double(law.waves) * law.occupancy.resident ? 2 : 1;
       return perCore < law.occupancy.saturating ||
                      (perCore > double(law.fromWaves) * law.occupancy.resident &&
                       perCore <= double(law.waves) * law.occupancy.resident)
                  ? 2
                  : 1;
     };
-    config.gateUpPartitions = partitions(shape.expertIntermediateSize / GGUF_STAGED_COLUMNS);
+    config.gateUpPartitions = partitions(shape.expertIntermediateSize / GGUF_STAGED_COLUMNS, ultraSingleLaneGateUp);
     config.downPartitions = partitions(shape.hiddenSize / GGUF_TILE_COLUMNS);
   }
   return config;

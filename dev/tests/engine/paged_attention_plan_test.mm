@@ -2728,6 +2728,77 @@ void checkDecodeLaw() {
           "a decode step of a tile of no costs was planned");
 }
 
+// Exhaustive CPU verification that the 8-entry E2M1 magnitude LUT in
+// kernels/common/kv_nvfp4.h (`splash_nvfp4_value_bits`) is 100% bit-identical
+// to the scalar `float(half((code & 7u) << 9)) * 16384.0f` chain across all
+// 16 E2M1 codes x 256 scale_byte values (including -0.0 and 0x7F NaN).
+void checkNvfp4ValueBitsLut() {
+  constexpr std::array<float, 8> kLut{0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+  const auto halfBitsToFloat = [](uint16_t bits) noexcept -> float {
+    const uint32_t exp = (bits >> 10) & 0x1Fu;
+    const uint32_t mant = bits & 0x3FFu;
+    if (exp == 0) return std::ldexp(static_cast<float>(mant), -24);
+    return std::ldexp(static_cast<float>(1024u + mant), static_cast<int>(exp) - 25);
+  };
+  for (uint32_t scaleByte = 0; scaleByte < 256; ++scaleByte) {
+    const float scale = halfBitsToFloat(static_cast<uint16_t>((scaleByte & 0x7Fu) << 7)) * 256.0f;
+    const uint16_t nan = scaleByte == test::nvfp4::kNanScale ? uint16_t{0x7FC0u} : uint16_t{0};
+    for (uint32_t code = 0; code < 16; ++code) {
+      const float origMag = halfBitsToFloat(static_cast<uint16_t>((code & 7u) << 9)) * 16384.0f;
+      const uint16_t sign = static_cast<uint16_t>((code & 8u) << 12);
+      const uint16_t origBits = static_cast<uint16_t>(floatToBf16(origMag * scale) | sign | nan);
+      const uint16_t lutBits = static_cast<uint16_t>(floatToBf16(kLut[code & 7u] * scale) | sign | nan);
+      require(origBits == lutBits,
+              "NVFP4 LUT BF16 bits differ from half-shift formula at scale_byte=" + std::to_string(scaleByte) +
+                  " code=" + std::to_string(code));
+      if (scaleByte == test::nvfp4::kNanScale)
+        require(std::isnan(bf16ToFloat(lutBits)), "NVFP4 0x7F scale did not produce NaN");
+      else if (code == 8)
+        require(lutBits == 0x8000u, "NVFP4 code 8 did not preserve -0.0 BF16 bit pattern");
+      if (scaleByte < test::nvfp4::kNanScale) {
+        const double expected = test::nvfp4::valueOf(static_cast<uint8_t>(code), static_cast<uint8_t>(scaleByte));
+        require(bf16ToFloat(lutBits) == expected && std::signbit(bf16ToFloat(lutBits)) == bool(code & 8),
+                "NVFP4 LUT value disagrees with fp64 reference");
+      }
+    }
+  }
+}
+
+// `PagedAttention::addBlockLists` must reject `blocks.list + sequence.list`
+// (and `+ tiles`) offsets that would wrap uint32_t in the kernel ABI, as well
+// as uint64_t byte-size overflows and sequence-index wraparound.
+void checkBlockListOverflow() {
+  constexpr uint32_t kMax = std::numeric_limits<uint32_t>::max();
+  const metal::MetalBuffer empty{};
+  metal::CommandGraph invalid;
+  const auto checkOffsetOverflow = [&](uint32_t baseList, uint32_t seqList, uint32_t rows) {
+    const std::array<ops::BlockListRows, 1> seqs{{{0, rows, 0, seqList}}};
+    rejects([&] { ops::PagedAttention::addBlockLists(invalid, empty, 1, seqs, {empty, rows}, {empty, empty, 8, baseList}); },
+            "attention block list offset exceeds kernel ABI",
+            "addBlockLists accepted uint32_t-overflowing block list offset");
+  };
+  checkOffsetOverflow(kMax, 1, 8);
+  checkOffsetOverflow(0x8000'0000u, 0x8000'0000u, 8);
+  checkOffsetOverflow(kMax - 1, 1, 16);
+  checkOffsetOverflow(kMax, 0, 8);
+  {
+    const std::array<ops::BlockListRows, 1> seqs{{{0, 8, 0, 0}}};
+    rejects([&] {
+              ops::PagedAttention::addBlockLists(invalid, empty, 1, seqs, {empty, 8},
+                                                 {empty, empty, 0xffff'ffffu, 0xffff'fffeu});
+            },
+            "attention block lists size exceeds address space",
+            "addBlockLists accepted uint64_t-overflowing block list buffer size");
+  }
+  {
+    const std::array<ops::BlockListRows, 1> seqs{{{kMax, 8, 0, 0}}};
+    rejects([&] { ops::PagedAttention::addBlockLists(invalid, empty, 1, seqs, {empty, 8}, {empty, empty, 8, 0}); },
+            "attention layout buffer holds 0 bytes",
+            "addBlockLists wrapped sequence.sequence + 1 to zero");
+  }
+  require(invalid.empty(), "overflowing block lists encoded a dispatch");
+}
+
 // NVFP4's codec (kernels/common/kv_nvfp4.h) against the fp64 reference
 // (Nvfp4PageFormatReference.hpp) at every input of each step, as the engine
 // compiles it, with fast math (kv_nvfp4_test.metal): the scale byte of a
@@ -2928,6 +2999,8 @@ int main(int argc, char **argv) {
         checkInt8Queries(geometry.queryHeads, geometry.layout(format));
       }
     checkDecodeLaw();
+    checkNvfp4ValueBitsLut();
+    checkBlockListOverflow();
     if (argc == 1) {
       std::cout << "paged attention plans: CPU PASS\n";
       return 0;

@@ -545,15 +545,14 @@ inline constexpr ProjectionCalibration kApple10LargeProjection = [] {
 }();
 
 // M5 Ultra (Apple10, 64 and 80 cores): inherits the large Apple10 projection
-// row, adding fp32 partial traffic accounting to the matrix tile's split law so
-// 8-16 row B1 decode/verify projections do not over-split when coherent partial
-// R/W outweighs wave fill.
+// row with partialTrafficWeight = 0, restoring K-splits on gguf_matrix_a_m64
+// at B8 and QFN B1 while maintaining batch-width-invariant FP32 sum order.
 inline constexpr uint32_t kApple10UltraGpuCores = 64;
 inline constexpr MatrixLaw kApple10UltraMatrixLaw{
     .latencyNanoseconds = kMatrixLaw.latencyNanoseconds,
     .partitionInputs = kMatrixLaw.partitionInputs,
     .maximumSplits = kMatrixLaw.maximumSplits,
-    .partialTrafficWeight = 2,
+    .partialTrafficWeight = 0,
 };
 inline constexpr ProjectionCalibration kApple10UltraProjection = [] {
   ProjectionCalibration row = kApple10LargeProjection;

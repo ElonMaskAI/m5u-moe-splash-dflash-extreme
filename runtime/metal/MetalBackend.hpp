@@ -68,6 +68,8 @@ public:
   // Allocation identity and exact view range, including Private storage.
   // This compares metadata only; it never maps or reads device contents.
   [[nodiscard]] bool sameView(const MetalBuffer &other) const noexcept;
+  // Allocation identity and intersecting [offset, offset + size) byte ranges.
+  [[nodiscard]] bool overlaps(const MetalBuffer &other) const noexcept;
 
 private:
   struct Impl;

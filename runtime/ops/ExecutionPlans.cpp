@@ -223,7 +223,8 @@ DraftAttentionPlan ExecutionPlans::draftAttention(DraftAttentionShape shape, uin
 uint32_t ExecutionPlans::draftSelectorShards(uint32_t lanes) const {
   const uint32_t shards =
       DraftSelector::shards(lanes, calibration().cores, calibration().draft.topThreadgroupsPerFourCores);
-  return calibration().cores >= kApple10UltraGpuCores ? std::min<uint32_t>(shards, 4u) : shards;
+  // On 64+-core Ultra GPUs, cap at 8 shards (56 TGs across 7 positions at B1).
+  return calibration().cores >= kApple10UltraGpuCores ? std::min<uint32_t>(shards, 8u) : shards;
 }
 
 MoePlan ExecutionPlans::moe(MoeShape shape, uint32_t routerFormat, uint32_t rows, StepKind step, uint32_t lanes) const {

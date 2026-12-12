@@ -697,6 +697,26 @@ void draftDecodeWideAndUltraSplits() {
                   plans.draftDecodeLinear().plan(up, rows, LinearEpilogue::UpWithGate).gateScratchBytes(),
               "gateUpWorkspace below draftDecodeLinear UpWithGate");
     }
+    const LinearPlan draftPair =
+        plans.draftDecodeLinear().plan(up, SPLASH_DRAFT_QUERY_ROWS, LinearEpilogue::GateUp, &up);
+    const bool ultra = cores >= kApple10UltraGpuCores;
+    require(draftPair.configuration().tile == LinearTile::GgufMatrix &&
+                draftPair.configuration().oneGateUpPass == !ultra &&
+                draftPair.gateScratchBytes() == (ultra ? uint64_t{16} * 6144 * 2 : 0ULL) &&
+                plans.gateUpWorkspace(gateUp({6144, 2048}), SPLASH_DRAFT_QUERY_ROWS) >= draftPair.gateScratchBytes(),
+            "draftDecodeLinear GateUp oneGateUpPass policy mismatch");
+    if (cores == 80U) {
+      require(plans.draftSelectorShards(1) == 8U && plans.draftSelectorShards(2) == 8U &&
+                  plans.draftSelectorShards(4) == 4U && plans.draftSelectorShards(8) == 2U,
+              "M5 Ultra 80c draftSelectorShards clamp mismatch");
+    } else if (cores == 64U) {
+      require(plans.draftSelectorShards(1) == 8U && plans.draftSelectorShards(2) == 8U &&
+                  plans.draftSelectorShards(4) == 4U,
+              "M5 Ultra 64c draftSelectorShards clamp mismatch");
+    } else if (cores == 20U) {
+      require(plans.draftSelectorShards(1) == 4U && plans.draftSelectorShards(2) == 2U,
+              "pre-Ultra draftSelectorShards regressed");
+    }
     const DraftAttentionShape q16{2048, 512, 2560, 2048, 16, 2, 128, true};
     for (const DraftAttentionShape shape : {draftShapes[0], q16}) {
       const auto stride = plans.draftAttentionWorkspacePerLane(shape);

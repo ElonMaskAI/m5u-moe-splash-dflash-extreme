@@ -683,6 +683,18 @@ CycleTiming decodeCycle(metal::MetalBackend &backend,
           BackendInstrumentation::submittedCommands(backend) - submissionsBefore, tokens};
 }
 
+struct DispatchProfilingScope final {
+  metal::MetalBackend &backend;
+  explicit DispatchProfilingScope(metal::MetalBackend &target) : backend(target) {
+    BackendInstrumentation::setDispatchProfiling(backend, true);
+  }
+  ~DispatchProfilingScope() noexcept {
+    BackendInstrumentation::setDispatchProfiling(backend, false);
+  }
+  DispatchProfilingScope(const DispatchProfilingScope &) = delete;
+  DispatchProfilingScope &operator=(const DispatchProfilingScope &) = delete;
+};
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1047,9 +1059,10 @@ int main(int argc, char **argv) {
           executor.telemetry().totalPrefillGpuSeconds - prefillBefore;
       if (attribute) {
         executor.end(lanes[0].id);
-        BackendInstrumentation::setDispatchProfiling(backend, true);
-        prefill(executor, lanes[0], prompt, answer);
-        BackendInstrumentation::setDispatchProfiling(backend, false);
+        {
+          const DispatchProfilingScope scope(backend);
+          prefill(executor, lanes[0], prompt, answer);
+        }
         Table prefillTable;
         accumulate(prefillTable,
                    BackendInstrumentation::takeDispatchProfile(backend));
@@ -1059,10 +1072,17 @@ int main(int argc, char **argv) {
         std::printf("== prefill %zu rows: %.2f ms fused ==\n", prompt.size(), prefillFused * 1e3);
       }
 
-      // A cycle of the active lanes, then, untimed, the prompt again of each
-      // lane whose answer it ended.
-      const auto cycleOf = [&](std::span<Lane> active) {
-        const CycleTiming timing = decodeCycle(backend, executor, active);
+      // A cycle of the active lanes, then, untimed and unprofiled, the prompt
+      // again of each lane whose answer it ended.
+      const auto cycleOf = [&](std::span<Lane> active,
+                               bool profileDispatches = false) {
+        const CycleTiming timing = [&] {
+          if (profileDispatches) {
+            const DispatchProfilingScope scope(backend);
+            return decodeCycle(backend, executor, active);
+          }
+          return decodeCycle(backend, executor, active);
+        }();
         for (Lane &lane : active)
           if (lane.finished) {
             executor.end(lane.id);
@@ -1121,10 +1141,8 @@ int main(int argc, char **argv) {
                     wall * 1e3 / tokens);
         Table replayed;
         if (attribute) {
-          BackendInstrumentation::setDispatchProfiling(backend, true);
           for (uint32_t cycle = 0; cycle < cycles; ++cycle)
-            static_cast<void>(cycleOf(active));
-          BackendInstrumentation::setDispatchProfiling(backend, false);
+            static_cast<void>(cycleOf(active, /*profileDispatches=*/true));
           const std::vector<metal::DispatchTiming> timings =
               BackendInstrumentation::takeDispatchProfile(backend);
           if (!dispatchList.empty()) {

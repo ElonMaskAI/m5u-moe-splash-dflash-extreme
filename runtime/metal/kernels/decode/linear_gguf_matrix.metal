@@ -27,20 +27,15 @@ struct Planes {
   device uchar *w0, *w1, *meta;
 };
 
-// A threadgroup's memory for standard matrix projections: `table` is only read
-// during the K loop, `parts` is only written/read during the post-K fragment
-// fold (behind a threadgroup barrier), and `arrival` is only written/read in
-// split_arrive_last after the last fragment fold (behind a threadgroup
-// barrier). Unioning them shrinks threadgroup memory from 17,412 B to exactly
-// 16,384 B (16 KiB), avoiding the >16 KiB occupancy cliff.
+// A threadgroup's memory: the codebook formats' pair table, each simdgroup's
+// sums of one fragment, and the split's arrival. Kept non-unioned (17,412 B)
+// so Apple10 schedules 1 TG/core with full register budget (unioning to 16 KiB
+// forced 2 TGs/core and regressed B1 gguf_matrix_a/g_m16 by +0.11..+0.20 ms).
 struct Shared {
-  union {
-    half2 table[kQuantPairTableEntries];
-    float parts[GGUF_COLUMN_SPLITS][kMatrixFragmentRows][GGUF_COLUMN_COLUMNS];
-    uint arrival;
-  };
+  half2 table[kQuantPairTableEntries];
+  float parts[GGUF_COLUMN_SPLITS][kMatrixFragmentRows][GGUF_COLUMN_COLUMNS];
+  uint arrival;
 };
-static_assert(sizeof(Shared) <= 16384, "gguf_matrix::Shared must fit within 16 KiB");
 
 // The outputs a thread folds of a fi: elements t and t + 256 of its 16 x 32.
 constant constexpr uint kOutputs = kMatrixFragmentRows * GGUF_COLUMN_COLUMNS / GGUF_COLUMN_THREADS;
@@ -90,8 +85,6 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
         });
   });
   if (p.splits == 1) return;
-  // Ensure all threads have finished reading `shared.parts` before thread 0 writes `shared.arrival`.
-  threadgroup_barrier(mem_flags::mem_threadgroup);
   // One counter per 32 destination columns of each row group.
   device atomic_uint *counter =
       counters + rows_group * (p.out_stride / GGUF_COLUMN_COLUMNS) + destination0 / GGUF_COLUMN_COLUMNS;
@@ -233,11 +226,8 @@ inline void project_hyper_mix(device const bfloat *input, Planes planes, device 
   for (uint o = 0; o < kOutputs; ++o) mix_sum[o] = 0.0f;
   fused_formats()(p.format, [&](auto f) {
     typedef decltype(f) F;
+    quant_pair_table<F>(shared.table, tid, GGUF_COLUMN_THREADS);
     for (uint stream = 0; stream < HYPER_CONNECTION_MAXIMUM_STREAMS; ++stream) {
-      if constexpr (F::Kind == QuantCodebook) {
-        if (stream > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
-      }
-      quant_pair_table<F>(shared.table, tid, GGUF_COLUMN_THREADS);
       const uint stream_col0 = stream * hidden + out_col0;
       matrix_sums<F, 1>(
           input + ulong(row0) * K, K, planes.w0, planes.w1, planes.meta, stream_col0, sg, groups, GGUF_COLUMN_SPLITS,

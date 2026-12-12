@@ -294,6 +294,32 @@ class FrontendHandler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
+    def _keepalive_request_buffered(self):
+        """Whether the next pipelined request is already buffered in `rfile`
+        or waiting in the socket, checked non-blockingly on the handler thread."""
+        rfile = getattr(self, "rfile", None)
+        if rfile is None or getattr(rfile, "closed", False):
+            return False
+        previous_timeout = None
+        restore_timeout = hasattr(self.connection, "gettimeout") and hasattr(
+            self.connection, "settimeout"
+        )
+        try:
+            if restore_timeout:
+                previous_timeout = self.connection.gettimeout()
+                self.connection.settimeout(0.0)
+            if hasattr(rfile, "peek"):
+                return bool(rfile.peek(1))
+        except (BlockingIOError, TimeoutError, OSError, ValueError):
+            return False
+        finally:
+            if restore_timeout:
+                try:
+                    self.connection.settimeout(previous_timeout)
+                except OSError:
+                    pass
+        return False
+
     def handle_one_request(self):
         # Reset per-request state so CORS origins, error guards, unread body
         # counts, and submitted jobs never leak across keep-alive requests.
@@ -303,22 +329,28 @@ class FrontendHandler(BaseHTTPRequestHandler):
         self._submitted = None
         try:
             if self._requests_on_connection > 0:
-                if not self.server.connections.mark_idle_keepalive(self.connection):
-                    self.close_connection = True
-                    return
-                self.connection.settimeout(HTTP_KEEPALIVE_TIMEOUT)
-                try:
+                if not self._keepalive_request_buffered():
+                    if not self.server.connections.mark_idle_keepalive(self.connection):
+                        self.close_connection = True
+                        return
+                    self.connection.settimeout(HTTP_KEEPALIVE_TIMEOUT)
+                    try:
+                        self.raw_requestline = self.rfile.readline(65537)
+                    except (TimeoutError, OSError):
+                        self.close_connection = True
+                        return
+                    if not self.raw_requestline:
+                        self.close_connection = True
+                        return
+                    if not self.server.connections.resume_keepalive(self.connection):
+                        self.close_connection = True
+                        return
+                    self.connection.settimeout(HTTP_IO_TIMEOUT)
+                else:
                     self.raw_requestline = self.rfile.readline(65537)
-                except (TimeoutError, OSError):
-                    self.close_connection = True
-                    return
-                if not self.raw_requestline:
-                    self.close_connection = True
-                    return
-                if not self.server.connections.resume_keepalive(self.connection):
-                    self.close_connection = True
-                    return
-                self.connection.settimeout(HTTP_IO_TIMEOUT)
+                    if not self.raw_requestline:
+                        self.close_connection = True
+                        return
             else:
                 self.raw_requestline = self.rfile.readline(65537)
                 if not self.raw_requestline:

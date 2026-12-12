@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -816,6 +817,156 @@ void bufferExtents(MetalBackend &backend, const GdnShape &shape, bool float32,
                                 });
 }
 
+void convolutionOverlapValidation(MetalBackend &backend, const GdnShape &shape) {
+  constexpr uint32_t tokens = 37;
+  const GdnPrefillBuffers buffers = randomPrefill(backend, shape, tokens);
+  const uint64_t valueWidth = uint64_t{shape.valueHeads} * kHeadDim;
+  const uint64_t codesBytes = state_codec_layer_bytes(static_cast<uint32_t>(valueWidth), kHeadDim);
+  const uint64_t carried = uint64_t{kCarried} * shape.convolutionDimension * 2;
+  const MetalBuffer pool = shared(backend, carried * 2, "conv pool");
+  const MetalBuffer first = backend.view(pool, 0, carried);
+  const MetalBuffer second = backend.view(pool, carried, carried);
+  const MetalBuffer shifted = backend.view(pool, carried / 2, carried);
+  const MetalBuffer edgeOverlap = backend.view(pool, carried - 2, carried);
+  const MetalBuffer empty;
+
+  require(!empty.overlaps(empty), "empty buffers must not overlap");
+  require(!empty.overlaps(first) && !first.overlaps(empty), "empty buffer must not overlap a view");
+  require(!first.overlaps(buffers.convolutionIn), "distinct allocations must not overlap");
+  require(first.overlaps(first), "a view must overlap itself");
+  require(!first.overlaps(second) && !second.overlaps(first), "adjacent views must not overlap");
+  require(first.overlaps(shifted) && shifted.overlaps(first), "partial views must overlap");
+  require(first.overlaps(edgeOverlap) && edgeOverlap.overlaps(first), "edge-overlapping views must overlap");
+  require(pool.overlaps(second) && second.overlaps(pool), "base buffer must overlap its sub-view");
+
+  const auto expectOverlapReject = [](const auto &encode, const std::string &what) {
+    CommandGraph graph;
+    try {
+      encode(graph);
+    } catch (const std::invalid_argument &error) {
+      require(std::string(error.what()).find("overlap") != std::string::npos,
+              what + ": unexpected error: " + error.what());
+      require(graph.dispatches().empty(), what + ": graph mutated before throwing");
+      return;
+    }
+    fail(what + ": expected std::invalid_argument");
+  };
+
+  // Single-run aliasing: exact same view and partial byte-range overlap in both directions.
+  expectOverlapReject(
+      [&](CommandGraph &graph) {
+        GdnPrefillBuffers bad = buffers;
+        bad.convolutionIn = first;
+        bad.convolutionOut = first;
+        GDN::addPrefill(graph, backend, bad, shape, tokens, GdnStateFormat::Float32,
+                        GdnHeadOrder::Grouped);
+      },
+      "convolutionIn == convolutionOut");
+  expectOverlapReject(
+      [&](CommandGraph &graph) {
+        GdnPrefillBuffers bad = buffers;
+        bad.convolutionIn = first;
+        bad.convolutionOut = shifted;
+        GDN::addPrefill(graph, backend, bad, shape, tokens, GdnStateFormat::Float32,
+                        GdnHeadOrder::Grouped);
+      },
+      "convolutionIn partially overlaps convolutionOut");
+  expectOverlapReject(
+      [&](CommandGraph &graph) {
+        GdnPrefillBuffers bad = buffers;
+        bad.convolutionIn = edgeOverlap;
+        bad.convolutionOut = first;
+        GDN::addPrefill(graph, backend, bad, shape, tokens, GdnStateFormat::Float32,
+                        GdnHeadOrder::Grouped);
+      },
+      "convolutionOut partially overlaps convolutionIn");
+
+  // Adjacent non-overlapping slices of the same backing allocation are allowed.
+  {
+    CommandGraph graph;
+    GdnPrefillBuffers ok = buffers;
+    ok.convolutionIn = first;
+    ok.convolutionOut = second;
+    GDN::addPrefill(graph, backend, ok, shape, tokens, GdnStateFormat::Float32,
+                    GdnHeadOrder::Grouped);
+    require(graph.dispatches().size() == 3, "adjacent conv views should encode 3 dispatches");
+  }
+
+  // Capture aliasing: overlapping incoming convolutionIn, previous capture, or final convolutionOut.
+  const MetalBuffer codes0 = shared(backend, codesBytes, "codes 0");
+  const MetalBuffer codes1 = shared(backend, codesBytes, "codes 1");
+  expectOverlapReject(
+      [&](CommandGraph &graph) {
+        GdnPrefillBuffers bad = buffers;
+        bad.convolutionIn = first;
+        const GdnPrefillCapture capture{17, first, codes0};
+        GDN::addPrefill(graph, backend, bad, shape, tokens, GdnStateFormat::Float32,
+                        GdnHeadOrder::Grouped, {&capture, 1});
+      },
+      "capture.convolution == convolutionIn");
+  expectOverlapReject(
+      [&](CommandGraph &graph) {
+        GdnPrefillBuffers bad = buffers;
+        bad.convolutionIn = first;
+        const GdnPrefillCapture capture{17, shifted, codes0};
+        GDN::addPrefill(graph, backend, bad, shape, tokens, GdnStateFormat::Float32,
+                        GdnHeadOrder::Grouped, {&capture, 1});
+      },
+      "capture.convolution partially overlaps convolutionIn");
+  expectOverlapReject(
+      [&](CommandGraph &graph) {
+        GdnPrefillBuffers bad = buffers;
+        bad.convolutionOut = first;
+        const GdnPrefillCapture capture{17, edgeOverlap, codes0};
+        GDN::addPrefill(graph, backend, bad, shape, tokens, GdnStateFormat::Float32,
+                        GdnHeadOrder::Grouped, {&capture, 1});
+      },
+      "capture.convolution overlaps final convolutionOut");
+  expectOverlapReject(
+      [&](CommandGraph &graph) {
+        const GdnPrefillCapture captures[2]{{10, first, codes0}, {20, first, codes1}};
+        GDN::addPrefill(graph, backend, buffers, shape, tokens, GdnStateFormat::Float32,
+                        GdnHeadOrder::Grouped, captures);
+      },
+      "capture[1].convolution == capture[0].convolution");
+  expectOverlapReject(
+      [&](CommandGraph &graph) {
+        const GdnPrefillCapture captures[2]{{10, first, codes0}, {20, shifted, codes1}};
+        GDN::addPrefill(graph, backend, buffers, shape, tokens, GdnStateFormat::Float32,
+                        GdnHeadOrder::Grouped, captures);
+      },
+      "capture[1].convolution partially overlaps capture[0].convolution");
+
+  // Sequential non-adjacent ping-pong reuse (first -> second -> first) is race-free and allowed.
+  {
+    CommandGraph graph;
+    GdnPrefillBuffers ok = buffers;
+    ok.convolutionIn = first;
+    ok.convolutionOut = first;
+    const GdnPrefillCapture capture{17, second, codes0};
+    GDN::addPrefill(graph, backend, ok, shape, tokens, GdnStateFormat::Float32,
+                    GdnHeadOrder::Grouped, {&capture, 1});
+    require(graph.dispatches().size() == 6, "ping-pong conv reuse across runs should be allowed");
+  }
+
+  // In-place recurrent chaining (recurrentIn == recurrentOut) remains allowed with and without captures.
+  {
+    CommandGraph singleGraph;
+    GdnPrefillBuffers inPlace = buffers;
+    inPlace.recurrentOut = inPlace.recurrentIn;
+    GDN::addPrefill(singleGraph, backend, inPlace, shape, tokens, GdnStateFormat::Float32,
+                    GdnHeadOrder::Grouped);
+    require(singleGraph.dispatches().size() == 3, "in-place recurrent prefill should be allowed");
+
+    CommandGraph capturedGraph;
+    const GdnPrefillCapture capture{17, second, codes0};
+    GDN::addPrefill(capturedGraph, backend, inPlace, shape, tokens, GdnStateFormat::Float32,
+                    GdnHeadOrder::Grouped, {&capture, 1});
+    require(capturedGraph.dispatches().size() == 6,
+            "in-place recurrent prefill with capture should be allowed");
+  }
+}
+
 void run(const std::string &metallib) {
   MetalBackend backend(metallib);
   for (const GdnShape &shape : splash::test::familyGdnShapes()) {
@@ -825,6 +976,7 @@ void run(const std::string &metallib) {
     for (bool float32 : norms)
       bufferExtents(backend, shape, float32, GdnStateFormat::Float32);
     bufferExtents(backend, shape, true, GdnStateFormat::BFloat16);
+    convolutionOverlapValidation(backend, shape);
     for (bool float32 : norms)
       for (uint32_t tokens : {1u, 37u, 1000u, 2048u})
         runCase(backend, shape, tokens, float32);

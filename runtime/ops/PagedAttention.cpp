@@ -212,6 +212,10 @@ void requireBlocks(const AttentionBlocks &blocks, bool sparse, uint64_t tiles) {
   if (!blocks.stride) return;
   if (!sparse) throw std::invalid_argument("the attention kernels take no block lists");
   const uint64_t lists = uint64_t{blocks.list} + tiles;
+  if (lists > std::numeric_limits<uint32_t>::max())
+    throw std::overflow_error("attention block list offset exceeds kernel ABI");
+  if (lists > std::numeric_limits<uint64_t>::max() / sizeof(uint32_t) / blocks.stride)
+    throw std::overflow_error("attention block lists size exceeds address space");
   requireBytes(blocks.lists, lists * blocks.stride * sizeof(uint32_t), "attention block lists");
   requireBytes(blocks.counts, lists * sizeof(uint32_t), "attention block list counts");
   if (!blocks.locations) return;
@@ -581,8 +585,8 @@ void PagedAttention::addBlockLists(metal::CommandGraph &graph, const metal::Meta
   SplashAttentionBlockListParams params{
       .tile_rows = tileRows, .mask_words = maskWords, .stride = blocks.stride,
       .sequences = static_cast<uint32_t>(sequences.size()), .rows = rows.rows, .sequence = {}};
-  uint64_t lists = 0;
-  uint32_t tiles = 0, entries = 0;
+  uint64_t lists = 0, entries = 0;
+  uint32_t tiles = 0;
   for (size_t index = 0; index < sequences.size(); ++index) {
     const BlockListRows &sequence = sequences[index];
     if (!sequence.rows) throw std::invalid_argument("invalid attention block lists");
@@ -591,14 +595,23 @@ void PagedAttention::addBlockLists(metal::CommandGraph &graph, const metal::Meta
         SPLASH_ATTENTION_BLOCK_TOKENS;
     if (uint64_t{maskWords} * 32 < historyBlocks)
       throw std::invalid_argument("attention block masks narrower than their rows' history");
-    const uint32_t sequenceTiles = kv::attentionTiles(sequence.rows);
-    lists = std::max(lists, uint64_t{blocks.list} + sequence.list + sequenceTiles);
-    tiles = std::max(tiles, sequenceTiles);
-    entries = std::max(entries, sequence.sequence + 1);
+    const uint64_t sequenceTiles = (uint64_t{sequence.rows} + tileRows - 1) / tileRows;
+    const uint64_t listBase = uint64_t{blocks.list} + sequence.list;
+    const uint64_t listEnd = listBase + sequenceTiles;
+    if (listEnd > std::numeric_limits<uint32_t>::max())
+      throw std::overflow_error("attention block list offset exceeds kernel ABI");
+    lists = std::max(lists, listEnd);
+    tiles = std::max(tiles, static_cast<uint32_t>(sequenceTiles));
+    entries = std::max(entries, uint64_t{sequence.sequence} + 1);
     params.sequence[index] = {.sequence = sequence.sequence, .row_bound = sequence.rows,
-                              .first_position = sequence.firstPosition, .list = blocks.list + sequence.list};
+                              .first_position = sequence.firstPosition,
+                              .list = static_cast<uint32_t>(listBase)};
   }
-  requireBytes(rows.layout, uint64_t{entries} * sizeof(SplashLaneRows), "attention layout");
+  if (uint64_t{rows.rows} > std::numeric_limits<uint64_t>::max() / sizeof(uint32_t) / maskWords)
+    throw std::overflow_error("attention block mask size exceeds address space");
+  if (lists > std::numeric_limits<uint64_t>::max() / sizeof(uint32_t) / blocks.stride)
+    throw std::overflow_error("attention block lists size exceeds address space");
+  requireBytes(rows.layout, entries * sizeof(SplashLaneRows), "attention layout");
   requireBytes(mask, uint64_t{rows.rows} * maskWords * sizeof(uint32_t), "attention block mask");
   requireBytes(blocks.lists, lists * blocks.stride * sizeof(uint32_t), "attention block lists");
   requireBytes(blocks.counts, lists * sizeof(uint32_t), "attention block list counts");

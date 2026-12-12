@@ -802,13 +802,17 @@ void Linear::addGgufFloatSegments(metal::CommandGraph &graph, const LinearBuffer
                    ggufFloatTile(w.rows, s.outputSize, s.formatId));
 }
 
+// Fused matrix up projection + four-stream plain mix: capped at kMaximumPairRows
+// when takesHyperMix holds so >32-row batches take the faster gguf_matrix_u_m16
+// epilogue while non-64-aligned hidden sizes still run fused up to GGUF_ROW_GROUP_ROWS.
 bool Linear::tryAddHyperMix(metal::CommandGraph &graph, const Projection &up, const LinearPlan &plan,
                             const metal::MetalBuffer &low, const metal::MetalBuffer &normalized,
                             const metal::MetalBuffer &mixed, HyperShape shape, LinearInput next) const {
   const LinearWorkload w = plan.workload();
   const auto &segments = up.blocks().segments;
   if (plan.configuration().tile != LinearTile::GgufMatrix || plan.configuration().splits != 1 ||
-      !calibration_.projection.matrixSplits || w.rows > GGUF_ROW_GROUP_ROWS || next != LinearInput::Plain ||
+      !calibration_.projection.matrixSplits || w.rows > GGUF_ROW_GROUP_ROWS ||
+      (w.rows > kMaximumPairRows && takesHyperMix(plan, up)) || next != LinearInput::Plain ||
       shape.streams != HYPER_CONNECTION_MAXIMUM_STREAMS || !shape.hidden || shape.hidden % 8 ||
       uint64_t{shape.hidden} * shape.streams != up.outputSize || shape.rank != up.inputSize ||
       w.epilogue != LinearEpilogue::None || plan.destination() != FloatOutput::BFloat16 ||

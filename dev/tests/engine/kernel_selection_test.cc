@@ -774,10 +774,51 @@ void ultraCalibrationHolds() {
                       c.moe.partitions.occupancy.resident == kApple10StagedLaw.tile.resident &&
                       c.moe.narrowRows == kApple10MoeNarrowRows &&
                       c.projection.narrowPrefillWaves == kApple10LargeNarrowPrefillWaves &&
+                      c.projection.matrixSplits.has_value() && c.projection.matrixSplits->partialTrafficWeight == 0U &&
+                      c.projection.onePassFromCores == kApple10OnePassFromCores &&
                       std::get<WaveLaw>(c.projection.stagedSplits).wideSaturating == 4U,
                   "Apple10 Ultra calibration mismatch at " + std::to_string(cores) + " cores");
 
-    // Prefill never selects M64 on Ultra, and decode M8 uses fromWaves = 2.
+    // WP-1a: partialTrafficWeight = 0 restores K-splits at B8 (64 rows) and QFN
+    // B1 (2560 x 6144) with batch-width-invariant split counts.
+    const UnitFormats q4k{.formatClass = FormatClass::FourBitsOrMore, .weightBits16 = 72};
+    const LinearConfig b1 = selectProjection(c, Int8Activations::On, StepKind::Decode, {{2048, 4096}, 8}, q4k);
+    const LinearConfig b8 = selectProjection(c, Int8Activations::On, StepKind::Decode, {{2048, 4096}, 64}, q4k);
+    const LinearConfig qfnB1 = selectProjection(c, Int8Activations::On, StepKind::Decode, {{2560, 6144}, 8}, q4k);
+    const LinearConfig qfnB8 = selectProjection(c, Int8Activations::On, StepKind::Decode, {{2560, 6144}, 64}, q4k);
+    test::require(b1.tile == LinearTile::GgufMatrix && b1.splits == (cores == 80U ? 4U : 2U) &&
+                      b8.splits == b1.splits && qfnB1.splits == 2U && qfnB8.splits == 2U,
+                  "Apple10 Ultra matrix splits must be batch-width-invariant at " + std::to_string(cores) + " cores");
+
+    // WP-1b: Apple10 Ultra disables oneGateUpPass on GgufMatrix in decode (both
+    // selectProjection and decodeConfigurations), while keeping GgufStaged's
+    // onePassFromCores and non-Ultra GPUs intact.
+    const UnitFormats oneFormatPair{.formatClass = FormatClass::FourBitsOrMore, .weightBits16 = 72, .oneFormat = true};
+    for (const uint32_t rows : {8U, 16U}) {
+      const LinearWorkload gateUp{{6144, 2048}, rows, LinearEpilogue::GateUp};
+      const LinearConfig ultraCfg = selectProjection(c, Int8Activations::On, StepKind::Decode, gateUp, oneFormatPair);
+      const std::vector<LinearConfig> ultraCfgs =
+          decodeConfigurations(c, Int8Activations::On, StepKind::Decode, gateUp, oneFormatPair);
+      test::require(ultraCfg.tile == LinearTile::GgufMatrix && !ultraCfg.oneGateUpPass && ultraCfgs.size() == 1U &&
+                        !ultraCfgs.front().oneGateUpPass,
+                    "Apple10 Ultra decode must disable GgufMatrix oneGateUpPass consistently at " +
+                        std::to_string(cores) + " cores");
+    }
+    const UnitFormats stagedPair{.formatClass = FormatClass::FourBitsOrMore,
+                                 .registerTakes = false,
+                                 .weightBits16 = 72,
+                                 .oneFormat = true,
+                                 .decodeInt8Takes = true};
+    const std::vector<LinearConfig> stagedCfgs = decodeConfigurations(
+        c, Int8Activations::On, StepKind::Decode, {{17408, 5120}, 16, LinearEpilogue::GateUp}, stagedPair);
+    test::require(std::ranges::any_of(stagedCfgs, [](const LinearConfig &cfg) {
+                    return cfg.tile == LinearTile::GgufStaged && cfg.oneGateUpPass;
+                  }),
+                  "Apple10 Ultra must keep GgufStaged onePassFromCores intact");
+
+    // Prefill never selects M64 on Ultra, and decode M8 restores m8k2_gate_up
+    // specifically on single-lane B1 (lanes == 1 && rows <= 8) while keeping
+    // downPartitions and multi-lane steps on fromWaves = 2.
     const MoeShape shape{.hiddenSize = 4096,
                          .experts = 128,
                          .expertsPerToken = 8,
@@ -788,13 +829,41 @@ void ultraCalibrationHolds() {
         selectMoe(c, Int8Activations::On, StepKind::Prefill, shape, QuantizedSegment::kFloat32, 2048);
     test::require(prefill.expertTile == MoeExpertTile::M32,
                   "Apple10 Ultra prefill must keep 32-row expert tiles at " + std::to_string(cores) + " cores");
-    // At 2 rows, tiles ~ 15.5 + 1 = 16.5; gateUp columns = 2048/32 = 64 ->
-    // perCore ~ 16.5 on 64c and ~ 13.2 on 80c (both in (10, 20]), so Ultra
-    // keeps 1 partition while fromWaves=1 would split to 2.
+    // At 2 rows, perCore is in (6, 20] on 64c and 80c: single-lane B1 restores
+    // gateUpPartitions = 2 while downPartitions keeps 1; multi-lane (lanes = 2)
+    // keeps both on 1 via fromWaves = 2.
     const MoeConfig decode =
-        selectMoe(c, Int8Activations::On, StepKind::Decode, shape, QuantizedSegment::kFloat32, 2);
-    test::require(decode.expertTile == MoeExpertTile::M8 && decode.gateUpPartitions == 1U,
-                  "Apple10 Ultra decode M8 must apply fromWaves = 2 at " + std::to_string(cores) + " cores");
+        selectMoe(c, Int8Activations::On, StepKind::Decode, shape, QuantizedSegment::kFloat32, 2, 1);
+    const MoeConfig decodeMulti =
+        selectMoe(c, Int8Activations::On, StepKind::Decode, shape, QuantizedSegment::kFloat32, 2, 2);
+    test::require(decode.expertTile == MoeExpertTile::M8 && decode.gateUpPartitions == 2U &&
+                      decode.downPartitions == 1U && decodeMulti.expertTile == MoeExpertTile::M8 &&
+                      decodeMulti.gateUpPartitions == 1U && decodeMulti.downPartitions == 1U,
+                  "Apple10 Ultra decode M8 must scope m8k2_gate_up to single-lane B1 at " + std::to_string(cores) +
+                      " cores");
+    if (cores == 80U) {
+      const MoeShape qwen4{.hiddenSize = 2048,
+                           .experts = 256,
+                           .expertsPerToken = 8,
+                           .expertIntermediateSize = 512,
+                           .sharedSlices = 1,
+                           .int8Experts = false};
+      const MoeShape qfn{.hiddenSize = 2560,
+                         .experts = 512,
+                         .expertsPerToken = 10,
+                         .expertIntermediateSize = 640,
+                         .sharedSlices = 1,
+                         .int8Experts = false};
+      const MoeConfig q4b1 = selectMoe(c, Int8Activations::On, StepKind::Decode, qwen4, QuantizedSegment::kFloat32, 8, 1);
+      const MoeConfig q4b2 = selectMoe(c, Int8Activations::On, StepKind::Decode, qwen4, QuantizedSegment::kFloat32, 8, 2);
+      const MoeConfig q4r17 = selectMoe(c, Int8Activations::On, StepKind::Decode, qwen4, QuantizedSegment::kFloat32, 17, 1);
+      const MoeConfig qfnb1 = selectMoe(c, Int8Activations::On, StepKind::Decode, qfn, QuantizedSegment::kFloat32, 8, 1);
+      const MoeConfig qfnb2 = selectMoe(c, Int8Activations::On, StepKind::Decode, qfn, QuantizedSegment::kFloat32, 8, 2);
+      test::require(q4b1.gateUpPartitions == 2U && q4b1.downPartitions == 1U && q4b2.gateUpPartitions == 1U &&
+                        q4r17.expertTile == MoeExpertTile::M8 && q4r17.gateUpPartitions == 1U &&
+                        qfnb1.gateUpPartitions == 2U && qfnb1.downPartitions == 2U && qfnb2.gateUpPartitions == 1U,
+                    "Apple10 Ultra 80c Qwen4/QFN M8 gate/up scoping mismatch");
+    }
     if (cores == 64U) {
       // Multi-lane smooth laneRows = double(rows) / effectiveLanes: at 4 lanes,
       // rows = 5 (1.25 rows/lane) avoids the integer-ceiling jump to laneRows = 2
@@ -815,6 +884,18 @@ void ultraCalibrationHolds() {
       test::require(b4r4.gateUpPartitions == 1U && b4r5.gateUpPartitions == 1U && b4r8.gateUpPartitions == 2U,
                     "Apple10 Ultra multi-lane decode M8 must use smooth floating-point laneRows");
     }
+  }
+  // Non-Ultra Apple10 (40c M5 Max) retains GgufMatrix oneGateUpPass in decode.
+  {
+    const KernelCalibration maxCal = calOf(10, 40U);
+    const UnitFormats oneFormatPair{.formatClass = FormatClass::FourBitsOrMore, .weightBits16 = 72, .oneFormat = true};
+    const LinearWorkload gateUp{{6144, 2048}, 8, LinearEpilogue::GateUp};
+    const LinearConfig maxCfg = selectProjection(maxCal, Int8Activations::On, StepKind::Decode, gateUp, oneFormatPair);
+    const std::vector<LinearConfig> maxCfgs =
+        decodeConfigurations(maxCal, Int8Activations::On, StepKind::Decode, gateUp, oneFormatPair);
+    test::require(maxCfg.tile == LinearTile::GgufMatrix && maxCfg.oneGateUpPass && maxCfgs.size() == 2U &&
+                      !maxCfgs[0].oneGateUpPass && maxCfgs[1].oneGateUpPass,
+                  "non-Ultra Apple10 decode must retain GgufMatrix oneGateUpPass");
   }
 }
 

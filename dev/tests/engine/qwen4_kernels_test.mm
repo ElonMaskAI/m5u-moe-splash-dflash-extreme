@@ -556,7 +556,7 @@ void hyperMatrixMixTest(MetalBackend &backend, bool exact) {
         kQuantFormats[format].plane1_bytes ? upload(backend, planes.w1) : MetalBuffer{}, upload(backend, planes.meta))}});
     const MetalBuffer low = upload(backend, bf16s(randoms(rng, 64 * rank, 0.25f)));
     const MetalBuffer normalized = upload(backend, bf16s(randoms(rng, 64 * width, 1.0f)));
-    for (uint32_t rows : {1u, 2u, 3u, 4u, 16u, 17u, 33u, 63u, 64u}) {
+    for (uint32_t rows : {1u, 2u, 3u, 4u, 8u, 16u, 17u, 32u, 33u, 63u, 64u}) {
       const auto plan = ops::Linear::plan({{width, rank}, rows, ops::LinearEpilogue::None},
                                           {.tile = ops::LinearTile::GgufMatrix, .splits = 1},
                                           ops::FloatOutput::BFloat16);
@@ -566,12 +566,34 @@ void hyperMatrixMixTest(MetalBackend &backend, bool exact) {
       CommandGraph graph;
       linear.add(graph, {.input = low, .output = gate}, up, plan);
       ops::HyperConnection::addMix(graph, normalized, gate, apart, shape, rows);
-      if (!linear.tryAddHyperMix(graph, up, plan, low, normalized, fused, shape, ops::LinearInput::Plain) ||
-          graph.dispatches().size() != 3)
-        throw std::runtime_error("expected the matrix up and plain mix in one dispatch");
+      const bool aligned = hidden % GGUF_TILE_COLUMNS == 0;
+      const bool takesFallback = ops::Linear::takesHyperMix(plan, up);
+      if (takesFallback != aligned)
+        throw std::runtime_error("unexpected takesHyperMix eligibility for hyper matrix mix");
+      const bool expectFused = rows <= ops::kMaximumPairRows || !takesFallback;
+      const bool added =
+          linear.tryAddHyperMix(graph, up, plan, low, normalized, fused, shape, ops::LinearInput::Plain);
+      if (added != expectFused)
+        throw std::runtime_error(expectFused ? "expected the matrix up and plain mix in one dispatch"
+                                             : "expected >32 aligned rows to defer to HyperMix epilogue");
+      if (added) {
+        if (graph.dispatches().size() != 3 ||
+            !graph.dispatches().back().pipelineName.starts_with("gguf_matrix_hyper_mix_m"))
+          throw std::runtime_error("expected gguf_matrix_hyper_mix in one dispatch");
+      } else {
+        if (graph.dispatches().size() != 2)
+          throw std::runtime_error("declined tryAddHyperMix should append no dispatch");
+        const auto mixPlan = ops::Linear::plan({{width, rank}, rows, ops::LinearEpilogue::HyperMix},
+                                               plan.configuration(), ops::FloatOutput::BFloat16);
+        linear.add(graph, {.input = low, .output = fused, .residual = normalized}, up, mixPlan);
+        if (graph.dispatches().size() != 3 || graph.dispatches().back().pipelineName != "gguf_matrix_u_m16")
+          throw std::runtime_error("expected gguf_matrix_u_m16 fallback in one dispatch");
+      }
       run(backend, graph);
-      check(sameValues(exact, apart, fused, bytes), "matrix hyper mix matches separate up and mix, hidden " +
-                std::to_string(hidden) + ", rows " + std::to_string(rows));
+      check(sameValues(exact, apart, fused, bytes),
+            std::string(added ? "matrix hyper mix" : "matrix hyper mix fallback") +
+                " matches separate up and mix, hidden " + std::to_string(hidden) + ", rows " +
+                std::to_string(rows));
     }
   }
 }

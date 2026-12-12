@@ -163,14 +163,22 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
                                     : recurrentBytes(shape, state),
                               state};
   uint32_t previous = 0;
+  metal::MetalBuffer previousConvolution = buffers.convolutionIn;
   for (const GdnPrefillCapture &capture : captures) {
     if (capture.tokens <= previous || capture.tokens > tokens)
       throw std::invalid_argument("GDN prefill captures are not ascending within its rows");
     previous = capture.tokens;
-    if (capture.tokens < tokens)
+    if (capture.tokens < tokens) {
       requireBytes(capture.convolution, carriedBytes(shape), "GDN captured convolution state");
+      // prefill_gdn_prepare reads conv_state_in and writes conv_state_out concurrently across tokens.
+      if (previousConvolution.overlaps(capture.convolution))
+        throw std::invalid_argument("GDN prefill convolution input and output overlap");
+      previousConvolution = capture.convolution;
+    }
     requireBytes(capture.recurrent, codec.codesLayerBytes, "GDN captured recurrent codes");
   }
+  if (previousConvolution.overlaps(buffers.convolutionOut))
+    throw std::invalid_argument("GDN prefill convolution input and output overlap");
   const bool endCapture = !captures.empty() && captures.back().tokens == tokens;
   const size_t runs = captures.size() - (endCapture ? 1 : 0) + 1;
   const std::string prepare = std::string("prefill_gdn_prepare") + std::string(kernel.suffix);

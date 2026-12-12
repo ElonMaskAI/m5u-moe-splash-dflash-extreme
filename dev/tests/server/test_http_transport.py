@@ -645,6 +645,82 @@ class HttpTransportTests(HarnessTestCase):
         self.assertIs(served.get(timeout=1), new)
         self.assertFalse(slots.admit(excess, None, deadline))
 
+    @mock.patch.object(connections, "Workers")
+    @mock.patch.object(connections, "WaitingConnections")
+    def test_idle_keepalive_with_unread_bytes_is_not_evicted(self, *_):
+        pairs = self._socket_pairs(4)
+        (first, first_client), (second, second_client) = pairs[:2]
+        (third, third_client), (fourth, _) = pairs[2:]
+        for conn in (first, second):
+            conn.settimeout(api.HTTP_KEEPALIVE_TIMEOUT)
+        slots = api.ConnectionSlots(2, None, 1, 0.5)
+        deadline = time.monotonic() + 10.0
+
+        self.assertTrue(slots.admit(first, "first", deadline))
+        self.assertTrue(slots.arrived(first))
+        self.assertTrue(slots.mark_idle_keepalive(first))
+
+        self.assertTrue(slots.admit(second, "second", deadline))
+        self.assertTrue(slots.arrived(second))
+        self.assertTrue(slots.mark_idle_keepalive(second))
+
+        # A pipelined/next request arrives on the oldest keep-alive socket while
+        # the second keep-alive socket remains truly idle.
+        first_client.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+
+        # Admitting a third connection must complete immediately (never blocking
+        # on the keep-alive timeout), skip `first`, and evict truly idle `second`.
+        started = time.monotonic()
+        self.assertTrue(slots.admit(third, "third", deadline))
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertIn(first, slots.holders)
+        self.assertNotIn(second, slots.holders)
+        self.assertFalse(slots.resume_keepalive(second))
+        second_client.settimeout(1.0)
+        self.assertEqual(second_client.recv(1), b"")
+
+        # Once `third` is serving and `first` still has unread bytes, `fourth`
+        # must be refused instead of evicting `first`.
+        third_client.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        self.assertTrue(slots.arrived(third))
+        self.assertFalse(slots.admit(fourth, "fourth", deadline))
+        self.assertTrue(slots.resume_keepalive(first))
+        self.assertEqual(
+            first.recv(4096), b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        )
+
+    def test_pipelined_socket_rfile_skips_idle_keepalive_eviction(self):
+        server_sock, client_sock = self._socket_pairs(1)[0]
+        server_sock.settimeout(api.HTTP_IO_TIMEOUT)
+        rfile = server_sock.makefile("rb")
+        self.addCleanup(rfile.close)
+        # Send two pipelined HTTP/1.1 requests in one write so the second
+        # request is pulled into C `_io.BufferedReader` when reading the first
+        # and kernel FIONREAD drops to 0.
+        client_sock.sendall(
+            b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        )
+        self.assertEqual(rfile.readline(), b"GET /health HTTP/1.1\r\n")
+        self.assertEqual(rfile.readline(), b"Host: localhost\r\n")
+        self.assertEqual(rfile.readline(), b"\r\n")
+
+        handler = object.__new__(api.FrontendHandler)
+        handler.connection = server_sock
+        handler.rfile = rfile
+        self.assertTrue(handler._keepalive_request_buffered())
+        self.assertEqual(server_sock.gettimeout(), api.HTTP_IO_TIMEOUT)
+
+        # Drain the second request; now rfile and socket are both empty and
+        # `_keepalive_request_buffered()` must return False without blocking.
+        self.assertEqual(rfile.readline(), b"GET /health HTTP/1.1\r\n")
+        self.assertEqual(rfile.readline(), b"Host: localhost\r\n")
+        self.assertEqual(rfile.readline(), b"\r\n")
+        started = time.monotonic()
+        self.assertFalse(handler._keepalive_request_buffered())
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(server_sock.gettimeout(), api.HTTP_IO_TIMEOUT)
+
     def _wait_closed(self, connection, seconds):
         deadline = time.monotonic() + seconds
         while connection.fileno() != -1 and time.monotonic() < deadline:

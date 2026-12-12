@@ -2646,6 +2646,16 @@ bool MetalBuffer::sameView(const MetalBuffer &other) const noexcept {
            impl_->lengthBytes == other.impl_->lengthBytes;
 }
 
+bool MetalBuffer::overlaps(const MetalBuffer &other) const noexcept {
+    if (!impl_ || !other.impl_ || !impl_->lengthBytes || !other.impl_->lengthBytes) {
+        return false;
+    }
+    if (impl_ == other.impl_) return true;
+    if (impl_->allocation != other.impl_->allocation) return false;
+    const uint64_t a = impl_->offsetBytes, b = other.impl_->offsetBytes;
+    return a <= b ? (b - a) < impl_->lengthBytes : (a - b) < other.impl_->lengthBytes;
+}
+
 BufferStorage MetalBuffer::storage() const noexcept {
     return impl_ ? impl_->allocation->storage : BufferStorage::Shared;
 }
