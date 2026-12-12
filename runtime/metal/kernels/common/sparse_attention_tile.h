@@ -35,15 +35,25 @@ constant uint SplashSparseSplitBlocks = SPLASH_SPARSE_SPLIT_BLOCKS;
 constant uint SplashSparseMinimumSplits = SPLASH_SPARSE_MINIMUM_SPLITS;
 constant uint SplashSparseBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
 
-template <typename CacheElement> struct SplashSparseStep {
-  // A step's staged keys or values take 8 KiB in every format, which leaves
-  // the 96-row tile's scores and probabilities room in 32 KiB: 32 tokens
-  // staged INT8 or 16 staged BF16.
-  static constexpr constant uint Blocks = sizeof(typename SplashKvFormat<CacheElement>::Staged) == 1 ? 8 : 4;
+// Default G=12 (M=96) INT8 sparse step uses 4 blocks (16 tokens) so
+// SplashSparseScratch fits <= 16 KiB (2 TGs/core on Apple10/M5 Ultra); override
+// with -DSPLASH_SPARSE_INT8_G12_BLOCKS=8u to default to 8 blocks (32 tokens).
+#ifndef SPLASH_SPARSE_INT8_G12_BLOCKS
+#define SPLASH_SPARSE_INT8_G12_BLOCKS 4u
+#endif
+
+template <typename CacheElement, uint M = 0> struct SplashSparseStep {
+  // NVFP4 and BF16 stage 4 blocks (16 tokens); INT8 stages 4 blocks (16 tokens)
+  // for G=12 (M=96) to fit <= 16 KiB and 8 blocks (32 tokens) for G=8 (M=64).
+  static constexpr constant uint Blocks =
+      sizeof(typename SplashKvFormat<CacheElement>::Staged) == 1
+          ? (M == 96 ? SPLASH_SPARSE_INT8_G12_BLOCKS : 8u)
+          : 4u;
   static constexpr constant uint Tokens = Blocks * SplashSparseBlockTokens;
 };
 
-static_assert(SplashSparsePartitionBlocks % SplashSparseStep<int8_t>::Blocks == 0 &&
+static_assert(SplashSparsePartitionBlocks % SplashSparseStep<int8_t, 64>::Blocks == 0 &&
+                  SplashSparsePartitionBlocks % SplashSparseStep<int8_t, 96>::Blocks == 0 &&
                   SplashSparsePartitionBlocks % SplashSparseStep<bfloat>::Blocks == 0 &&
                   SplashSparsePartitionBlocks % SplashSparseStep<SplashKvNvfp4>::Blocks == 0,
               "a partition unit is whole steps of every format");
@@ -86,12 +96,16 @@ inline uint splash_sparse_history_blocks(uint first_position, uint active_rows) 
 
 // The scratch of a sparse tile: the step's list entries and their pages, its
 // staged keys or values [token][dimension] and, for INT8, their scales, and
-// the page loop's scores, probabilities and row statistics. A Located tile
-// keeps its blocks' places apart (splash_sparse_attention_tile), so that the
-// other tiles' scratch is no larger.
-template <typename CacheElement, uint M, uint HeadDim> struct SplashSparseScratch {
-  static constexpr constant uint Blocks = SplashSparseStep<CacheElement>::Blocks;
-  static constexpr constant uint Tokens = SplashSparseStep<CacheElement>::Tokens;
+// the page loop's scores, probabilities and row statistics. When q8q runs on
+// fewer softmax lanes per row than SplashAttentionLanesPerRow (e.g. G=12 at
+// Tokens=16), NeedRowScale holds row_scale[M]; otherwise a 1-float placeholder
+// fits inside the existing 12-byte tail padding after `rescale` at zero cost.
+template <typename CacheElement, uint M, uint HeadDim,
+          uint StepBlocks = SplashSparseStep<CacheElement, M>::Blocks,
+          bool NeedRowScale = false>
+struct SplashSparseScratch {
+  static constexpr constant uint Blocks = StepBlocks;
+  static constexpr constant uint Tokens = Blocks * SplashSparseBlockTokens;
   uint entries[Blocks];
   SplashKvPage pages[Blocks];
   alignas(16) typename SplashKvFormat<CacheElement>::Staged stage[Tokens * HeadDim];
@@ -107,14 +121,23 @@ template <typename CacheElement, uint M, uint HeadDim> struct SplashSparseScratc
   uint ancestors[M];
   uint causal_end[M];
   atomic_uint rescale;
+  float row_scale[NeedRowScale ? M : 1];
 };
 
 static_assert(sizeof(SplashSparseScratch<SplashKvNvfp4, 64, 256>) +
-                      sizeof(uint[SplashSparseStep<SplashKvNvfp4>::Blocks]) <=
+                      sizeof(uint[SplashSparseStep<SplashKvNvfp4, 64>::Blocks]) <=
                   16384,
               "NVFP4 sparse scratch fits 16 KiB");
-static_assert(sizeof(SplashSparseScratch<int8_t, 96, 256>) + sizeof(uint[SplashSparseStep<int8_t>::Blocks]) <= 32768,
-              "INT8 sparse scratch fits 32 KiB");
+static_assert(sizeof(SplashSparseScratch<int8_t, 96, 256, 4, true>) + sizeof(uint[4]) <= 16384,
+              "INT8 G=12 4-block q8q sparse scratch fits 16 KiB");
+static_assert(sizeof(SplashSparseScratch<int8_t, 96, 256, 4, false>) + sizeof(uint[4]) <= 16384,
+              "INT8 G=12 4-block q8 sparse scratch fits 16 KiB");
+static_assert(sizeof(SplashSparseScratch<int8_t, 96, 256, 8, false>) + sizeof(uint[8]) <= 32768,
+              "INT8 G=12 8-block sparse scratch fits 32 KiB");
+static_assert(sizeof(SplashSparseScratch<int8_t, 64, 256>) +
+                      sizeof(uint[SplashSparseStep<int8_t, 64>::Blocks]) <=
+                  32768,
+              "INT8 G=8 sparse scratch fits 32 KiB");
 
 // The place in its page of the block of a step's slot: the block's own, or
 // for a Located tile the one its location names.
@@ -312,29 +335,35 @@ inline void splash_sparse_softmax_lane(
 // step to run, its metadata loads alongside PV; a fourth barrier publishes
 // that metadata and protects PV's stage until the next gather.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim,
-          typename CacheElement, bool Located = false, bool Int8Queries = false>
+          typename CacheElement, bool Located = false, bool Int8Queries = false,
+          uint StepBlocks = SplashSparseStep<CacheElement, RowsPerTile * QueryHeadsPerKVHead>::Blocks,
+          bool NeedRowScale = Int8Queries && (StepBlocks * SplashSparseBlockTokens / 8 != SplashAttentionLanesPerRow)>
 inline void splash_sparse_attention_tile(
     device bfloat *tile_queries, device const SplashKvPage *page_table,
     SplashKvLayer kv, uint kv_head, uint first_position, uint active_rows,
     device const uint *list, uint count, device const uint *locations,
     device const SplashKvPage *location_pages, threadgroup uint *places, uint splits,
     uint split, device float *partials, device float *statistics, ulong slot,
-    threadgroup SplashSparseScratch<CacheElement, RowsPerTile * QueryHeadsPerKVHead, HeadDim> &scratch,
+    threadgroup SplashSparseScratch<CacheElement, RowsPerTile * QueryHeadsPerKVHead, HeadDim, StepBlocks, NeedRowScale> &scratch,
     SplashAttentionTree tree, device const uint *attended, uint thread_index,
     uint min_splits = SplashSparseMinimumSplits, uint split_blocks = SplashSparseSplitBlocks) {
   constexpr ushort M = RowsPerTile * QueryHeadsPerKVHead;
-  constexpr ushort N = SplashSparseStep<CacheElement>::Tokens;
-  constexpr uint Blocks = SplashSparseStep<CacheElement>::Blocks;
+  constexpr uint Blocks = StepBlocks;
+  constexpr ushort N = Blocks * SplashSparseBlockTokens;
   constexpr ushort D = HeadDim;
   constexpr bool Quantized = SplashKvFormat<CacheElement>::TokenScales;
   using Staged = typename SplashKvFormat<CacheElement>::Staged;
   constexpr uint AllRows = (1u << RowsPerTile) - 1u;
   constexpr uint SoftmaxLanes = M * (N / 8);
   constexpr bool TwoSoftmaxPasses = SoftmaxLanes > 256;
+  constexpr uint QuantLanes = M * SplashAttentionLanesPerRow;
+  constexpr bool SharedQueryScale = NeedRowScale;
   static_assert(RowsPerTile <= SPLASH_ATTENTION_BLOCK_ROW_BITS, "an entry has a bit per row");
+  static_assert(SplashSparsePartitionBlocks % Blocks == 0, "a partition unit is whole steps");
+  static_assert(N / 8 == 2 || N / 8 == 4, "a row's softmax lanes are a pair or a quad");
   static_assert(is_same<CacheElement, int8_t>::value || !Int8Queries, "INT8 queries take INT8 keys");
-  static_assert(!Int8Queries || N / 8 == SplashAttentionLanesPerRow,
-                "INT8 query quantization and softmax share each row's lanes");
+  static_assert(!Int8Queries || N / 8 == SplashAttentionLanesPerRow || SharedQueryScale,
+                "INT8 query quantization shares softmax lanes or broadcasts per-row scales");
   static_assert(SoftmaxLanes <= 512, "at most two softmax passes per threadgroup");
   if (!active_rows)
     return;
@@ -351,9 +380,18 @@ inline void splash_sparse_attention_tile(
   float score_scale1 = splash_attention_scale<HeadDim>();
   if constexpr (Int8Queries) {
     queries = reinterpret_cast<device int8_t *>(partials + slot * M * D);
-    score_scale0 *= splash_attention_query_codes<M, HeadDim>(tile_queries, queries, thread_index);
-    if constexpr (TwoSoftmaxPasses)
-      score_scale1 *= splash_attention_query_codes<M, HeadDim>(tile_queries, queries, thread_index + 256);
+    if constexpr (SharedQueryScale) {
+      constexpr uint QuantLoopEnd = (QuantLanes + 31u) / 32u * 32u;
+      for (uint lane = thread_index; lane < QuantLoopEnd; lane += 256u) {
+        const float q_scale = splash_attention_query_codes<M, HeadDim>(tile_queries, queries, lane);
+        if (lane < QuantLanes && lane % SplashAttentionLanesPerRow == 0)
+          scratch.row_scale[lane / SplashAttentionLanesPerRow] = q_scale;
+      }
+    } else {
+      score_scale0 *= splash_attention_query_codes<M, HeadDim>(tile_queries, queries, thread_index);
+      if constexpr (TwoSoftmaxPasses)
+        score_scale1 *= splash_attention_query_codes<M, HeadDim>(tile_queries, queries, thread_index + 256);
+    }
   } else {
     queries = tile_queries;
   }
@@ -463,19 +501,25 @@ inline void splash_sparse_attention_tile(
     splash_sparse_gather<KVHeads, HeadDim, CacheElement, N, Located>(scratch.stage, scratch.entries, scratch.pages,
                                                                       places, addressing, true, thread_index);
     if constexpr (!TwoSoftmaxPasses) {
-      if (thread_index < SoftmaxLanes)
+      if (thread_index < SoftmaxLanes) {
+        float softmax_scale = score_scale0;
+        if constexpr (SharedQueryScale)
+          softmax_scale *= scratch.row_scale[thread_index / (N / 8)];
         splash_sparse_softmax_lane<QueryHeadsPerKVHead, N, HeadDim, Quantized, Score>(
             step_score_tile, scratch.probabilities, scratch.row_max, scratch.row_sum,
             scratch.previous_scale, &scratch.rescale, scratch.key_scales,
-            scratch.value_scales, scratch.entries, scratch.ancestors, scratch.causal_end, score_scale0,
+            scratch.value_scales, scratch.entries, scratch.ancestors, scratch.causal_end, softmax_scale,
             first_position, tree, thread_index);
+      }
     } else {
       for (uint lane = thread_index; lane < SoftmaxLanes; lane += 256) {
-        const float score_scale = lane < 256 ? score_scale0 : score_scale1;
+        float softmax_scale = lane < 256 ? score_scale0 : score_scale1;
+        if constexpr (SharedQueryScale)
+          softmax_scale = splash_attention_scale<HeadDim>() * scratch.row_scale[lane / (N / 8)];
         splash_sparse_softmax_lane<QueryHeadsPerKVHead, N, HeadDim, Quantized, Score>(
             step_score_tile, scratch.probabilities, scratch.row_max, scratch.row_sum,
             scratch.previous_scale, &scratch.rescale, scratch.key_scales,
-            scratch.value_scales, scratch.entries, scratch.ancestors, scratch.causal_end, score_scale,
+            scratch.value_scales, scratch.entries, scratch.ancestors, scratch.causal_end, softmax_scale,
             first_position, tree, lane);
       }
     }

@@ -738,6 +738,44 @@ inline void indexer_fast_threshold(threadgroup atomic_uint *hist, threadgroup ui
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
+// Histograms `complete` scores with coalesced uint4 loads and simd-folded zero-skip.
+template <uint Threads, bool FilterPrefix>
+inline void indexer_histogram_pass(device const float *s, uint complete, uint bins, uint shift, uint prefix,
+                                   uint prefix_mask, threadgroup IndexerSelectScratch &x, uint tid, uint lane) {
+  for (uint i = tid; i < bins; i += Threads) atomic_store_explicit(&x.histogram[i], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const bool aligned = (reinterpret_cast<ulong>(s) & 15u) == 0;
+  const uint quads = complete / 4;
+  uint zeros = 0;
+  const auto tally = [&](uint v) {
+    if (v == 0u) {
+      if (!FilterPrefix || prefix == 0u) ++zeros;
+    } else if (!FilterPrefix || (v & prefix_mask) == prefix) {
+      atomic_fetch_add_explicit(&x.histogram[(v >> shift) & (bins - 1)], 1u, memory_order_relaxed);
+    }
+  };
+  if (aligned) {
+    device const uint4 *s4 = reinterpret_cast<device const uint4 *>(s);
+    for (uint q = tid; q < quads; q += Threads) {
+      const uint4 vals = s4[q];
+      if ((vals.x | vals.y | vals.z | vals.w) == 0u) {
+        if (!FilterPrefix || prefix == 0u) zeros += 4;
+      } else {
+#pragma unroll
+        for (uint c = 0; c < 4; ++c) tally(vals[c]);
+      }
+    }
+    const uint tail = quads * 4 + tid;
+    if (tail < complete) tally(as_type<uint>(s[tail]));
+  } else {
+    for (uint b = tid; b < complete; b += Threads) tally(as_type<uint>(s[b]));
+  }
+  zeros = simd_sum(zeros);
+  if (lane == 0 && zeros)
+    atomic_fetch_add_explicit(&x.histogram[0], zeros, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
 // Words [0, words) of the bitmap of a row with `complete` complete blocks,
 // whose scores `s` holds.
 template <uint Threads>
@@ -754,13 +792,10 @@ inline void indexer_select_row(device const float *s, uint complete, uint words,
     }
     return;
   }
-  // Pass 1: top 12 bits histogram over `s`.
-  for (uint i = tid; i < kBins; i += Threads) atomic_store_explicit(&x.histogram[i], 0u, memory_order_relaxed);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  // Pass 1: top 12 bits histogram over `s` with coalesced uint4 loads and zero-skip.
   constexpr uint kShift0 = 31 - kSelectBits;
-  for (uint b = tid; b < complete; b += Threads)
-    atomic_fetch_add_explicit(&x.histogram[(as_type<uint>(s[b]) >> kShift0) & (kBins - 1)], 1u, memory_order_relaxed);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const bool aligned = (reinterpret_cast<ulong>(s) & 15u) == 0;
+  indexer_histogram_pass<Threads, false>(s, complete, kBins, kShift0, 0u, 0u, x, tid, lane);
   indexer_threshold<Threads>(x, kBins, top_blocks, tid, lane, sg);
   const uint bin0 = x.threshold[0];
   uint prefix = bin0 << kShift0;
@@ -777,18 +812,77 @@ inline void indexer_select_row(device const float *s, uint complete, uint words,
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint per = (words + kSimdgroups - 1) / kSimdgroups;
     const uint w0 = min(sg * per, words), w1 = min(w0 + per, words);
-    for (uint w = w0; w < w1; ++w) {
+    const uint full_words = aligned ? min(w1, complete / 32u) : w0;
+    uint w = w0;
+    for (; w + 4u <= full_words; w += 4u) {
+      const uint sub = lane >> 3;
+      const uint nib_lane = lane & 7u;
+      const uint base_b = (w + sub) * 32u + nib_lane * 4u;
+      const uint4 vals = reinterpret_cast<device const uint4 *>(s + w * 32u)[lane];
+      uint nibble = 0u;
+      uint eq_nibble = 0u;
+      if (bin0 == 0u || (vals.x | vals.y | vals.z | vals.w) != 0u) {
+#pragma unroll
+        for (uint c = 0; c < 4; ++c) {
+          const uint v = vals[c];
+          if (bin0 > 0u && v == 0u) continue;
+          const uint top = (v >> kShift0) & (kBins - 1);
+          if (top < bin0) continue;
+          if (all || top > bin0) nibble |= 1u << c;
+          if (!all && top == bin0) eq_nibble |= 1u << c;
+        }
+      }
+      uint wpart = nibble << (nib_lane * 4u);
+      wpart |= simd_shuffle_xor(wpart, 1u);
+      wpart |= simd_shuffle_xor(wpart, 2u);
+      wpart |= simd_shuffle_xor(wpart, 4u);
+      if (nib_lane == 0u) bits[w + sub] = wpart;
+      if (!all) {
+        const uint eq_cnt = popcount(eq_nibble);
+        if (simd_any(eq_cnt != 0u)) {
+          const uint eq_incl = simd_prefix_inclusive_sum(eq_cnt);
+          uint base = 0u;
+          if (lane == 31u)
+            base = atomic_fetch_add_explicit(&x.candidate_count, eq_incl, memory_order_relaxed);
+          base = simd_broadcast(base, 31u) + (eq_incl - eq_cnt);
+          while (eq_nibble != 0u) {
+            const uint c = ctz(eq_nibble);
+            eq_nibble &= eq_nibble - 1u;
+            x.candidates[base] = vals[c];
+            x.candidate_blocks[base] = base_b + c;
+            ++base;
+          }
+        }
+      }
+    }
+    for (; w < w1; ++w) {
       const uint b = w * 32 + lane;
       const uint v = b < complete ? as_type<uint>(s[b]) : 0u;
-      const uint top = (v >> kShift0) & (kBins - 1);
-      const bool take = b < complete && (all ? top >= bin0 : top > bin0);
+      bool take = false;
+      bool eq = false;
+      if (b < complete && (bin0 == 0u || v != 0u)) {
+        const uint top = (v >> kShift0) & (kBins - 1);
+        if (top >= bin0) {
+          take = all || top > bin0;
+          eq = !all && top == bin0;
+        }
+      }
       uint word = uint(static_cast<simd_vote::vote_t>(simd_ballot(take)));
       if (w == complete / 32) word |= 1u << (complete % 32);
       if (lane == 0) bits[w] = word;
-      if (!all && b < complete && top == bin0) {
-        const uint idx = atomic_fetch_add_explicit(&x.candidate_count, 1u, memory_order_relaxed);
-        x.candidates[idx] = v;
-        x.candidate_blocks[idx] = b;
+      if (!all) {
+        const uint eq_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(eq)));
+        if (eq_mask) {
+          uint base = 0;
+          if (lane == 0)
+            base = atomic_fetch_add_explicit(&x.candidate_count, popcount(eq_mask), memory_order_relaxed);
+          base = simd_broadcast_first(base);
+          if (eq) {
+            const uint idx = base + popcount(eq_mask & ((1u << lane) - 1u));
+            x.candidates[idx] = v;
+            x.candidate_blocks[idx] = b;
+          }
+        }
       }
     }
     if (all) return;
@@ -827,14 +921,7 @@ inline void indexer_select_row(device const float *s, uint complete, uint words,
     for (int high = 30 - int(kSelectBits); high >= 0 && !all; high -= int(kSelectBits)) {
       const uint width = min(kSelectBits, uint(high) + 1), shift = uint(high) + 1 - width;
       const uint bins = 1u << width;
-      for (uint i = tid; i < bins; i += Threads) atomic_store_explicit(&x.histogram[i], 0u, memory_order_relaxed);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      for (uint b = tid; b < complete; b += Threads) {
-        const uint v = as_type<uint>(s[b]);
-        if ((v & prefix_mask) == prefix)
-          atomic_fetch_add_explicit(&x.histogram[(v >> shift) & (bins - 1)], 1u, memory_order_relaxed);
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
+      indexer_histogram_pass<Threads, true>(s, complete, bins, shift, prefix, prefix_mask, x, tid, lane);
       indexer_threshold<Threads>(x, bins, wanted, tid, lane, sg);
       prefix |= x.threshold[0] << shift;
       prefix_mask |= (bins - 1) << shift;

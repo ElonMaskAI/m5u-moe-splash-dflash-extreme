@@ -379,7 +379,8 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
   const ops::Linear &target = operators_.decodeLinear();
   const ops::Projection &vocabularyProjection = head(step.vocabulary);
   ops::PreparedInput afterHead{};
-  if (rows <= ops::kMaximumStagedRows) {
+  if (rows <= ops::kMaximumDecodeTileRows ||
+      (rows <= ops::kMaximumStagedRows && !target.supportsWideMatrixHead(vocabularyProjection, rows))) {
     const ops::LinearPlan headPlan = target.plan(vocabularyProjection, rows);
     const ops::PreparedInput finalHidden = ops::Normalization::addRms(
         graph, buffers.hidden[weights_.layout.layers & 1], weights_.finalNorm,
@@ -387,10 +388,17 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
     afterHead = target.add(
         graph, {.input = buffers.finalHidden, .output = buffers.logits, .scratch = scratch, .prepared = finalHidden},
         vocabularyProjection, headPlan);
+  } else if (target.supportsWideMatrixHead(vocabularyProjection, rows) &&
+             target.wideMatrixHeadFits(vocabularyProjection, rows, scratch)) {
+    // Weight-stationary single-pass multi-group decode matrix head (`grid.z == 1`):
+    // streams the shared target vocabulary head once across 65..256 draft rows.
+    ops::Normalization::addRms(
+        graph, buffers.hidden[weights_.layout.layers & 1], weights_.finalNorm,
+        buffers.finalHidden, layout.hiddenSize, rows, scratch, ops::LinearInput::Plain);
+    target.addWideMatrixHead(graph, buffers.finalHidden, vocabularyProjection, buffers.logits, rows, scratch);
   } else {
-    // At 17-32 lanes (136-256 draft rows), the fp32 vocabulary head runs in
-    // decode-tile passes of at most kMaximumDecodeTileRows (64 rows), matching
-    // QwenTarget::addHead so fp32 logits stay on the decode tiles.
+    // Apple9 or fallback: run the vocabulary head in decode-tile passes of at most
+    // kMaximumDecodeTileRows (64 rows).
     ops::Normalization::addRms(
         graph, buffers.hidden[weights_.layout.layers & 1], weights_.finalNorm,
         buffers.finalHidden, layout.hiddenSize, rows, scratch, ops::LinearInput::Plain);

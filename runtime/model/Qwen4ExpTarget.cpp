@@ -100,7 +100,10 @@ Qwen4ExpTarget::Qwen4ExpTarget(const Qwen4ExpWeights &weights, const QwenTargetG
                                metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
                                uint32_t prefillChunks)
     : QwenTarget(weights, geometry, backend, operators), weights_(weights),
-      steps_(weights, geometry_, backend, prefillChunks) {
+      steps_(weights, geometry_, backend, prefillChunks),
+      lastTileLayouts_(backend_.allocateBuffer(
+          uint64_t{prefillChunks} * ExecutionLimits::maximumBatchWidth * sizeof(SplashLaneRows),
+          metal::BufferStorage::Shared, "qwen4-last-tile-layouts")) {
   static_assert(Qwen4ExpLayout{}.relativeAttention().empty(),
                 "the layout states the attention its target's layers run");
   const LayerLoop loop = weights.layout.loop();
@@ -116,7 +119,11 @@ Qwen4ExpTarget::Qwen4ExpTarget(const Qwen4ExpWeights &weights, const QwenTargetG
   requireDraftRows(false, false);
 }
 
-QwenTargetScratchBytes Qwen4ExpTarget::allocatedScratchBytes() const noexcept { return steps_.allocatedBytes(); }
+QwenTargetScratchBytes Qwen4ExpTarget::allocatedScratchBytes() const noexcept {
+  QwenTargetScratchBytes bytes = steps_.allocatedBytes();
+  bytes.prefill += lastTileLayouts_.allocatedBytes();
+  return bytes;
+}
 
 std::vector<uint32_t> Qwen4ExpTarget::verifyTableRows(const ops::LaneRows &rows) const {
   return steps_.verifyPleRows(rows);
@@ -137,6 +144,7 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
     step.singleStep = steps.size() == 1;
     step.rangeFirst = layers.first;
     step.rangeEnd = layers.end;
+    step.chunkIndex = index;
     if (const QwenTargetDecodeBuffers *d = step.decode) {
       // A decode step's inputs are its lanes' (prepareVerifyLane,
       // addVerifyInput): the QSA blocks a lane's rows may complete from its
@@ -165,38 +173,39 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
 
 ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWeights &hyper,
                                           metal::MetalBuffer output, bool combines,
-                                          const ops::Projection *next) const {
+                                          const ops::Projection *next, uint32_t rows) const {
+  const uint32_t mixRows = rows ? rows : step.rows;
   const Qwen4Scratch &h = step.scratch;
   const ops::LinearScratch scratch = step.buffers.linearScratch;
   const ops::Linear &linear = this->linear(step);
   const ops::HyperShape hs = hyperShape(geometry_);
   ops::HyperConnection::addNorm(step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs,
-                                step.rows, combines ? h.branch : metal::MetalBuffer{});
+                                mixRows, combines ? h.branch : metal::MetalBuffer{});
   // The down projection's plan runs the low step as its epilogue where its
   // tile takes it and the up projection reads the low rows plain: the low
   // step of its own took 1.0 us a mix at 16 rows on a 16-core M5 Pro, its
   // dispatch. Else it runs apart, into the up projection's table where that
   // reads one.
-  const ops::LinearPlan downPlan = linear.plan(hyper.down, step.rows), upPlan = linear.plan(hyper.up, step.rows);
+  const ops::LinearPlan downPlan = linear.plan(hyper.down, mixRows), upPlan = linear.plan(hyper.up, mixRows);
   const bool lowInDown =
       upPlan.input() == ops::LinearInput::Plain && ops::Linear::takesHyperLow(downPlan, hyper.down);
   linear.add(step.graph, {.input = h.normalized, .output = h.low, .scratch = scratch}, hyper.down,
-             lowInDown ? linear.plan(hyper.down, step.rows, ops::LinearEpilogue::HyperLow) : downPlan);
+             lowInDown ? linear.plan(hyper.down, mixRows, ops::LinearEpilogue::HyperLow) : downPlan);
   ops::PreparedInput prepared =
       lowInDown ? ops::PreparedInput{}
-                : ops::HyperConnection::addLow(step.graph, h.low, hs, step.rows, scratch, upPlan.input());
-  const ops::LinearInput nextInput = next ? linear.plan(*next, step.rows).input() : ops::LinearInput::Plain;
+                : ops::HyperConnection::addLow(step.graph, h.low, hs, mixRows, scratch, upPlan.input());
+  const ops::LinearInput nextInput = next ? linear.plan(*next, mixRows).input() : ops::LinearInput::Plain;
   if (linear.tryAddHyperMix(step.graph, hyper.up, upPlan, h.low, h.normalized, output, hs, nextInput)) return {};
   if (nextInput == ops::LinearInput::Plain && ops::Linear::takesHyperMix(upPlan, hyper.up)) {
     linear.add(step.graph,
                {.input = h.low, .output = std::move(output), .residual = h.normalized, .scratch = scratch,
                 .prepared = std::move(prepared)},
-               hyper.up, linear.plan(hyper.up, step.rows, ops::LinearEpilogue::HyperMix));
+               hyper.up, linear.plan(hyper.up, mixRows, ops::LinearEpilogue::HyperMix));
     return {};
   }
   linear.add(step.graph, {.input = h.low, .output = h.gate, .scratch = scratch, .prepared = std::move(prepared)},
              hyper.up, upPlan);
-  return ops::HyperConnection::addMix(step.graph, h.normalized, h.gate, std::move(output), hs, step.rows, scratch,
+  return ops::HyperConnection::addMix(step.graph, h.normalized, h.gate, std::move(output), hs, mixRows, scratch,
                                       nextInput);
 }
 
@@ -218,6 +227,27 @@ bool Qwen4ExpTarget::defersCombine(const PrefillStep &step, uint32_t index) cons
   return !readsStreams && (geometry_.draftReadsNextMix || !geometry_.captureSlot(index));
 }
 
+void Qwen4ExpTarget::planLastLayerRows(PrefillStep &step, uint32_t index) const {
+  step.readRows.clear();
+  if (step.decode || index + 1 != applications_.size() || !attends(index) || loops(index) ||
+      step.rows < GGUF_PREFILL_ROWS || step.sequences.size() >= step.rows)
+    return;
+  const bool lastLayerCaptured =
+      geometry_.captureSlot(index).has_value() &&
+      std::ranges::any_of(step.sequences, [](const QwenTargetPrefillSequence &s) { return s.captureCount != 0; });
+  const bool allIntermediate =
+      !step.sequences.empty() &&
+      std::ranges::all_of(step.sequences, [](const QwenTargetPrefillSequence &s) {
+        return uint64_t{s.chunk.committed_tokens} + s.rows < s.request.tokens.size();
+      });
+  if (lastLayerCaptured || !allIntermediate) return;
+  for (const QwenTargetPrefillSequence &sequence : step.sequences)
+    step.readRows.push_back(sequence.rowBegin + sequence.rows - 1);
+  if (step.moe)
+    step.moe = operators_.moe(geometry_.moeShape(), geometry_.moeRouterFormat, step.outputRows(),
+                              ops::StepKind::Prefill);
+}
+
 void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
   const Qwen4Scratch &h = step.scratch;
@@ -229,6 +259,7 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
     return rowsOf<uint16_t>(buffer, begin, count, width);
   };
   const Qwen4ExpLayerWeights &layer = *applications_[index];
+  planLastLayerRows(step, index);
   addLoop(step, index);
   if (layer.ple) {
     const Qwen4PleWeights &ple = *layer.ple;
@@ -275,11 +306,22 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
         if constexpr (std::is_same_v<std::remove_cvref_t<decltype(mixer)>, QwenGdnWeights>)
           addPrefillMixer(step, mixer, input, {h.branch, {}});
         else
-          addPrefillMixer(step, mixer, input, {h.branch, {}},
+          addPrefillMixer(step, mixer, input, {h.branch, step.readRows.empty() ? metal::MetalBuffer{} : h.zeros},
                           step.decode ? addDecodeQsa(step, *layer.indexer) : addPrefillQsa(step, *layer.indexer));
       },
       layer.mixer);
-  addMix(step, layer.ffnHyper, b.normalized, true);
+  if (!step.readRows.empty()) {
+    const uint32_t streamWords = 2 * geometry_.streamWidth();
+    const uint32_t weightWords = 2 * geometry_.hyperConnections;
+    for (uint32_t row = 0; row < step.readRows.size(); ++row) {
+      if (step.readRows[row] == row) continue;
+      ops::RowCopy::add(step.graph, h.streams, {step.readRows[row], streamWords, 0}, h.streams, {row, streamWords, 0},
+                        1, streamWords);
+      ops::RowCopy::add(step.graph, h.weights, {step.readRows[row], weightWords, 0}, h.weights, {row, weightWords, 0},
+                        1, weightWords);
+    }
+  }
+  addMix(step, layer.ffnHyper, b.normalized, true, nullptr, step.outputRows());
   ops::MoE::addRouting(step.graph, step.ffn, layer.ffn, *step.moe);
 }
 
@@ -347,7 +389,8 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
   const Qwen4Scratch &h = step.scratch;
   ops::MoE::addRouted(step.graph, step.ffn, applications_[index]->ffn, *step.moe);
   if (!defersCombine(step, index))
-    ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyperShape(geometry_), step.rows);
+    ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyperShape(geometry_),
+                                     step.outputRows());
   // The draft reads a decode step's every row of the layers it captures: the
   // mean of their streams, unless it reads the next layer's mix
   // (addPrefillLayer).
@@ -363,17 +406,36 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
   });
 }
 
+bool Qwen4ExpTarget::supportsDecodeGreedyHead(uint32_t rows, ops::LinearScratch scratch) const noexcept {
+  const ops::Linear &decode = operators_.decodeLinear();
+  return supportsGreedyFinal(decode, rows) && decode.greedyArgmaxHeadFits(vocabularyProjection(), rows, scratch);
+}
+
 // A decode step's head reads every row of the final mix, which takes the
 // table the head's plan reads where it runs in one pass (addHead).
 metal::MetalBuffer Qwen4ExpTarget::addPrefillEnd(PrefillStep &step) const {
   const bool combines = defersCombine(step, geometry_.layers - 1);
   if (const QwenTargetDecodeBuffers *d = step.decode) {
+    const ops::Linear &decode = linear(step);
+    if (d->greedyArgmax && d->argmaxValues && d->argmaxIndices && d->argmaxScratch &&
+        decode.supportsGreedyArgmaxHead(vocabularyProjection(), step.rows) &&
+        decode.greedyArgmaxHeadFits(vocabularyProjection(), step.rows, step.buffers.linearScratch)) {
+      addMix(step, weights_.finalHyper, d->finalHidden, combines, nullptr);
+      addGreedyFinal(step.graph, decode, d->finalHidden, d->argmaxValues, d->argmaxIndices, d->argmaxScratch,
+                     step.rows, step.buffers.linearScratch, d->outputTokens);
+      return d->finalHidden;
+    }
     const ops::Projection *head = step.rows <= ops::kMaximumDecodeTileRows ? &vocabularyProjection() : nullptr;
-    addHead(step.graph, linear(step), d->finalHidden, d->logits, step.rows, step.buffers.linearScratch,
+    addHead(step.graph, decode, d->finalHidden, d->logits, step.rows, step.buffers.linearScratch,
             addMix(step, weights_.finalHyper, d->finalHidden, combines, head));
     return d->finalHidden;
   }
-  addMix(step, weights_.finalHyper, step.buffers.hidden[1], combines);
+  if (step.readRows.empty()) {
+    addMix(step, weights_.finalHyper, step.buffers.hidden[1], combines);
+  } else {
+    addMix(step, weights_.finalHyper, step.buffers.hidden[0], combines, nullptr, step.outputRows());
+    addReadRows(step, step.buffers.hidden[0], step.buffers.hidden[1]);
+  }
   return step.buffers.hidden[1];
 }
 
@@ -424,6 +486,14 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
   std::vector<ops::AttentionBlocks> blocks(step.sequences.size());
   std::vector<ops::BlockListRows> sparseRows;
   uint32_t lists = 0;
+  const bool lastTilesOnly = !step.readRows.empty();
+  SplashLaneRows *const lastTileRows =
+      lastTilesOnly && sparse
+          ? static_cast<SplashLaneRows *>(lastTileLayouts_.contents()) +
+                uint64_t{step.chunkIndex} * ExecutionLimits::maximumBatchWidth
+          : nullptr;
+  if (lastTileRows)
+    std::memset(lastTileRows, 0, ExecutionLimits::maximumBatchWidth * sizeof(SplashLaneRows));
   for (size_t index = 0; index < step.sequences.size(); ++index) {
     const QwenTargetPrefillSequence &sequence = step.sequences[index];
     const metal::MetalBuffer keys = u16Rows(h.qsaKeys, sequence, keyWidth);
@@ -438,15 +508,39 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
       ops::BlockIndexer::addPending(step.graph, keys, pending, steps_.qsaPending(capture.auxiliary, layer),
                                     rows.firstPosition, capture.row);
     if (!ops::BlockIndexer::sparse(rows.firstPosition, sequence.rows, topBlocks)) continue;
-    ops::BlockIndexer::addSelect(step.graph, u16Rows(h.qsaQueries, sequence, queryWidth), h.qsaScores, h.scoreRows,
-                                 rowsOf<uint32_t>(h.qsaMask, sequence.rowBegin, sequence.rows, h.maskWords), rows);
-    blocks[index] = {h.qsaLists, h.qsaListCounts, h.listStride, lists};
-    sparseRows.push_back({static_cast<uint32_t>(index), sequence.rows, rows.firstPosition, lists});
-    lists += step.attention->sequences()[index].tiles();
+    const auto &attentionSequence = step.attention->sequences()[index];
+    const uint32_t tiles = attentionSequence.tiles();
+    if (lastTilesOnly) {
+      const uint32_t tileRowBegin = attentionSequence.lastTileRowBegin();
+      const uint32_t tileRowCount = sequence.rows - tileRowBegin;
+      const uint32_t tileFirstPosition = rows.firstPosition + tileRowBegin;
+      const ops::IndexerSequence tileRows{tileRowCount, tileFirstPosition, sequence.indexTable,
+                                          step.indexOffsets[layer], topBlocks, h.maskWords, h.scoreStride};
+      ops::BlockIndexer::addSelect(
+          step.graph, rowsOf<uint16_t>(h.qsaQueries, sequence.rowBegin + tileRowBegin, tileRowCount, queryWidth),
+          h.qsaScores, h.scoreRows,
+          rowsOf<uint32_t>(h.qsaMask, sequence.rowBegin + tileRowBegin, tileRowCount, h.maskWords), tileRows);
+      blocks[index] = {h.qsaLists, h.qsaListCounts, h.listStride, lists};
+      sparseRows.push_back({static_cast<uint32_t>(index), tileRowCount, tileFirstPosition, lists + tiles - 1});
+      lastTileRows[index] = {sequence.rowBegin + tileRowBegin, tileRowCount};
+    } else {
+      ops::BlockIndexer::addSelect(step.graph, u16Rows(h.qsaQueries, sequence, queryWidth), h.qsaScores, h.scoreRows,
+                                   rowsOf<uint32_t>(h.qsaMask, sequence.rowBegin, sequence.rows, h.maskWords), rows);
+      blocks[index] = {h.qsaLists, h.qsaListCounts, h.listStride, lists};
+      sparseRows.push_back({static_cast<uint32_t>(index), sequence.rows, rows.firstPosition, lists});
+    }
+    lists += tiles;
   }
-  if (!sparseRows.empty())
-    ops::PagedAttention::addBlockLists(step.graph, h.qsaMask, h.maskWords, sparseRows, {b.laneRows, step.rows},
+  if (!sparseRows.empty()) {
+    const metal::MetalBuffer layout =
+        lastTilesOnly
+            ? backend_.view(lastTileLayouts_,
+                            uint64_t{step.chunkIndex} * ExecutionLimits::maximumBatchWidth * sizeof(SplashLaneRows),
+                            ExecutionLimits::maximumBatchWidth * sizeof(SplashLaneRows))
+            : b.laneRows;
+    ops::PagedAttention::addBlockLists(step.graph, h.qsaMask, h.maskWords, sparseRows, {layout, step.rows},
                                        {h.qsaLists, h.qsaListCounts, h.listStride, 0});
+  }
   return blocks;
 }
 
@@ -655,7 +749,9 @@ std::unique_ptr<QwenTarget> makeQwenTarget(const Qwen4ExpWeights &weights, const
 
 QwenTargetScratchBytes qwenTargetScratchBytes(const Qwen4ExpLayout &layout, const QwenTargetGeometry &geometry,
                                               uint32_t prefillChunks, uint64_t tableRowBytes) {
-  return Qwen4Steps::scratchBytes(geometry, tableRowBytes, prefillChunks, layout.looped());
+  QwenTargetScratchBytes bytes = Qwen4Steps::scratchBytes(geometry, tableRowBytes, prefillChunks, layout.looped());
+  bytes.prefill += uint64_t{prefillChunks} * ExecutionLimits::maximumBatchWidth * sizeof(SplashLaneRows);
+  return bytes;
 }
 
 // A stage takes a prefill chunk's table rows, pleHeads() for each of its

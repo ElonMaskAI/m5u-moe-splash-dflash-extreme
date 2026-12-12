@@ -134,8 +134,8 @@ void testContract() {
               zeroFallback.sparseSplitBlocks() == SPLASH_SPARSE_SPLIT_BLOCKS,
           "zero sparse split parameters did not fall back to ABI defaults");
   const auto highCoreTile1 = sparsePlan(4096, 8, 64, 24, 512);
-  require(highCoreTile1.sparseMinSplits() == 32 && highCoreTile1.sparseSplitBlocks() == 24 &&
-              highCoreTile1.sequences()[0].splits == 32,
+  require(highCoreTile1.sparseMinSplits() == 40 && highCoreTile1.sparseSplitBlocks() == 24 &&
+              highCoreTile1.sequences()[0].splits == 40,
           "sparse tile=1 plan did not apply high-core sparse split parameters");
   const auto highCoreTile2 = sparsePlan(4096, 16, 64, 24, 512);
   require(highCoreTile2.sparseMinSplits() == 32 && highCoreTile2.sparseSplitBlocks() == 24 &&
@@ -1265,6 +1265,319 @@ void testSparseSplitParams(id<MTLDevice> device, id<MTLCommandQueue> queue,
   }
 }
 
+// Verify INT8 KV store bit-identity on finite rows and canonical NaN-scale
+// propagation on rows containing a single NaN or +/-Inf dimension.
+void testInt8StoreNonFinite(id<MTLDevice> device, id<MTLCommandQueue> queue,
+                            id<MTLLibrary> library) {
+  struct StoreVariant {
+    const char *pipelineName;
+    uint32_t kvHeads;
+    uint32_t headDim;
+    bool valuesTokenMajor;
+  };
+  constexpr std::array<StoreVariant, 4> variants{{
+      {"test_staged_kv_store_q8", 4, 256, false},
+      {"test_staged_kv_store_q8_kv2_g8", 2, 256, false},
+      {"test_staged_kv_store_q8_kv4_d128", 4, 128, false},
+      {"test_staged_kv_store_q8_kv2_vt", 2, 256, true},
+  }};
+  constexpr uint32_t kCommitted = 25;
+  constexpr uint32_t kActiveRows = 10;
+  constexpr uint32_t kCanonicalNanBits = 0x7fc00000u;
+
+  for (const StoreVariant &variant : variants) {
+    id<MTLComputePipelineState> store =
+        makePipeline(device, library, variant.pipelineName);
+    Layout layout{
+        .attentionLayers = kLayer + 1,
+        .kvHeads = variant.kvHeads,
+        .headDimension = variant.headDim,
+        .format = Format::Int8,
+        .valuesTokenMajor = variant.valuesTokenMajor,
+        .reads = variant.valuesTokenMajor ? Reads::SelectedBlocks : Reads::EveryPage,
+    };
+    const uint32_t pages = (kCommitted + kActiveRows + kPageTokens - 1) / kPageTokens;
+    const auto spread = HostKvExtents::spread(pages + 2);
+    std::vector<id<MTLBuffer>> extents;
+    std::vector<HostKvExtents::Extent> views;
+    for (uint32_t extent = 0; extent < spread.extents; ++extent) {
+      extents.push_back(makeBuffer(
+          device, HostKvExtents::extentBytes(layout, spread.extentPages)));
+      views.push_back({static_cast<std::byte *>(extents.back().contents),
+                       extents.back().gpuAddress});
+    }
+    HostKvExtents pool(layout, spread.extentPages, std::move(views));
+    const std::vector<uint32_t> pageTable =
+        HostKvExtents::mixedPages(spread, pages, kCommitted + kActiveRows + variant.kvHeads);
+    id<MTLBuffer> pageTableBuffer = makeBuffer(device, pages * sizeof(SplashKvPage));
+    pool.writeTable(pageTable, pageTableBuffer.contents);
+
+    const uint64_t stagedElements =
+        uint64_t{variant.kvHeads} * kStride * variant.headDim;
+    id<MTLBuffer> stagedKeys = makeBuffer(device, stagedElements * sizeof(BFloat16Bits));
+    id<MTLBuffer> stagedValues = makeBuffer(device, stagedElements * sizeof(BFloat16Bits));
+    id<MTLBuffer> layoutBuffer = makeBuffer(device, sizeof(SplashLaneRows));
+    *static_cast<SplashLaneRows *>(layoutBuffer.contents) = {0, kActiveRows};
+
+    auto *keys = static_cast<BFloat16Bits *>(stagedKeys.contents);
+    auto *values = static_cast<BFloat16Bits *>(stagedValues.contents);
+    const auto setKey = [&](uint32_t head, uint32_t row, uint32_t dim, BFloat16Bits bits) {
+      keys[(uint64_t{head} * kStride + row) * variant.headDim + dim] = bits;
+    };
+    const auto setValue = [&](uint32_t head, uint32_t row, uint32_t dim, BFloat16Bits bits) {
+      values[(uint64_t{head} * variant.headDim + dim) * kStride + row] = bits;
+    };
+    const auto fillFinite127 = [&](uint32_t head, uint32_t row, bool writeKeys, int sign) {
+      for (uint32_t dim = 0; dim < variant.headDim; ++dim) {
+        int val = 0;
+        if (dim == 0)
+          val = 127 * sign;
+        else if (dim + 1 == variant.headDim)
+          val = -127 * sign;
+        else
+          val = (int(dim % 253) - 126) * sign;
+        const BFloat16Bits bits = floatToBFloat16(float(val));
+        if (writeKeys) setKey(head, row, dim, bits);
+        else setValue(head, row, dim, bits);
+      }
+    };
+    const auto fillFinite254 = [&](uint32_t head, uint32_t row, bool writeKeys) {
+      for (uint32_t dim = 0; dim < variant.headDim; ++dim) {
+        int val = 0;
+        if (dim == 33) val = -254;
+        else if (dim == 0) val = 128;
+        else if (dim + 1 == variant.headDim) val = 64;
+        else val = (dim % 2) ? -32 : 0;
+        const BFloat16Bits bits = floatToBFloat16(float(val));
+        if (writeKeys) setKey(head, row, dim, bits);
+        else setValue(head, row, dim, bits);
+      }
+    };
+
+    // Row 0: signed +/-0.0 finite row.
+    for (uint32_t dim = 0; dim < variant.headDim; ++dim) {
+      setKey(0, 0, dim, dim % 2 ? BFloat16Bits{0x8000} : BFloat16Bits{0x0000});
+      setValue(0, 0, dim, dim % 2 ? BFloat16Bits{0x0000} : BFloat16Bits{0x8000});
+    }
+    // Row 1: exact max = 127.0f finite row.
+    fillFinite127(0, 1, true, 1);
+    fillFinite127(0, 1, false, -1);
+    // Row 2: multi-simdgroup max = 254.0f finite row.
+    fillFinite254(0, 2, true);
+    fillFinite254(0, 2, false);
+    // Row 3: max finite bfloat16 (0x7f7f / 0xff7f) must remain finite.
+    for (uint32_t dim = 0; dim < variant.headDim; ++dim) {
+      setKey(0, 3, dim, BFloat16Bits{0x8000});
+      setValue(0, 3, dim, BFloat16Bits{0x0000});
+    }
+    setKey(0, 3, variant.headDim - 1, BFloat16Bits{0x7f7f});
+    setValue(0, 3, 31, BFloat16Bits{0xff7f});
+    // Row 4: Key has quiet NaN (0x7fc0) with all other dims +0.0f; Value finite (max 127).
+    setKey(0, 4, 7, BFloat16Bits{0x7fc0});
+    fillFinite127(0, 4, false, 1);
+    // Row 5: Key has signaling NaN (0x7f81) in last simdgroup with finite dims; Value all 0.0f.
+    for (uint32_t dim = 0; dim < variant.headDim; ++dim)
+      setKey(0, 5, dim, floatToBFloat16(127.0f));
+    setKey(0, 5, variant.headDim - 1, BFloat16Bits{0x7f81});
+    // Row 6: Key has +Inf (0x7f80) with other dims +0.0f; Value finite (max 254).
+    setKey(0, 6, 65, BFloat16Bits{0x7f80});
+    fillFinite254(0, 6, false);
+    // Row 7: Key has -Inf (0xff80) beside finite dims; Value has -NaN (0xffc0) with other dims 0.0f.
+    for (uint32_t dim = 0; dim < variant.headDim; ++dim)
+      setKey(0, 7, dim, floatToBFloat16(127.0f));
+    setKey(0, 7, 0, BFloat16Bits{0xff80});
+    setValue(0, 7, 33, BFloat16Bits{0xffc0});
+    // Row 8: Key finite (max 127); Value has quiet NaN (0x7fc0) with other dims 0.0f.
+    fillFinite127(0, 8, true, 1);
+    setValue(0, 8, 33, BFloat16Bits{0x7fc0});
+    // Row 9: Key finite (max 254); Value has -Inf (0xff80) beside finite -127.0f dims.
+    fillFinite254(0, 9, true);
+    for (uint32_t dim = 0; dim < variant.headDim; ++dim)
+      setValue(0, 9, dim, floatToBFloat16(-127.0f));
+    setValue(0, 9, variant.headDim - 5, BFloat16Bits{0xff80});
+
+    // Other KV heads remain completely finite across all rows.
+    for (uint32_t head = 1; head < variant.kvHeads; ++head)
+      for (uint32_t row = 0; row < kActiveRows; ++row) {
+        fillFinite127(head, row, true, 1);
+        fillFinite127(head, row, false, -1);
+      }
+
+    SplashAttentionParams params{
+        .sequences = 1,
+        .first_sequence = 0,
+        .rows = kActiveRows,
+        .tiles = 0,
+        .trees = 0,
+        .last_rows = 0,
+        .kv = pool.layer(kLayer),
+        .sparse_min_splits = 0,
+        .sparse_split_blocks = 0,
+        .sequence = {},
+    };
+    params.sequence[0] = {
+        .committed_tokens = kCommitted,
+        .row_bound = kActiveRows,
+        .layout_row = 0,
+        .stage_row = 0,
+        .chunk_stride = kStride,
+        .page_table_entries = pages,
+        .split_count = 0,
+        .first_tile = 0,
+        .first_slot = 0,
+        .block_stride = 0,
+        .block_list = 0,
+    };
+
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+    [encoder setComputePipelineState:store];
+    [encoder setBuffer:layoutBuffer offset:0 atIndex:0];
+    [encoder setBuffer:stagedKeys offset:0 atIndex:1];
+    [encoder setBuffer:stagedValues offset:0 atIndex:2];
+    [encoder setBytes:&params length:sizeof(params) atIndex:3];
+    std::array<uint64_t, SPLASH_MAXIMUM_BATCH_WIDTH> pageTableAddrs;
+    pageTableAddrs.fill(pageTableBuffer.gpuAddress);
+    [encoder setBytes:pageTableAddrs.data() length:sizeof(pageTableAddrs) atIndex:4];
+    [encoder useResource:pageTableBuffer usage:MTLResourceUsageRead];
+    for (id<MTLBuffer> extent : extents)
+      [encoder useResource:extent usage:MTLResourceUsageWrite];
+    [encoder dispatchThreadgroups:MTLSizeMake(variant.kvHeads, kActiveRows, 1)
+            threadsPerThreadgroup:MTLSizeMake(variant.headDim, 1, 1)];
+    [encoder endEncoding];
+    finish(command);
+
+    const auto checkExact127 = [&](uint32_t head, uint32_t row, bool checkKeys, int sign) {
+      const uint32_t token = kCommitted + row;
+      const uint32_t page = pageTable[token / kPageTokens];
+      const uint32_t pageToken = token % kPageTokens;
+      const float scale = pool.slab<const float>(
+          kLayer, checkKeys ? SPLASH_KV_KEY_SCALES : SPLASH_KV_VALUE_SCALES,
+          page)[splash_kv_scale_element(head, pageToken)];
+      require(std::bit_cast<uint32_t>(scale) == 0x3f800000u,
+              std::string(variant.pipelineName) + " finite 127 scale bit mismatch");
+      const int8_t *codes = pool.slab<const int8_t>(
+          kLayer, checkKeys ? SPLASH_KV_KEYS : SPLASH_KV_VALUES, page);
+      for (uint32_t dim = 0; dim < variant.headDim; ++dim) {
+        const uint64_t elem = checkKeys
+            ? splash_kv_key_element(head, pageToken, dim, variant.headDim)
+            : pool.valueElement(head, pageToken, dim);
+        int expected = 0;
+        if (dim == 0) expected = 127 * sign;
+        else if (dim + 1 == variant.headDim) expected = -127 * sign;
+        else expected = (int(dim % 253) - 126) * sign;
+        require(codes[elem] == int8_t(expected),
+                std::string(variant.pipelineName) + " finite 127 code bit mismatch");
+      }
+    };
+    const auto checkExact254 = [&](uint32_t head, uint32_t row, bool checkKeys) {
+      const uint32_t token = kCommitted + row;
+      const uint32_t page = pageTable[token / kPageTokens];
+      const uint32_t pageToken = token % kPageTokens;
+      const float scale = pool.slab<const float>(
+          kLayer, checkKeys ? SPLASH_KV_KEY_SCALES : SPLASH_KV_VALUE_SCALES,
+          page)[splash_kv_scale_element(head, pageToken)];
+      require(std::bit_cast<uint32_t>(scale) == 0x40000000u,
+              std::string(variant.pipelineName) + " finite 254 scale bit mismatch");
+      const int8_t *codes = pool.slab<const int8_t>(
+          kLayer, checkKeys ? SPLASH_KV_KEYS : SPLASH_KV_VALUES, page);
+      for (uint32_t dim = 0; dim < variant.headDim; ++dim) {
+        const uint64_t elem = checkKeys
+            ? splash_kv_key_element(head, pageToken, dim, variant.headDim)
+            : pool.valueElement(head, pageToken, dim);
+        int expected = 0;
+        if (dim == 33) expected = -127;
+        else if (dim == 0) expected = 64;
+        else if (dim + 1 == variant.headDim) expected = 32;
+        else expected = (dim % 2) ? -16 : 0;
+        require(codes[elem] == int8_t(expected),
+                std::string(variant.pipelineName) + " finite 254 code bit mismatch");
+      }
+    };
+    const auto checkZeroRow = [&](uint32_t head, uint32_t row, bool checkKeys) {
+      const uint32_t token = kCommitted + row;
+      const uint32_t page = pageTable[token / kPageTokens];
+      const uint32_t pageToken = token % kPageTokens;
+      const float scale = pool.slab<const float>(
+          kLayer, checkKeys ? SPLASH_KV_KEY_SCALES : SPLASH_KV_VALUE_SCALES,
+          page)[splash_kv_scale_element(head, pageToken)];
+      require(std::bit_cast<uint32_t>(scale) == 0u,
+              std::string(variant.pipelineName) + " zero row scale bit mismatch");
+      const int8_t *codes = pool.slab<const int8_t>(
+          kLayer, checkKeys ? SPLASH_KV_KEYS : SPLASH_KV_VALUES, page);
+      for (uint32_t dim = 0; dim < variant.headDim; ++dim) {
+        const uint64_t elem = checkKeys
+            ? splash_kv_key_element(head, pageToken, dim, variant.headDim)
+            : pool.valueElement(head, pageToken, dim);
+        require(codes[elem] == 0,
+                std::string(variant.pipelineName) + " zero row code bit mismatch");
+      }
+    };
+    const auto checkNonFiniteRow = [&](uint32_t head, uint32_t row, bool checkKeys) {
+      const uint32_t token = kCommitted + row;
+      const uint32_t page = pageTable[token / kPageTokens];
+      const uint32_t pageToken = token % kPageTokens;
+      const float scale = pool.slab<const float>(
+          kLayer, checkKeys ? SPLASH_KV_KEY_SCALES : SPLASH_KV_VALUE_SCALES,
+          page)[splash_kv_scale_element(head, pageToken)];
+      require(std::bit_cast<uint32_t>(scale) == kCanonicalNanBits && std::isnan(scale),
+              std::string(variant.pipelineName) + " non-finite row did not store canonical NaN scale");
+      const int8_t *codes = pool.slab<const int8_t>(
+          kLayer, checkKeys ? SPLASH_KV_KEYS : SPLASH_KV_VALUES, page);
+      for (uint32_t dim = 0; dim < variant.headDim; ++dim) {
+        const uint64_t elem = checkKeys
+            ? splash_kv_key_element(head, pageToken, dim, variant.headDim)
+            : pool.valueElement(head, pageToken, dim);
+        const float dequantized = float(codes[elem]) * scale;
+        require(std::isnan(dequantized),
+                std::string(variant.pipelineName) + " non-finite row dequantized to finite value");
+      }
+    };
+
+    checkZeroRow(0, 0, true);
+    checkZeroRow(0, 0, false);
+    checkExact127(0, 1, true, 1);
+    checkExact127(0, 1, false, -1);
+    checkExact254(0, 2, true);
+    checkExact254(0, 2, false);
+    {
+      const uint32_t token = kCommitted + 3;
+      const uint32_t page = pageTable[token / kPageTokens];
+      const uint32_t pageToken = token % kPageTokens;
+      const float ks = pool.slab<const float>(kLayer, SPLASH_KV_KEY_SCALES, page)[
+          splash_kv_scale_element(0, pageToken)];
+      const float vs = pool.slab<const float>(kLayer, SPLASH_KV_VALUE_SCALES, page)[
+          splash_kv_scale_element(0, pageToken)];
+      require(std::isfinite(ks) && ks > 0.0f && std::isfinite(vs) && vs > 0.0f,
+              std::string(variant.pipelineName) + " max finite bfloat16 treated as non-finite");
+      const int8_t *kc = pool.slab<const int8_t>(kLayer, SPLASH_KV_KEYS, page);
+      const int8_t *vc = pool.slab<const int8_t>(kLayer, SPLASH_KV_VALUES, page);
+      require(kc[splash_kv_key_element(0, pageToken, variant.headDim - 1, variant.headDim)] == 127 &&
+                  vc[pool.valueElement(0, pageToken, 31)] == -127,
+              std::string(variant.pipelineName) + " max finite bfloat16 code mismatch");
+    }
+    checkNonFiniteRow(0, 4, true);
+    checkExact127(0, 4, false, 1);
+    checkNonFiniteRow(0, 5, true);
+    checkZeroRow(0, 5, false);
+    checkNonFiniteRow(0, 6, true);
+    checkExact254(0, 6, false);
+    checkNonFiniteRow(0, 7, true);
+    checkNonFiniteRow(0, 7, false);
+    checkExact127(0, 8, true, 1);
+    checkNonFiniteRow(0, 8, false);
+    checkExact254(0, 9, true);
+    checkNonFiniteRow(0, 9, false);
+
+    for (uint32_t head = 1; head < variant.kvHeads; ++head)
+      for (uint32_t row = 0; row < kActiveRows; ++row) {
+        checkExact127(head, row, true, 1);
+        checkExact127(head, row, false, -1);
+      }
+    std::cout << "int8_kv_store_nonfinite(" << variant.pipelineName << "): ok\n";
+  }
+}
+
 void run(const char *libraryPath) {
   testContract();
   id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -1277,6 +1590,7 @@ void run(const char *libraryPath) {
   if (!library)
     throw std::runtime_error(error.localizedDescription.UTF8String);
   id<MTLCommandQueue> queue = [device newCommandQueue];
+  testInt8StoreNonFinite(device, queue, library);
   for (const Shape shape : kShapes) {
     // The INT8-query entries share their geometry's reduce.
     if (!shape.int8Queries)

@@ -48,6 +48,7 @@
 
 #import <Foundation/Foundation.h>
 
+#include <dispatch/dispatch.h>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -2509,6 +2510,281 @@ void qsaShardedRankTest(MetalBackend &backend) {
   });
 }
 
+// Wide-decode tree-rank parity (including 32x8 at 256K / 65,536 blocks):
+// batches >= kShardedSelectBlocks stay on the 4-way replicated sharded path (4
+// dispatches) when selectScratch is bound, while shorter contexts run in 1
+// direct dispatch, matching scratchless unsharded execution and a multi-core
+// dispatch_apply CPU reference bit for bit.
+void qsaWideUnshardedRankTest(MetalBackend &backend) {
+  constexpr uint32_t top = 512;
+  // Below 160 grid rows: 8x16 = 128 and 16x8 = 128 stay sharded (4 dispatches).
+  for (const auto &[lanes, laneRowsCount] : {std::pair{8u, 16u}, std::pair{16u, 8u}}) {
+    std::vector<ops::LaneRows> laneRows;
+    std::vector<ops::TreeRow> tree;
+    std::vector<uint32_t> anchors(lanes, 4u * 65'536u + 1u);
+    const uint32_t rows = lanes * laneRowsCount;
+    for (uint32_t l = 0; l < lanes; ++l) {
+      laneRows.push_back({l * laneRowsCount, laneRowsCount});
+      for (const ops::TreeRow &row : qsaChain(laneRowsCount)) tree.push_back(row);
+    }
+    const uint32_t words = ((anchors[0] + laneRowsCount) / 4 + BLOCK_INDEXER_TILE_SLACK + 31) / 32 + 1;
+    const uint32_t stride = words * 32;
+    const MetalBuffer scoreBuf = scratch(backend, uint64_t{rows} * stride * sizeof(float));
+    std::memset(scoreBuf.contents(), 0, scoreBuf.sizeBytes());
+    const MetalBuffer mask = scratch(backend, uint64_t{rows} * words * sizeof(uint32_t));
+    const MetalBuffer rowMasks = scratch(backend, uint64_t{rows} * sizeof(uint32_t));
+    const MetalBuffer selScratch = scratch(backend, uint64_t{rows} * ops::BlockIndexer::selectScratchRowBytes());
+    const std::vector<MetalBuffer> tables(lanes, scratch(backend, 16));
+    CommandGraph graph;
+    ops::BlockIndexer::addTreeRank(
+        graph, scoreBuf, mask, rowMasks,
+        {upload(backend, laneRows), upload(backend, tree), rows, laneRowsCount, anchors, {tables, 0}, top, words,
+         stride},
+        selScratch);
+    check(graph.dispatches().size() == 4,
+          "QSA wide rank " + std::to_string(lanes) + "x" + std::to_string(laneRowsCount) + ": stays sharded (<160)");
+  }
+
+  // At/above 160 grid rows (10x16=160, 32x8=256) at 256K (65,536 blocks) and 4096 blocks:
+  struct Case final {
+    uint32_t lanes;
+    uint32_t laneCap;
+    uint32_t anchorBlocks;
+  };
+  for (const Case &c : std::array<Case, 3>{{{10u, 16u, 65'536u}, {32u, 8u, 65'536u}, {10u, 16u, 4'096u}}}) {
+    const uint32_t lanes = c.lanes, laneCap = c.laneCap, rows = lanes * laneCap;
+    const uint32_t anchor = 4u * c.anchorBlocks + 2u;
+    std::vector<ops::LaneRows> laneRows;
+    std::vector<ops::TreeRow> tree;
+    std::vector<uint32_t> anchors(lanes, anchor);
+    std::vector<uint32_t> complete(rows), history(rows);
+    for (uint32_t l = 0; l < lanes; ++l) {
+      laneRows.push_back({l * laneCap, laneCap});
+      for (const ops::TreeRow &row : qsaChain(laneCap)) tree.push_back(row);
+      for (uint32_t r = 0; r < laneCap; ++r) {
+        const uint32_t row = l * laneCap + r;
+        complete[row] = (anchor + r + 1) / 4;
+        history[row] = anchor / 4;
+      }
+    }
+    const uint32_t words = ((anchor + laneCap) / 4 + BLOCK_INDEXER_TILE_SLACK + 31) / 32 + 1;
+    const uint32_t stride = words * 32;
+    std::vector<uint32_t> scores(uint64_t{rows} * stride, kQsaPoison);
+    // Populate diverse score regimes in parallel via dispatch_apply.
+    uint32_t *scoresPtr = scores.data();
+    const uint32_t *completePtr = complete.data();
+    dispatch_apply(rows, DISPATCH_APPLY_AUTO, ^(size_t rIdx) {
+      const uint32_t row = static_cast<uint32_t>(rIdx);
+      const uint32_t comp = completePtr[row];
+      float *dst = reinterpret_cast<float *>(scoresPtr + uint64_t{row} * stride);
+      std::mt19937 rng(1000u + row * 17u);
+      std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+      const uint32_t mode = row % 4u;
+      if (mode == 0u) {
+        // Heavy zero-quads + distinct sparse peaks.
+        std::fill(dst, dst + comp, 0.0f);
+        for (uint32_t i = 0; i < 650u && i < comp; ++i)
+          dst[(i * 97u + row * 13u) % comp] = 0.5f + float(i) * 0.001f;
+      } else if (mode == 1u) {
+        // Distinct uniform random scores.
+        for (uint32_t b = 0; b < comp; ++b) dst[b] = dist(rng);
+      } else if (mode == 2u) {
+        // >1920 ties in bin0 (triggers fallback multi-pass) + exact rank tie.
+        for (uint32_t b = 0; b < comp; ++b) dst[b] = 0.1f * dist(rng);
+        for (uint32_t i = 0; i < 2400u && i < comp; ++i) dst[(i * 19u + 5u) % comp] = 1.0f;
+        for (uint32_t i = 0; i < 200u && i < comp; ++i) dst[(i * 137u + 11u) % comp] = 2.0f + float(i) * 0.01f;
+      } else {
+        // All-zero scores (all candidates in bin 0).
+        std::fill(dst, dst + comp, 0.0f);
+      }
+    });
+
+    const MetalBuffer scoreBuf = upload(backend, scores), laneBuf = upload(backend, laneRows),
+                      treeBuf = upload(backend, tree), table = scratch(backend, 16);
+    const std::vector<MetalBuffer> tables(lanes, table);
+    const ops::IndexerTreeRows treeRows{laneBuf, treeBuf, rows, laneCap, anchors, {tables, 0}, top, words, stride};
+    const MetalBuffer selScratch = scratch(backend, uint64_t{rows} * ops::BlockIndexer::selectScratchRowBytes());
+
+    struct RankOutput final {
+      std::vector<uint32_t> mask, rowMasks;
+      size_t dispatches = 0;
+    };
+    const auto runRank = [&](const MetalBuffer &scratchArg) {
+      const MetalBuffer mask = upload(backend, std::vector<uint32_t>(uint64_t{rows} * words, kQsaPoison));
+      const MetalBuffer rowMasks = upload(backend, std::vector<uint32_t>(rows, kQsaPoison));
+      CommandGraph graph;
+      ops::BlockIndexer::addTreeRank(graph, scoreBuf, mask, rowMasks, treeRows, scratchArg);
+      const size_t dispatches = graph.dispatches().size();
+      run(backend, graph);
+      return RankOutput{download<uint32_t>(mask, uint64_t{rows} * words), download<uint32_t>(rowMasks, rows),
+                        dispatches};
+    };
+
+    const RankOutput unsharded = runRank(selScratch);
+    const RankOutput noScratch = runRank(MetalBuffer{});
+
+    // Also run explicit 2-shard chain (hist -> thresh -> gather -> select) to verify bit-exact parity.
+    BlockIndexerTreeParams shardParams{};
+    shardParams.lanes = lanes;
+    std::copy(anchors.begin(), anchors.end(), shardParams.first_position);
+    shardParams.top_blocks = top;
+    shardParams.mask_words = words;
+    shardParams.score_stride = stride;
+    shardParams.select_shards = 2;
+    const MetalBuffer shardedMaskBuf = upload(backend, std::vector<uint32_t>(uint64_t{rows} * words, kQsaPoison));
+    const MetalBuffer shardedRowMasksBuf = upload(backend, std::vector<uint32_t>(rows, kQsaPoison));
+    CommandGraph shardedGraph;
+    shardedGraph.add("block_indexer_select_hist_tree", {scoreBuf, treeBuf, laneBuf, selScratch}, shardParams,
+                     {shardParams.select_shards, laneCap, lanes}, {BLOCK_INDEXER_SELECT_SHARD_THREADS, 1, 1});
+    shardedGraph.add("block_indexer_select_thresh_tree", {treeBuf, laneBuf, selScratch}, shardParams,
+                     {laneCap, lanes, 1}, {BLOCK_INDEXER_SELECT_SHARD_THREADS, 1, 1});
+    shardedGraph.add("block_indexer_select_gather_tree",
+                     {scoreBuf, treeBuf, laneBuf, shardedMaskBuf, selScratch}, shardParams,
+                     {shardParams.select_shards, laneCap, lanes}, {BLOCK_INDEXER_SELECT_SHARD_THREADS, 1, 1});
+    shardedGraph.add("block_indexer_select_tree",
+                     {scoreBuf, treeBuf, laneBuf, shardedMaskBuf, shardedRowMasksBuf, selScratch}, shardParams,
+                     {laneCap, lanes, 1}, {BLOCK_INDEXER_SELECT_SHARD_THREADS, 1, 1});
+    run(backend, shardedGraph);
+    const auto shardedMask = download<uint32_t>(shardedMaskBuf, uint64_t{rows} * words);
+    const auto shardedRowMasks = download<uint32_t>(shardedRowMasksBuf, rows);
+
+    std::vector<uint8_t> rowOk(rows, 0);
+    uint8_t *rowOkPtr = rowOk.data();
+    const uint32_t *historyPtr = history.data();
+    const uint32_t *gotMaskPtr = unsharded.mask.data();
+    dispatch_apply(rows, DISPATCH_APPLY_AUTO, ^(size_t rIdx) {
+      const uint32_t row = static_cast<uint32_t>(rIdx);
+      const uint32_t comp = completePtr[row];
+      const uint32_t hist = historyPtr[row];
+      std::vector<uint32_t> order(comp);
+      std::iota(order.begin(), order.end(), 0u);
+      const float *s = reinterpret_cast<const float *>(scoresPtr + uint64_t{row} * stride);
+      std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return s[a] > s[b]; });
+      std::vector<uint8_t> in(comp, comp <= top ? 1 : 0);
+      for (uint32_t i = 0; i < std::min(top, comp); ++i) in[order[i]] = 1;
+      const uint32_t *bits = gotMaskPtr + uint64_t{row} * words;
+      uint8_t ok = 1;
+      for (uint32_t b = 0; b < std::min(hist, comp); ++b) {
+        const uint8_t bit = static_cast<uint8_t>((bits[b / 32u] >> (b % 32u)) & 1u);
+        ok &= (bit == in[b]) ? 1 : 0;
+      }
+      rowOkPtr[row] = ok;
+    });
+    const bool cpuOk = std::all_of(rowOk.begin(), rowOk.end(), [](uint8_t v) { return v == 1; });
+    const std::string scope = "QSA wide rank " + std::to_string(lanes) + "x" + std::to_string(laneCap) + " at " +
+                              std::to_string(c.anchorBlocks) + " blocks";
+    const size_t expectedWithScratch = c.anchorBlocks >= ops::BlockIndexer::kShardedSelectBlocks ? 4u : 1u;
+    check(unsharded.dispatches == expectedWithScratch && noScratch.dispatches == 1,
+          scope + ": expected dispatch count");
+    check(unsharded.mask == noScratch.mask && unsharded.rowMasks == noScratch.rowMasks &&
+              unsharded.mask == shardedMask && unsharded.rowMasks == shardedRowMasks,
+          scope + ": bit-exact parity with explicit sharded and scratchless paths");
+    check(cpuOk, scope + ": bit-exact parity with parallel CPU top-k reference");
+  }
+}
+
+// Prefill block_indexer_select bit-exact parity across aligned and unaligned
+// score strides, dense/sparse rows, zero-quad skipping, below-threshold
+// skipping, kCandidates overflow fallback, exact ties at rank top_blocks,
+// and 256K (65,536 blocks) + 4,096 blocks, verified via dispatch_apply CPU reference.
+void qsaPrefillSelectParityTest(MetalBackend &backend) {
+  constexpr uint32_t top = 512, rows = 24;
+  struct Case final {
+    uint32_t firstPos;
+    uint32_t extraStride;
+    const char *label;
+  };
+  for (const Case &c : std::array<Case, 5>{{{2040u, 0u, "dense-to-sparse transition"},
+                                            {4u * 4096u, 0u, "4096 blocks aligned"},
+                                            {4u * 4096u, 3u, "4096 blocks unaligned"},
+                                            {4u * 65536u, 0u, "256K blocks aligned"},
+                                            {4u * 65536u, 3u, "256K blocks unaligned"}}}) {
+    const uint32_t maxComplete = (c.firstPos + rows) / BLOCK_INDEXER_BLOCK;
+    const uint32_t maskWords = (maxComplete + BLOCK_INDEXER_TILE_SLACK) / 32u + 2u;
+    const uint32_t stride = maskWords * 32u + c.extraStride;
+    std::vector<uint32_t> scores(uint64_t{rows} * stride, kQsaPoison);
+    uint32_t *scoresPtr = scores.data();
+    dispatch_apply(rows, DISPATCH_APPLY_AUTO, ^(size_t rIdx) {
+      const uint32_t row = static_cast<uint32_t>(rIdx);
+      const uint32_t comp = (c.firstPos + row + 1u) / BLOCK_INDEXER_BLOCK;
+      float *dst = reinterpret_cast<float *>(scoresPtr + uint64_t{row} * stride);
+      std::mt19937 rng(7000u + row * 23u + c.firstPos);
+      std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+      const uint32_t mode = row % 5u;
+      if (mode == 0u) {
+        // Heavy zero quads + below-threshold floats + sparse peaks.
+        std::fill(dst, dst + comp, 0.0f);
+        for (uint32_t i = 0; i < 300u && i < comp; ++i)
+          dst[(i * 41u + row) % comp] = 0.05f + 0.001f * float(i);
+        for (uint32_t i = 0; i < 600u && i < comp; ++i)
+          dst[(i * 89u + row * 7u + 3u) % comp] = 2.0f + float(i) * 0.01f;
+      } else if (mode == 1u) {
+        // Distinct random floats.
+        for (uint32_t b = 0; b < comp; ++b) dst[b] = dist(rng);
+      } else if (mode == 2u) {
+        // Fallback path (>1920 candidates in bin0) with ties across blocks.
+        std::fill(dst, dst + comp, 0.0f);
+        for (uint32_t i = 0; i < 2500u && i < comp; ++i) dst[(i * 7u + 1u) % comp] = 1.0f;
+        for (uint32_t i = 0; i < 150u && i < comp; ++i) dst[(i * 193u + 11u) % comp] = 3.0f + float(i) * 0.02f;
+      } else if (mode == 3u) {
+        // Exact bin cutoff (all == true in Pass 2).
+        std::fill(dst, dst + comp, 0.25f);
+        for (uint32_t i = 0; i < top && i < comp; ++i) dst[(i * 73u + 2u) % comp] = 4.0f + float(i % 4) * 0.5f;
+      } else {
+        // All zeros.
+        std::fill(dst, dst + comp, 0.0f);
+      }
+    });
+    const MetalBuffer scoreBuf = upload(backend, scores);
+    const MetalBuffer maskBuf = upload(backend, std::vector<uint32_t>(uint64_t{rows} * maskWords, kQsaPoison));
+    const BlockIndexerSequenceParams params{
+        .first_position = c.firstPos,
+        .rows = rows,
+        .blocks = 0,
+        .row_offset = 0,
+        .top_blocks = top,
+        .mask_words = maskWords,
+        .score_stride = stride,
+        .index_offset = 0,
+        .rope_scale = 0.0F,
+    };
+    CommandGraph graph;
+    graph.add("block_indexer_select", {scoreBuf, maskBuf}, params, {rows, 1, 1}, {BLOCK_INDEXER_SELECT_THREADS, 1, 1});
+    run(backend, graph);
+    const auto gotMask = download<uint32_t>(maskBuf, uint64_t{rows} * maskWords);
+    const uint32_t *gotPtr = gotMask.data();
+    std::vector<uint8_t> rowOk(rows, 0);
+    uint8_t *rowOkPtr = rowOk.data();
+    dispatch_apply(rows, DISPATCH_APPLY_AUTO, ^(size_t rIdx) {
+      const uint32_t row = static_cast<uint32_t>(rIdx);
+      const uint32_t comp = (c.firstPos + row + 1u) / BLOCK_INDEXER_BLOCK;
+      const uint32_t writtenWords = std::min(maskWords, (comp + BLOCK_INDEXER_TILE_SLACK) / 32u + 1u);
+      std::vector<uint32_t> want(writtenWords, 0u);
+      if (comp <= top) {
+        for (uint32_t b = 0; b <= comp; ++b)
+          if (b / 32u < writtenWords) want[b / 32u] |= 1u << (b % 32u);
+      } else {
+        std::vector<uint32_t> order(comp);
+        std::iota(order.begin(), order.end(), 0u);
+        const float *s = reinterpret_cast<const float *>(scoresPtr + uint64_t{row} * stride);
+        std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return s[a] > s[b]; });
+        for (uint32_t i = 0; i < top; ++i) {
+          const uint32_t b = order[i];
+          want[b / 32u] |= 1u << (b % 32u);
+        }
+        if (comp / 32u < writtenWords) want[comp / 32u] |= 1u << (comp % 32u);
+      }
+      const uint32_t *got = gotPtr + uint64_t{row} * maskWords;
+      uint8_t ok = 1;
+      for (uint32_t w = 0; w < writtenWords; ++w) ok &= (got[w] == want[w]) ? 1 : 0;
+      for (uint32_t w = writtenWords; w < maskWords; ++w) ok &= (got[w] == kQsaPoison) ? 1 : 0;
+      rowOkPtr[row] = ok;
+    });
+    const bool allOk = std::all_of(rowOk.begin(), rowOk.end(), [](uint8_t v) { return v == 1; });
+    check(allOk, std::string("QSA prefill block_indexer_select ") + c.label + ": bit-exact parity");
+  }
+}
+
 // The capture of a layer's output for the DFlash2 draft: each row's streams'
 // mean, bf16 rounded once from its fp32 sum, in its capture slot of wider
 // rows from a later row, the rest of those rows as they were.
@@ -2955,6 +3231,8 @@ int main(int argc, const char *argv[]) {
         qsaRollbackTest(backend);
         qsaSelectRefusesNarrowScratch(backend);
         qsaShardedRankTest(backend);
+        qsaWideUnshardedRankTest(backend);
+        qsaPrefillSelectParityTest(backend);
         streamMeanTest(backend);
         pleHashTest(backend);
         pleHashPackedLanes(backend);

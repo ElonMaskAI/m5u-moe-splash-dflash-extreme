@@ -664,6 +664,133 @@ class NativeBackendContractTests(unittest.TestCase):
         self.assertEqual((runtime.stop_count, runtime.cancel_count), (1, 0))
         self.assertEqual(constraint.finish_calls, 0)
 
+    def test_stream_backpressure_cancels_with_503_and_leaks_no_slot(self):
+        constraint = FakeConstraint()
+        transport, driven = self.make_transport()
+        job = make_job(constraint=constraint)
+        transport.submit(job)
+        call = driven.calls[0]
+
+        call.emit(wire.StartEvent(call.request_id, 0, 0))
+        while job.events.qsize() < 16383:
+            job.events.put(("text", "pad"))
+
+        # qsize == 16383 still fits one chunk without triggering backpressure.
+        call.emit(wire.TokensEvent(call.request_id, 0, (7,)))
+        self.assertEqual(job.events.qsize(), 16384)
+        self.assertEqual((driven.stop_count, driven.cancel_count), (0, 0))
+
+        # At qsize == 16384 emit raises 503, cancelling instead of stopping.
+        call.emit(wire.TokensEvent(call.request_id, 1, (8,)))
+        call.emit(wire.TokensEvent(call.request_id, 2, (9,)))
+        self.assertEqual((driven.stop_count, driven.cancel_count), (0, 1))
+
+        call.complete(
+            result=success_result(
+                call, reason=wire.FinishReason.CANCELLED, tokens=(7, 8, 9)
+            )
+        )
+        kind, error = self.terminal(job)
+        self.assertEqual(kind, "error")
+        self.assertEqual((error.status, error.code), (503, "stream_backpressure"))
+        self.assertEqual(constraint.finish_calls, 0)
+        self.assertFalse(transport.active)
+        self.assertEqual(driven.pending_count, 0)
+
+    def test_stream_backpressure_through_real_runtime_cancels_and_frees_slot(self):
+        factory = FakeFactory()
+        native = runtime.MultiplexedRuntime(
+            process_factory=factory,
+            pending_limit=1,
+            eager_start=True,
+        )
+        transport, _ = self.make_transport(native)
+        job = make_job(406)
+        transport.submit(job)
+        process = factory.processes[0]
+        frame = process.stdin.wait_for(wire.RequestFrame)[0]
+
+        process.send(wire.StartEvent(frame.request_id, 0, 0))
+        self.assertEqual(job.events.get(timeout=1.0), ("start", None))
+        for _ in range(16384):
+            job.events.put(("text", "pad"))
+
+        process.send(wire.TokensEvent(frame.request_id, 0, (7,)))
+        cancel = process.stdin.wait_for(wire.CancelFrame)[0]
+        self.assertEqual(cancel.request_id, frame.request_id)
+        self.assertEqual(process.stdin.messages(wire.StopFrame), [])
+
+        process.send(
+            wire.DoneEvent(
+                frame.request_id,
+                wire.FinishReason.CANCELLED,
+                4,
+                1,
+                100,
+                200,
+                350,
+                (),
+            )
+        )
+        kind, error = self.terminal(job)
+        self.assertEqual(kind, "error")
+        self.assertEqual((error.status, error.code), (503, "stream_backpressure"))
+        self.assertFalse(transport.active)
+        self.assertEqual(native.pending_count, 0)
+
+        # With pending_limit=1, a follow-up request confirms zero slot leak.
+        followup = make_job(407)
+        transport.submit(followup)
+        next_frame = process.stdin.wait_for(wire.RequestFrame, count=2)[1]
+        process.send(wire.StartEvent(next_frame.request_id, 0, 0))
+        process.send(wire.TokensEvent(next_frame.request_id, 0, (7,)))
+        process.send(
+            wire.DoneEvent(
+                next_frame.request_id, wire.FinishReason.STOP, 4, 1, 100, 200, 350, ()
+            )
+        )
+        self.assertEqual(self.terminal(followup)[0], "done")
+
+    def test_stream_backpressure_on_stop_flush_or_end_never_truncates_silently(self):
+        # 1. Batch hits a stop sequence while flushing pre-stop text at qsize >= 16384.
+        transport, driven = self.make_transport()
+        stop_job = make_job(501)
+        stop_job.stop_sequences = ("8",)
+        transport.submit(stop_job)
+        stop_call = driven.calls[0]
+        stop_call.emit(wire.StartEvent(stop_call.request_id, 0, 0))
+        while stop_job.events.qsize() < 16384:
+            stop_job.events.put(("text", "pad"))
+        stop_call.emit(wire.TokensEvent(stop_call.request_id, 0, (7, 8)))
+        self.assertEqual((driven.stop_count, driven.cancel_count), (0, 1))
+        stop_call.complete(
+            result=success_result(
+                stop_call, reason=wire.FinishReason.CANCELLED, tokens=(7, 8)
+            )
+        )
+        kind, error = self.terminal(stop_job)
+        self.assertEqual(
+            (kind, error.status, error.code), ("error", 503, "stream_backpressure")
+        )
+        self.assertFalse(transport.active)
+
+        # 2. Buffered prefix flushed inside streamer.end() at qsize >= 16384 also errors.
+        end_job = make_job(502)
+        end_job.stop_sequences = ("78",)
+        transport.submit(end_job)
+        end_call = driven.calls[1]
+        end_call.emit(wire.StartEvent(end_call.request_id, 0, 0))
+        end_call.emit(wire.TokensEvent(end_call.request_id, 0, (7,)))
+        while end_job.events.qsize() < 16384:
+            end_job.events.put(("text", "pad"))
+        end_call.complete(result=success_result(end_call, tokens=(7,)))
+        self.wait_until(lambda: not transport.active, "finalizer did not finish")
+        kind, error = self.terminal(end_job)
+        self.assertEqual(
+            (kind, error.status, error.code), ("error", 503, "stream_backpressure")
+        )
+        self.assertFalse(transport.active)
+
     def test_token_constraint_consumes_committed_batches_only_at_mask_or_finish(self):
         matcher = FakeMatcher()
         constraint = generation_constraints.TokenConstraint(matcher, READY)

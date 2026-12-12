@@ -516,6 +516,15 @@ struct Runtime::Impl {
   struct PageTableBinding final {
     uint64_t requestId = 0;
     uint64_t revision = 0;
+    std::vector<kv::PageStorage::TableReach> pages;
+    kv::PageStorage::TableReach index;
+
+    void reset() noexcept {
+      requestId = 0;
+      revision = 0;
+      for (kv::PageStorage::TableReach &reach : pages) reach.reset();
+      index.reset();
+    }
   };
 
   // A lane's GPU tables: its page tables, one per page of a block
@@ -838,6 +847,7 @@ struct Runtime::Impl {
       std::vector<MetalBuffer> &views = laneTableViews.emplace_back();
       for (uint32_t page = 0; page < kvPages.layout().blockPages(); ++page)
         views.push_back(backend.view(tables, page * tableBytes, tableBytes));
+      pageTableBindings[lane].pages.resize(kvPages.layout().blockPages());
     }
     penaltyTable =
         decodeArena->all(DecodeTensor::PenaltyState);
@@ -1097,7 +1107,7 @@ struct Runtime::Impl {
     if (entry.resultInvalid)
       states.clearDraftRings(entry.stateLane);
     states.releaseLane(entry.stateLane, entry.id);
-    pageTableBindings[entry.stateLane] = {};
+    pageTableBindings[entry.stateLane].reset();
     if (blockCache)
       blockCache->releaseLane(entry.stateLane);
   }
@@ -1383,13 +1393,19 @@ struct Runtime::Impl {
         first = std::min(item.pageTableFirstChanged, size);
     }
     if (first < size) {
-      kvPages.writeEntries(item.pageTable, first, tables.pages.front());
+      if (binding.requestId != entry.id) binding.reset();
+      if (binding.pages.size() != tables.pages.size())
+        binding.pages.assign(tables.pages.size(), {});
+      kvPages.writeEntries(item.pageTable, first, tables.pages.front(),
+                           binding.pages.front());
       for (uint32_t table = 0; table < item.windowTables.size(); ++table)
-        kvPages.writeEntries(item.windowTables[table], first, tables.pages[1 + table]);
+        kvPages.writeEntries(item.windowTables[table], first, tables.pages[1 + table],
+                             binding.pages[1 + table]);
       if (tables.index)
-        kvPages.writeIndexEntries(item.pageTable, first, tables.index);
+        kvPages.writeIndexEntries(item.pageTable, first, tables.index, binding.index);
     }
-    binding = {entry.id, item.pageTableRevision};
+    binding.requestId = entry.id;
+    binding.revision = item.pageTableRevision;
     return tables;
   }
 
@@ -1782,6 +1798,8 @@ struct Runtime::Impl {
     });
     if (found == tokens.end())
       return {};
+    if (lastDecodeUsedFusedGreedy)
+      return "target fused greedy argmax had no selectable token";
     for (auto earlier = found - tokens.begin(); earlier > 0; --earlier)
       path &= path - 1;
     const uint32_t vocabulary = geometry.target.vocabularySize;
@@ -3039,6 +3057,25 @@ struct Runtime::Impl {
   // With `ownTapes` (prepareDecodeWidth's lanes, one request's) lane i
   // takes the GDN tape slots of state lane i, which hold nothing while no
   // step runs, so that no lane's tape overlaps another's.
+  bool lastDecodeUsedFusedGreedy = false;
+
+  bool usesFusedGreedyDecodeHead(std::span<Request *const> entries, const ops::StepRows &step) const noexcept {
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+    if (capturingTargetLogits) return false;
+#endif
+    if (!decodeArena || !targetModel) return false;
+    if (decodeArena->all(DecodeTensor::Logits).sizeBytes() < ops::Linear::greedyArgmaxScratchBytes(step.rows)) return false;
+    if (!targetModel->supportsDecodeGreedyHead(step.rows, decodeArena->linearScratch())) return false;
+    for (const Request *entry : entries) {
+      if (!entry) return false;
+      const ops::SamplingPolicy policy = samplingPolicy(*entry);
+      if (policy.samples() || policy.constrained || policy.excludesStopTokens ||
+          policy.penalties.active() || policy.excludedToken != SPLASH_NO_TOKEN || policy.thinkingCutoff)
+        return false;
+    }
+    return true;
+  }
+
   void encodeTargetDecodeForward(CommandGraph &graph, std::span<Request *const> entries,
                                  std::span<const ModelBatchItem> items, const ops::StepRows &step,
                                  SpilledKvReads &reads, bool ownTapes = false) {
@@ -3059,6 +3096,14 @@ struct Runtime::Impl {
     decode.capturedTargetHidden = decodeArena->all(DecodeTensor::CapturedTargetHidden);
     decode.finalHidden = decodeArena->all(DecodeTensor::FinalHidden);
     decode.logits = decodeArena->all(DecodeTensor::Logits);
+    lastDecodeUsedFusedGreedy = usesFusedGreedyDecodeHead(entries, step);
+    if (lastDecodeUsedFusedGreedy) {
+      decode.greedyArgmax = true;
+      decode.argmaxValues = decodeArena->all(DecodeTensor::ArgmaxValues);
+      decode.argmaxIndices = decodeArena->all(DecodeTensor::ArgmaxIndices);
+      decode.argmaxScratch = decodeArena->all(DecodeTensor::Logits);
+      decode.outputTokens = decodeArena->all(DecodeTensor::OutputTokens);
+    }
     std::array<QwenTargetPrefillSequence, kLaneCount> sequences{};
     for (uint32_t lane = 0; lane < kLaneCount; ++lane) {
       Request &entry = laneEntry(entries, lane);
@@ -3098,6 +3143,7 @@ struct Runtime::Impl {
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
     encodeTargetLogitsCapture(graph, lanes, true);
 #endif
+    if (usesFusedGreedyDecodeHead(entries, step)) return;
     sampling.addVerify(graph, std::span(policies).first(lanes), samplingBuffers(lanes), step,
                        geometry.target.stopTokens, {penaltyTable, std::span(stateLanes).first(lanes)});
   }

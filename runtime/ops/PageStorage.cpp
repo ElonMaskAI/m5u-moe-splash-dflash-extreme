@@ -120,6 +120,7 @@ void PageStorage::releaseExtent(uint32_t extent) {
         const std::lock_guard lock(records_);
         released = std::exchange(record, {});
     }
+    reachEpoch_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void PageStorage::copyPages(std::span<const PageCopy> copies) {
@@ -143,19 +144,17 @@ void PageStorage::copyPages(std::span<const PageCopy> copies) {
                         source[tensor].size());
         }
     }
+    reachEpoch_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void PageStorage::clearPages(std::span<const uint32_t> pages) {
-    for (const uint32_t page : pages) {
-        if (!isAllocated(page)) {
-            throw std::logic_error(
-                "cannot clear a KV page of an extent that is not allocated");
-        }
-    }
-    for (const uint32_t page : pages) {
-        for (const std::span<std::byte> tensor : spans(page))
-            std::memset(tensor.data(), 0, tensor.size());
-    }
+    clearPagesChecked(
+        backend_.commandInFlight(), pages,
+        [this](uint32_t page) { return isAllocated(page); },
+        [this](uint32_t page) {
+            for (const std::span<std::byte> tensor : spans(page))
+                std::memset(tensor.data(), 0, tensor.size());
+        });
 }
 
 uint32_t PageStorage::indexOffset(uint32_t layer) const {
@@ -172,57 +171,78 @@ PageForm PageStorage::form(uint32_t page) const { return allocatedExtent(page).f
 
 template <class Entry>
 void PageStorage::writeTable(std::span<const uint32_t> pages, uint32_t first,
-                             const metal::MetalBuffer &table, Entry entry) const {
+                             const metal::MetalBuffer &table, bool isIndex,
+                             TableReach *reachedBefore, Entry entry) const {
     auto *entries = static_cast<SplashKvPage *>(table.contents());
-    if (!entries || table.sizeBytes() / sizeof(SplashKvPage) < pages.size()) {
-        throw std::logic_error(
-            "KV page table is not CPU-visible or too small for its entries");
-    }
-    if (first > pages.size()) {
-        throw std::invalid_argument(
-            "KV page table entries start past the end of its pages");
-    }
-    // The extents the table's entries reach, the entries kept as well as the
-    // ones written (setTableReach); an absent entry reaches none.
-    std::vector<uint32_t> reachedExtents;
-    for (size_t index = 0; index < pages.size(); ++index) {
-        const uint32_t page = pages[index];
-        if (page == kAbsentPage) {
-            if (index >= first) entries[index] = SPLASH_KV_PAGE_ABSENT;
-            continue;
-        }
-        const Extent &extent = allocatedExtent(page);
-        if (index >= first) entries[index] = entry(extent, page % extentPages_);
-        if (entries[index] == SPLASH_KV_PAGE_ABSENT) continue;
-        if (reachedExtents.empty() || reachedExtents.back() != page / extentPages_)
-            reachedExtents.push_back(page / extentPages_);
-    }
-    std::ranges::sort(reachedExtents);
-    const auto [last, end] = std::ranges::unique(reachedExtents);
-    reachedExtents.erase(last, end);
-    std::vector<metal::MetalBuffer> reached;
-    reached.reserve(reachedExtents.size());
-    for (const uint32_t extent : reachedExtents) reached.push_back(extents_[extent].buffer);
-    backend_.setTableReach(table, reached);
+    const uint64_t epoch = reachEpoch_.load(std::memory_order_relaxed);
+    writeTableCore(
+        pages, first, entries, table.sizeBytes(), extentPages_, this, epoch, isIndex,
+        reachedBefore,
+        [this, &entry](uint32_t page) {
+            const Extent &extent = allocatedExtent(page);
+            return entry(extent, page % extentPages_);
+        },
+        [this, &table](const TableReach &next) {
+            std::vector<metal::MetalBuffer> reached;
+            size_t extentCount = 0;
+            for (const ExtentRange &range : next.ranges) {
+                extentCount += range.end - range.begin;
+            }
+            reached.reserve(extentCount);
+            for (const ExtentRange &range : next.ranges) {
+                for (uint32_t extent = range.begin; extent < range.end; ++extent) {
+                    reached.push_back(extents_[extent].buffer);
+                }
+            }
+            backend_.setTableReach(table, reached);
+        });
 }
 
-void PageStorage::writeEntries(std::span<const uint32_t> pages,
-                               uint32_t first,
-                               const metal::MetalBuffer &table) const {
-    writeTable(pages, first, table, [](const Extent &extent, uint32_t index) {
+void PageStorage::writeEntriesImpl(std::span<const uint32_t> pages,
+                                   uint32_t first,
+                                   const metal::MetalBuffer &table,
+                                   TableReach *reached) const {
+    writeTable(pages, first, table, false, reached, [](const Extent &extent, uint32_t index) {
         return extent.form == PageForm::Index ? SPLASH_KV_PAGE_ABSENT
                                               : splash_kv_page_entry(extent.address, index);
     });
 }
 
+void PageStorage::writeIndexEntriesImpl(std::span<const uint32_t> pages,
+                                        uint32_t first,
+                                        const metal::MetalBuffer &table,
+                                        TableReach *reached) const {
+    if (!layout_.indexDimension)
+        throw std::logic_error("KV pages of a layout without an index have no index entries");
+    writeTable(pages, first, table, true, reached, [this](const Extent &extent, uint32_t index) {
+        return splash_kv_page_entry(extent.address + indexPlaneOffset(extent.form), index);
+    });
+}
+
+void PageStorage::writeEntries(std::span<const uint32_t> pages,
+                               uint32_t first,
+                               const metal::MetalBuffer &table) const {
+    writeEntriesImpl(pages, first, table, nullptr);
+}
+
+void PageStorage::writeEntries(std::span<const uint32_t> pages,
+                               uint32_t first,
+                               const metal::MetalBuffer &table,
+                               TableReach &reached) const {
+    writeEntriesImpl(pages, first, table, &reached);
+}
+
 void PageStorage::writeIndexEntries(std::span<const uint32_t> pages,
                                     uint32_t first,
                                     const metal::MetalBuffer &table) const {
-    if (!layout_.indexDimension)
-        throw std::logic_error("KV pages of a layout without an index have no index entries");
-    writeTable(pages, first, table, [this](const Extent &extent, uint32_t index) {
-        return splash_kv_page_entry(extent.address + indexPlaneOffset(extent.form), index);
-    });
+    writeIndexEntriesImpl(pages, first, table, nullptr);
+}
+
+void PageStorage::writeIndexEntries(std::span<const uint32_t> pages,
+                                    uint32_t first,
+                                    const metal::MetalBuffer &table,
+                                    TableReach &reached) const {
+    writeIndexEntriesImpl(pages, first, table, &reached);
 }
 
 std::vector<std::span<std::byte>> PageStorage::spans(uint32_t page) const {

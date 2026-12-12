@@ -179,6 +179,40 @@ std::pair<const QuantizedSegment &, const QuantizedSegment &> onePassTensors(con
   return {gates.front(), ups.front()};
 }
 
+bool matrixHeadEligible(const KernelCalibration &calibration, const Projection &p, uint32_t rows,
+                        uint32_t minRows) noexcept {
+  if (!calibration.projection.matrixSplits || rows < minRows || rows > kMaximumWideMatrixRows) return false;
+  if (p.planeInputs() || p.rotation || !p.outputSize || p.outputSize % GGUF_TILE_COLUMNS ||
+      !p.inputSize || p.inputSize % 64 || p.inputSize / 32 < GGUF_COLUMN_SPLITS)
+    return false;
+  const std::vector<QuantizedSegment> &segments = p.blocks().segments;
+  if (segments.empty()) return false;
+  for (const QuantizedSegment &s : segments)
+    if (s.isFloat() || s.outputSize % GGUF_TILE_COLUMNS) return false;
+  return true;
+}
+
+uint32_t matrixHeadSplits(const KernelCalibration &calibration, Int8Activations int8Activations,
+                          const Projection &p, uint32_t rows) {
+  const std::array<const Projection *, 1> one{&p};
+  const UnitFormats unit = unitFormats(one);
+  const uint32_t selectedN = p.planOutputs() ? p.planOutputs() : p.outputSize;
+  const uint32_t planRows = std::clamp(rows, GGUF_COLUMN_ROWS + 1u, kMaximumDecodeTileRows);
+  const LinearConfig config = selectProjection(calibration, int8Activations, StepKind::Decode,
+                                               {{selectedN, p.inputSize}, planRows, LinearEpilogue::None}, unit);
+  uint32_t splits = config.tile == LinearTile::GgufMatrix ? config.splits : 1u;
+  while (splits > 1u && p.inputSize / 32u < splits * GGUF_COLUMN_SPLITS) splits /= 2u;
+  return splits;
+}
+
+LinearScratchSize matrixHeadScratchSize(const KernelCalibration &calibration, Int8Activations int8Activations,
+                                        const Projection &p, uint32_t rows) {
+  const uint32_t splits = matrixHeadSplits(calibration, int8Activations, p, rows);
+  if (splits <= 1u) return {};
+  return {0, 0, uint64_t{splits} * rows * p.outputSize * sizeof(float),
+          uint64_t{p.outputSize / GGUF_COLUMN_COLUMNS} * sizeof(uint32_t), 0};
+}
+
 } // namespace
 
 void LinearPlan::requireConfiguration() const {
@@ -810,6 +844,120 @@ bool Linear::takesHyperMix(const LinearPlan &plan, const Projection &p) noexcept
          config.splits == 1 && plan.input() == LinearInput::Plain && plan.destination() == FloatOutput::BFloat16 &&
          segments.size() == 1 && !segments.front().isFloat() && !p.planeInputs() &&
          p.outputSize % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS) == 0;
+}
+
+bool Linear::supportsWideMatrixHead(const Projection &projection, uint32_t rows) const noexcept {
+  return matrixHeadEligible(calibration_, projection, rows, GGUF_ROW_GROUP_ROWS + 1u);
+}
+
+LinearScratchSize Linear::wideMatrixHeadScratchSize(const Projection &projection, uint32_t rows) const {
+  if (!matrixHeadEligible(calibration_, projection, rows, 1u))
+    throw std::invalid_argument("wide matrix head unsupported for projection or rows");
+  return matrixHeadScratchSize(calibration_, int8Activations_, projection, rows);
+}
+
+bool Linear::wideMatrixHeadFits(const Projection &projection, uint32_t rows,
+                                const LinearScratch &scratch) const noexcept {
+  if (!matrixHeadEligible(calibration_, projection, rows, 1u)) return false;
+  const LinearScratchSize need = matrixHeadScratchSize(calibration_, int8Activations_, projection, rows);
+  return scratch.partials.sizeBytes() >= need.partials && scratch.counters.sizeBytes() >= need.counters;
+}
+
+void Linear::addWideMatrixHead(metal::CommandGraph &graph, metal::MetalBuffer input,
+                               const Projection &projection, metal::MetalBuffer output,
+                               uint32_t rows, LinearScratch scratch) const {
+  if (!matrixHeadEligible(calibration_, projection, rows, 1u))
+    throw std::invalid_argument("wide matrix head requires Apple10/11 matrix support, 1..256 rows, and quantized segments");
+  requireSegments(projection, {projection.outputSize, projection.inputSize});
+  const uint32_t n = projection.outputSize, k = projection.inputSize;
+  const uint32_t alignedInputRows = (rows + kMatrixFragmentRows - 1u) / kMatrixFragmentRows * kMatrixFragmentRows;
+  requireBytes(input, uint64_t{alignedInputRows} * k * sizeof(uint16_t), "wide matrix head input");
+  requireBytes(output, uint64_t{rows} * n * elementBytes(projection.destination), "wide matrix head output");
+  const uint32_t splits = matrixHeadSplits(calibration_, int8Activations_, projection, rows);
+  const LinearScratchSize need = matrixHeadScratchSize(calibration_, int8Activations_, projection, rows);
+  requireBytes(scratch.partials, need.partials, "wide matrix head partials");
+  requireBytes(scratch.counters, need.counters, "wide matrix head counters");
+  const auto [partials, counters] = splitScratch({.output = output, .scratch = scratch}, splits);
+  const std::string suffix = rows <= kMaximumStagedRows ? "_m128" : "_m256";
+  const std::string kernel = kernelInstance("gguf_matrix_a", projection.destination) + suffix;
+  for (const QuantizedSegment &s : projection.blocks().segments) {
+    graph.add(kernel, {input, s.plane0, s.plane1Slot(), s.meta, output, partials, counters},
+              GgufColumnParams{rows, k, n, s.columnOffset, s.formatId, splits},
+              {s.outputSize / GGUF_COLUMN_COLUMNS, splits, 1u}, {GGUF_COLUMN_THREADS, 1u, 1u});
+    specializeFormats(graph, std::array{&s});
+  }
+}
+
+bool Linear::supportsGreedyArgmaxHead(const Projection &projection, uint32_t rows) const noexcept {
+  if (!matrixHeadEligible(calibration_, projection, rows, GGUF_COLUMN_ROWS + 1u)) return false;
+  const std::array<const Projection *, 1> one{&projection};
+  const uint32_t selectedN = projection.planOutputs() ? projection.planOutputs() : projection.outputSize;
+  const uint32_t planRows = std::min(rows, kMaximumDecodeTileRows);
+  const LinearConfig config = selectProjection(calibration_, int8Activations_, StepKind::Decode,
+                                               {{selectedN, projection.inputSize}, planRows, LinearEpilogue::None},
+                                               unitFormats(one));
+  return config.tile == LinearTile::GgufMatrix;
+}
+
+LinearScratchSize Linear::greedyArgmaxHeadScratchSize(const Projection &projection, uint32_t rows) const {
+  if (!supportsGreedyArgmaxHead(projection, rows))
+    throw std::invalid_argument("greedy argmax head unsupported for projection or rows");
+  return matrixHeadScratchSize(calibration_, int8Activations_, projection, rows);
+}
+
+bool Linear::greedyArgmaxHeadFits(const Projection &projection, uint32_t rows,
+                                  const LinearScratch &scratch) const noexcept {
+  if (!supportsGreedyArgmaxHead(projection, rows)) return false;
+  const LinearScratchSize need = matrixHeadScratchSize(calibration_, int8Activations_, projection, rows);
+  return scratch.partials.sizeBytes() >= need.partials && scratch.counters.sizeBytes() >= need.counters;
+}
+
+void Linear::addGreedyArgmax(metal::CommandGraph &graph, GreedyArgmaxBuffers buffers,
+                             const Projection &projection, uint32_t rows,
+                             LogitFinishValues finish) const {
+  if (!supportsGreedyArgmaxHead(projection, rows))
+    throw std::invalid_argument("greedy argmax head requires Apple10/11 matrix support, 1..256 rows, and quantized segments");
+  if (finish.tokens > projection.outputSize || !(finish.softcap >= 0.0F))
+    throw std::invalid_argument("invalid greedy argmax finish parameters");
+  requireSegments(projection, {projection.outputSize, projection.inputSize});
+  const uint32_t n = projection.outputSize, k = projection.inputSize;
+  const uint32_t alignedInputRows = (rows + kMatrixFragmentRows - 1u) / kMatrixFragmentRows * kMatrixFragmentRows;
+  requireBytes(buffers.input, uint64_t{alignedInputRows} * k * sizeof(uint16_t), "greedy argmax input");
+  requireBytes(buffers.argmaxValues, uint64_t{rows} * SPLASH_TARGET_SAMPLING_SHARDS * sizeof(float),
+               "greedy argmax values");
+  requireBytes(buffers.argmaxIndices, uint64_t{rows} * SPLASH_TARGET_SAMPLING_SHARDS * sizeof(uint32_t),
+               "greedy argmax indices");
+  requireBytes(buffers.shardScratch, greedyArgmaxScratchBytes(rows), "greedy argmax shard scratch");
+  const bool writeTokens = static_cast<bool>(buffers.outputTokens);
+  if (writeTokens)
+    requireBytes(buffers.outputTokens, uint64_t{rows} * sizeof(uint32_t), "greedy argmax output tokens");
+  const uint32_t splits = matrixHeadSplits(calibration_, int8Activations_, projection, rows);
+  const LinearScratchSize need = matrixHeadScratchSize(calibration_, int8Activations_, projection, rows);
+  requireBytes(buffers.scratch.partials, need.partials, "greedy argmax partials");
+  requireBytes(buffers.scratch.counters, need.counters, "greedy argmax counters");
+
+  const uint32_t slotCount = rows * SPLASH_TARGET_VOCABULARY_RANGES;
+  graph.add("gguf_greedy_argmax_clear", {buffers.shardScratch}, slotCount,
+            {(slotCount + GGUF_COLUMN_THREADS - 1u) / GGUF_COLUMN_THREADS, 1u, 1u}, {GGUF_COLUMN_THREADS, 1u, 1u});
+
+  const metal::MetalBuffer &partials = splits > 1u ? buffers.scratch.partials : buffers.argmaxValues;
+  const metal::MetalBuffer &counters = splits > 1u ? buffers.scratch.counters : buffers.argmaxIndices;
+  const uint32_t suffixRows = rows <= GGUF_ROW_GROUP_ROWS ? matrixRowGroups(rows).rows
+                              : rows <= kMaximumStagedRows ? kMaximumStagedRows
+                                                           : kMaximumWideMatrixRows;
+  const std::string kernel = "gguf_matrix_greedy_m" + std::to_string(suffixRows);
+  for (const QuantizedSegment &s : projection.blocks().segments) {
+    graph.add(kernel,
+              {buffers.input, s.plane0, s.plane1Slot(), s.meta, buffers.shardScratch, partials, counters},
+              GgufGreedyArgmaxParams{rows, k, n, s.columnOffset, s.formatId, splits, finish.tokens, finish.softcap},
+              {s.outputSize / GGUF_COLUMN_COLUMNS, splits, 1u}, {GGUF_COLUMN_THREADS, 1u, 1u});
+    specializeFormats(graph, std::array{&s});
+  }
+  const metal::MetalBuffer &tokensOut = writeTokens ? buffers.outputTokens : buffers.argmaxIndices;
+  graph.add("gguf_greedy_argmax_finalize",
+            {buffers.shardScratch, buffers.argmaxValues, buffers.argmaxIndices, tokensOut},
+            GgufGreedyFinalizeParams{rows, SPLASH_TARGET_SAMPLING_SHARDS, writeTokens ? 1u : 0u},
+            {rows, 1u, 1u}, {GGUF_COLUMN_THREADS, 1u, 1u});
 }
 
 FloatTile Linear::ggufFloatTile(uint32_t rows, uint32_t outputSize, uint32_t formatId) const noexcept {

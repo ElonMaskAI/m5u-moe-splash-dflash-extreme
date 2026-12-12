@@ -47,11 +47,14 @@
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/HyperConnection.h"
+#include "metal/abi/Sampling.h"
 #include "model/SparseRowStore.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/KernelCalibration.hpp"
 #include "ops/KernelSelection.hpp"
 #include "ops/Linear.hpp"
+#include "ops/LogitFinish.hpp"
+#include "ops/Sampling.hpp"
 
 #include <dispatch/dispatch.h>
 
@@ -2313,9 +2316,382 @@ void gatherExtents(MetalBackend &backend) {
           "extent and refused one element short");
 }
 
+// WP-1: Weight-stationary multi-group decode matrix head (`addWideMatrixHead`,
+// `gguf_matrix_a_f32_m128` / `_m256`) at rows = {65, 96, 128, 192, 256}: 100%
+// bitwise identical to sequential 64-row decode-tile chunks (`m16..m64`) and
+// within fp64 bounds across codebook and linear K-quant formats, single- and
+// multi-segment projections, and unsplit + split K configurations.
+void wideMatrixHead(MetalBackend &backend, const Linear &linear) {
+  if (!matrixRuns(linear)) {
+    section("wide matrix head: skipped, the family does not plan the matrix tile");
+    return;
+  }
+  const Linear decodeLinear(backend.capabilities(), Int8Activations::On, StepKind::Decode);
+  DeviceCapabilities highBwCaps = backend.capabilities();
+  highBwCaps.memoryBytesPerSecond = 800'000'000'000ULL;
+  const Linear splitLinear(highBwCaps, Int8Activations::On, StepKind::Decode);
+
+  constexpr uint32_t kMaxWideRows = 256;
+  constexpr uint32_t kRowsToTest[] = {65U, 96U, 128U, 192U, 256U};
+  constexpr uint32_t K = 2048;
+  uint32_t cases = 0;
+
+  const auto runComparison = [&](const Linear &lin, const Projection &head, const std::vector<const Tensor *> &parts,
+                                 const std::vector<float> &x, const std::vector<Dot> &dots,
+                                 const std::string &tag) {
+    Projection fp32Head = head;
+    fp32Head.destination = FloatOutput::Float32;
+    const uint32_t N = fp32Head.outputSize;
+    for (const uint32_t rows : kRowsToTest) {
+      if (!lin.supportsWideMatrixHead(fp32Head, rows)) {
+        fail(tag + " rows=" + std::to_string(rows) + ": supportsWideMatrixHead returned false");
+        continue;
+      }
+      const uint32_t alignedInput = (rows + kMatrixFragmentRows - 1U) / kMatrixFragmentRows * kMatrixFragmentRows;
+      const Guarded input = bfloats(backend, storageRows(x, K, rows, alignedInput));
+      const Guarded wideOut(backend, uint64_t{rows} * N * sizeof(float), 0xFF);
+      const Guarded refOut(backend, uint64_t{alignedInput} * N * sizeof(float), 0xFF);
+
+      const LinearScratchSize wideScratchNeed = lin.wideMatrixHeadScratchSize(fp32Head, rows);
+      const Scratch wideScratch(backend, wideScratchNeed);
+      wideScratch.poison(kPoisonNaN);
+      {
+        CommandGraph graph;
+        lin.addWideMatrixHead(graph, input.view, fp32Head, wideOut.view, rows, wideScratch.bindings());
+        if (graph.dispatches().size() != parts.size()) {
+          fail(tag + " rows=" + std::to_string(rows) + ": expected " + std::to_string(parts.size()) +
+               " wide dispatches, got " + std::to_string(graph.dispatches().size()));
+        }
+        for (const ComputeDispatch &d : graph.dispatches())
+          if (d.threadgroups.z != 1)
+            fail(tag + " rows=" + std::to_string(rows) + ": wide dispatch had grid.z=" + std::to_string(d.threadgroups.z));
+        static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      }
+      if (!wideScratch.intact() || !input.intact() || !wideOut.intact()) {
+        fail(tag + " rows=" + std::to_string(rows) + ": wide scratch/guard/counter check failed");
+        continue;
+      }
+
+      // 64-row chunked baseline with matching K-split count.
+      const uint32_t splits =
+          wideScratchNeed.partials ? static_cast<uint32_t>(wideScratchNeed.partials / (uint64_t{rows} * N * 4)) : 1U;
+      for (uint32_t first = 0; first < rows; first += kMaximumDecodeTileRows) {
+        const uint32_t chunkRows = std::min(rows - first, kMaximumDecodeTileRows);
+        const LinearPlan chunkPlan =
+            Linear::plan({{N, K}, chunkRows, LinearEpilogue::None},
+                         {.tile = LinearTile::GgufMatrix, .splits = splits}, FloatOutput::Float32);
+        const Scratch chunkScratch(backend, chunkPlan.scratchSize());
+        chunkScratch.poison(kPoisonFinite);
+        CommandGraph chunkGraph;
+        const uint64_t passRows = chunkPlan.storageRows();
+        static_cast<void>(lin.add(
+            chunkGraph,
+            {.input = backend.view(input.view, uint64_t{first} * K * 2, passRows * K * 2),
+             .output = backend.view(refOut.view, uint64_t{first} * N * 4, passRows * N * 4),
+             .scratch = chunkScratch.bindings()},
+            fp32Head, chunkPlan));
+        static_cast<void>(backend.submitCommandAsync(chunkGraph.dispatches()).wait());
+        if (!chunkScratch.intact() || !refOut.intact())
+          fail(tag + " rows=" + std::to_string(rows) + ": 64-row reference guard/counter check failed");
+      }
+
+      const auto *gotBits = static_cast<const uint32_t *>(wideOut.view.contents());
+      const auto *refBits = static_cast<const uint32_t *>(refOut.view.contents());
+      uint64_t diffCount = 0, boundFailures = 0;
+      uint64_t firstDiff = 0;
+      for (uint64_t i = 0; i < uint64_t{rows} * N; ++i) {
+        if (gotBits[i] != refBits[i]) {
+          if (!diffCount++) firstDiff = i;
+        }
+        const float val = std::bit_cast<float>(gotBits[i]);
+        const Interval want = projected(dots[i], true);
+        if (!(val >= want.lo && val <= want.hi)) ++boundFailures;
+      }
+      if (diffCount) {
+        fail(tag + " rows=" + std::to_string(rows) + ": " + std::to_string(diffCount) +
+             " bitwise mismatches vs 64-row chunked (first at idx " + std::to_string(firstDiff) + ": got 0x" +
+             std::to_string(gotBits[firstDiff]) + " ref 0x" + std::to_string(refBits[firstDiff]) + ")");
+      }
+      if (boundFailures) {
+        fail(tag + " rows=" + std::to_string(rows) + ": " + std::to_string(boundFailures) + " outputs out of fp64 bound");
+      }
+      ++cases;
+    }
+  };
+
+  const std::vector<float> x = activations(Inputs::Dense, kMaxWideRows, K);
+  for (const Fmt f : {Q4K, Q6K, Q80, IQ4XS, IQ2XXS}) {
+    const Tensor t = tensor(backend, f, 512, K);
+    const Projection p = projection({&t}, 512);
+    const std::vector<Dot> dots = products({&t}, 512, x, kMaxWideRows);
+    runComparison(decodeLinear, p, {&t}, x, dots, std::string(fmtName(f)) + " N512");
+    if (f == Q4K || f == IQ4XS) {
+      const Tensor smallT = tensor(backend, f, 256, K);
+      const Projection smallP = projection({&smallT}, 256);
+      const std::vector<Dot> smallDots = products({&smallT}, 256, x, kMaxWideRows);
+      runComparison(splitLinear, smallP, {&smallT}, x, smallDots, std::string(fmtName(f)) + " split-N256");
+    }
+  }
+  // Multi-segment projection matching DFlashDraft::subsetHead_ row-view geometry (`256 | 256`).
+  const Tensor segA = tensor(backend, Q4K, 256, K), segB = tensor(backend, Q6K, 256, K);
+  const Projection multi = projection({&segA, &segB}, 512);
+  const std::vector<Dot> multiDots = products({&segA, &segB}, 512, x, kMaxWideRows);
+  runComparison(decodeLinear, multi, {&segA, &segB}, x, multiDots, "multi-seg Q4K|Q6K");
+
+  section("wide matrix head: " + std::to_string(cases) + " runs at rows {65,96,128,192,256} across "
+          "Q4_K/Q6_K/Q8_0/IQ4_XS/IQ2_XXS, multi-segment and split-K, 100% bitwise exact vs 64-row chunks "
+          "and within dispatch_apply fp64 bounds");
+}
+
+// WP-2: Fused greedy-argmax vocabulary head (`Linear::addGreedyArgmax`,
+// `gguf_greedy_argmax_clear` -> `gguf_matrix_greedy_m*` -> `gguf_greedy_argmax_finalize`)
+// against full fp32 head + `LogitFinish::add` + `Sampling::addVerify`
+// (`decode_sample_argmax_sharded` + `decode_sample_argmax_reduce`), including
+// exact within-tile & cross-shard ties, padding columns past `tokens`, softcap,
+// +/-0, NaN, +/-Inf, splits == 1 & splits > 1, and multi-segment heads.
+void greedyArgmaxHead(MetalBackend &backend, const Linear &linear) {
+  if (!matrixRuns(linear)) {
+    section("greedy argmax head: skipped, the family does not plan the matrix tile");
+    return;
+  }
+  const Linear decodeLinear(backend.capabilities(), Int8Activations::On, StepKind::Decode);
+  DeviceCapabilities highBwCaps = backend.capabilities();
+  highBwCaps.memoryBytesPerSecond = 800'000'000'000ULL;
+  const Linear splitLinear(highBwCaps, Int8Activations::On, StepKind::Decode);
+
+  constexpr uint32_t K = 2048;
+  uint32_t cases = 0;
+
+  const auto makeTensorFromNative = [&](Fmt f, uint32_t N, std::vector<uint8_t> nativeBytes) -> Tensor {
+    const Packed planes = repack(f, nativeBytes, N, K, nullptr);
+    Tensor t{f, N, K, std::move(nativeBytes), {}};
+    t.segment = QuantizedSegment::planes(f, N, K, upload(backend, planes.w0),
+                                         kQuantFormats[f].plane1_bytes ? upload(backend, planes.w1) : MetalBuffer{},
+                                         upload(backend, planes.meta));
+    return t;
+  };
+
+  // Builds an N=4608 Q8_0 head with exact duplicated rows (within-tile tie: 3==29,
+  // cross-subshard/shard tie: 5==4097, padded sentinel col 4200 >= valid tokens 4100).
+  const uint32_t wideN = 4608, validTokens = 4100;
+  const uint32_t q8RowBytes = rowBytes(Q80, K);
+  std::vector<uint8_t> wideNative = makeNative(Q80, wideN, K, rng);
+  std::memcpy(wideNative.data() + size_t(29) * q8RowBytes, wideNative.data() + size_t(3) * q8RowBytes, q8RowBytes);
+  std::memcpy(wideNative.data() + size_t(4097) * q8RowBytes, wideNative.data() + size_t(5) * q8RowBytes, q8RowBytes);
+  const uint32_t q8Blocks = K / kQuantFormats[Q80].block_elements;
+  for (uint32_t b = 0; b < q8Blocks; ++b) {
+    uint8_t *blk = wideNative.data() + size_t(4200) * q8RowBytes + b * kQuantFormats[Q80].block_bytes;
+    const uint16_t scale = f2h(2.0F);
+    std::memcpy(blk, &scale, 2);
+    std::memset(blk + 2, 127, 32);
+  }
+  const Tensor wideQ8 = makeTensorFromNative(Q80, wideN, std::move(wideNative));
+  const Projection wideProj = [&] {
+    Projection p = projection({&wideQ8}, wideN);
+    p.destination = FloatOutput::Float32;
+    return p;
+  }();
+
+  // Also test a small positive-weight Q8_0 tensor (N=512) for -INF / +INF / NaN / ties + split-K.
+  std::vector<uint8_t> posNative(size_t(512) * q8RowBytes, 0);
+  for (uint32_t c = 0; c < 512; ++c) {
+    const int8_t weight = c >= 400 ? 10 : static_cast<int8_t>(1 + (c % 5));
+    const uint16_t scale = f2h(1.0F);
+    for (uint32_t b = 0; b < q8Blocks; ++b) {
+      uint8_t *blk = posNative.data() + size_t(c) * q8RowBytes + b * kQuantFormats[Q80].block_bytes;
+      std::memcpy(blk, &scale, 2);
+      std::memset(blk + 2, static_cast<uint8_t>(weight), 32);
+    }
+  }
+  std::memcpy(posNative.data() + size_t(275) * q8RowBytes, posNative.data() + size_t(17) * q8RowBytes, q8RowBytes);
+  const Tensor posQ8 = makeTensorFromNative(Q80, 512, std::move(posNative));
+  const Projection posProj = [&] {
+    Projection p = projection({&posQ8}, 512);
+    p.destination = FloatOutput::Float32;
+    return p;
+  }();
+
+  const auto verifyGreedy = [&](const Linear &lin, const Projection &head, uint32_t rows, LogitFinishValues finish,
+                                const std::vector<uint16_t> &inputStorage, const std::string &tag) {
+    const uint32_t N = head.outputSize;
+    const uint32_t alignedInput = (rows + kMatrixFragmentRows - 1U) / kMatrixFragmentRows * kMatrixFragmentRows;
+    const Guarded input = bfloats(backend, inputStorage);
+
+    // 1. Reference path: full fp32 matrix head + LogitFinish::add + Sampling::addVerify.
+    const Guarded refLogits(backend, uint64_t{alignedInput} * N * sizeof(float), 0xFF);
+    const LinearPlan smallMatrixPlan = lin.plan(head, std::min(rows, kMaximumDecodeTileRows));
+    const LinearScratchSize headScratchSize =
+        rows > kMaximumDecodeTileRows ? lin.wideMatrixHeadScratchSize(head, rows)
+        : rows <= GGUF_COLUMN_ROWS   ? smallMatrixPlan.scratchSize()
+                                      : lin.plan(head, rows).scratchSize();
+    const Scratch refScratch(backend, headScratchSize);
+    refScratch.poison(kPoisonNaN);
+    const SamplingWorkspace sw = Sampling::workspace(rows);
+    const Guarded refValues(backend, sw.argmaxValuesBytes, 0xFF);
+    const Guarded refIndices(backend, sw.argmaxIndicesBytes, 0xFF);
+    const Guarded refTokens(backend, uint64_t{rows} * sizeof(uint32_t), 0xFF);
+    const uint32_t lanes = (rows + SPLASH_TARGET_VERIFY_ROWS - 1U) / SPLASH_TARGET_VERIFY_ROWS;
+    const Guarded laneRowsBuf(backend, uint64_t{lanes} * sizeof(SplashLaneRows), 0);
+    auto *laneRowsPtr = static_cast<SplashLaneRows *>(laneRowsBuf.view.contents());
+    for (uint32_t l = 0, first = 0; l < lanes; ++l) {
+      const uint32_t count = std::min(rows - first, SPLASH_TARGET_VERIFY_ROWS);
+      laneRowsPtr[l] = {first, count};
+      first += count;
+    }
+    const Guarded dummyBuf(backend, 64, 0);
+    const Sampling sampling(N);
+    const std::vector<SamplingPolicy> policies(lanes, SamplingPolicy{});
+    const std::vector<uint32_t> stateLanes(lanes, 0);
+    const StopTokens stopTokens{};
+    {
+      CommandGraph graph;
+      if (rows <= GGUF_COLUMN_ROWS) {
+        static_cast<void>(lin.add(graph, {.input = input.view, .output = refLogits.view, .scratch = refScratch.bindings()},
+                                    head, smallMatrixPlan));
+      } else if (rows <= kMaximumDecodeTileRows) {
+        static_cast<void>(lin.add(graph, {.input = input.view, .output = refLogits.view, .scratch = refScratch.bindings()},
+                                    head, lin.plan(head, rows)));
+      } else {
+        lin.addWideMatrixHead(graph, input.view, head, refLogits.view, rows, refScratch.bindings());
+      }
+      LogitFinish::add(graph, refLogits.view, N, rows, finish);
+      sampling.addVerify(graph, policies,
+                         {.logits = refLogits.view,
+                          .partialMasses = dummyBuf.view,
+                          .vocabularyRows = dummyBuf.view,
+                          .uniforms = dummyBuf.view,
+                          .constraintMasks = dummyBuf.view,
+                          .outputTokens = refTokens.view,
+                          .argmaxValues = refValues.view,
+                          .argmaxIndices = refIndices.view,
+                          .inputTokens = dummyBuf.view,
+                          .treeRows = dummyBuf.view,
+                          .vocabularyRanges = dummyBuf.view,
+                          .vocabularyArrivals = dummyBuf.view,
+                          .laneRows = laneRowsBuf.view,
+                          .verifySources = dummyBuf.view,
+                          .candidates = dummyBuf.view,
+                          .treeDraws = dummyBuf.view,
+                          .treeNext = dummyBuf.view},
+                         {lanes, rows, SPLASH_TARGET_VERIFY_ROWS}, stopTokens, {dummyBuf.view, stateLanes});
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    }
+    if (!refScratch.intact() || !refLogits.intact() || !refValues.intact() || !refIndices.intact() ||
+        !refTokens.intact()) {
+      fail(tag + ": reference guard/counter check failed");
+      return;
+    }
+
+    // 2. Fused WP-2 path A (via ArgmaxValues/ArgmaxIndices + decode_sample_argmax_reduce) & B (direct outputTokens).
+    const Scratch fusedScratch(backend, lin.greedyArgmaxHeadScratchSize(head, rows));
+    fusedScratch.poison(kPoisonFinite);
+    const Guarded gotValues(backend, sw.argmaxValuesBytes, 0xA5);
+    const Guarded gotIndices(backend, sw.argmaxIndicesBytes, 0xA5);
+    const Guarded shardScratch(backend, Linear::greedyArgmaxScratchBytes(rows), 0x5A);
+    const Guarded gotTokensA(backend, uint64_t{rows} * sizeof(uint32_t), 0xA5);
+    const Guarded gotTokensB(backend, uint64_t{rows} * sizeof(uint32_t), 0xA5);
+    {
+      CommandGraph graph;
+      lin.addGreedyArgmax(graph,
+                          {.input = input.view,
+                           .argmaxValues = gotValues.view,
+                           .argmaxIndices = gotIndices.view,
+                           .shardScratch = shardScratch.view,
+                           .outputTokens = gotTokensB.view,
+                           .scratch = fusedScratch.bindings()},
+                          head, rows, finish);
+      TargetSamplingParams params{};
+      params.vocabulary = N;
+      std::ranges::copy(stopTokens.ids, params.stop_tokens);
+      graph.add("decode_sample_argmax_reduce",
+                {gotValues.view, gotIndices.view, gotTokensA.view, laneRowsBuf.view}, params,
+                {SPLASH_TARGET_VERIFY_ROWS, lanes, 1U}, {32U, 1U, 1U});
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    }
+    if (!fusedScratch.intact() || !gotValues.intact() || !gotIndices.intact() || !shardScratch.intact() ||
+        !gotTokensA.intact() || !gotTokensB.intact()) {
+      fail(tag + ": fused guard/counter check failed");
+      return;
+    }
+
+    const auto *rv = static_cast<const float *>(refValues.view.contents());
+    const auto *gv = static_cast<const float *>(gotValues.view.contents());
+    const auto *ri = static_cast<const uint32_t *>(refIndices.view.contents());
+    const auto *gi = static_cast<const uint32_t *>(gotIndices.view.contents());
+    const auto *rt = static_cast<const uint32_t *>(refTokens.view.contents());
+    const auto *gta = static_cast<const uint32_t *>(gotTokensA.view.contents());
+    const auto *gtb = static_cast<const uint32_t *>(gotTokensB.view.contents());
+
+    uint64_t shardDiffs = 0, tokDiffs = 0;
+    for (uint32_t r = 0; r < rows; ++r) {
+      for (uint32_t s = 0; s < SPLASH_TARGET_SAMPLING_SHARDS; ++s) {
+        const uint64_t idx = uint64_t{r} * SPLASH_TARGET_SAMPLING_SHARDS + s;
+        const bool sameVal = (rv[idx] == gv[idx]) ||
+                             (std::bit_cast<uint32_t>(rv[idx]) == std::bit_cast<uint32_t>(gv[idx]));
+        if (!sameVal || ri[idx] != gi[idx]) {
+          if (!shardDiffs++) {
+            fail(tag + " shard mismatch at row=" + std::to_string(r) + " shard=" + std::to_string(s) +
+                 " got=(" + digits(gv[idx]) + "," + std::to_string(gi[idx]) + ") ref=(" + digits(rv[idx]) + "," +
+                 std::to_string(ri[idx]) + ")");
+          }
+        }
+      }
+      if (rt[r] != gta[r] || rt[r] != gtb[r]) {
+        if (!tokDiffs++) {
+          fail(tag + " token mismatch at row=" + std::to_string(r) + " gotA=" + std::to_string(gta[r]) +
+               " gotB=" + std::to_string(gtb[r]) + " ref=" + std::to_string(rt[r]));
+        }
+      }
+    }
+    ++cases;
+  };
+
+  auto buildEdgeInputs = [&](uint32_t rows) {
+    const uint32_t aligned = (rows + kMatrixFragmentRows - 1U) / kMatrixFragmentRows * kMatrixFragmentRows;
+    std::vector<float> dense = activations(Inputs::Dense, rows, K);
+    std::vector<uint16_t> buf = storageRows(dense, K, rows, aligned);
+    auto fillRowBits = [&](uint32_t r, uint16_t bf) {
+      if (r < rows) std::fill_n(buf.data() + uint64_t{r} * K, K, bf);
+    };
+    fillRowBits(1, 0x0000);  // +0.0f
+    fillRowBits(2, 0x8000);  // -0.0f
+    fillRowBits(3, kNaN);    // NaN
+    fillRowBits(4, 0x7F7F);  // huge + -> +INF on uniform positive weights
+    fillRowBits(5, 0xFF7F);  // huge - -> -INF on uniform positive weights
+    if (rows > 65) fillRowBits(65, kNaN);
+    if (rows > 128) fillRowBits(128, 0x8000);
+    return buf;
+  };
+
+  for (const uint32_t rows : {3U, 8U, 16U, 32U, 64U, 65U, 96U, 128U, 192U, 256U}) {
+    const std::vector<uint16_t> x = buildEdgeInputs(rows);
+    for (const float cap : {0.0F, 30.0F}) {
+      verifyGreedy(decodeLinear, wideProj, rows, {cap, validTokens}, x,
+                   "wideN4608 rows=" + std::to_string(rows) + " cap=" + std::to_string(int(cap)));
+      verifyGreedy(splitLinear, posProj, rows, {cap, 400U}, x,
+                   "splitPosN512 rows=" + std::to_string(rows) + " cap=" + std::to_string(int(cap)));
+    }
+  }
+
+  // Multi-segment vocabulary head (`256 | 256 | 4096`) at 64, 128, 256 rows with softcap & padding.
+  const Tensor seg0 = tensor(backend, Q4K, 256, K), seg1 = tensor(backend, IQ4XS, 256, K),
+               seg2 = tensor(backend, Q80, 4096, K);
+  Projection multiVocab = projection({&seg0, &seg1, &seg2}, 4608);
+  multiVocab.destination = FloatOutput::Float32;
+  for (const uint32_t rows : {64U, 128U, 256U}) {
+    const std::vector<uint16_t> x = buildEdgeInputs(rows);
+    verifyGreedy(decodeLinear, multiVocab, rows, {30.0F, 4300U}, x,
+                 "multiSegN4608 rows=" + std::to_string(rows));
+  }
+
+  section("greedy argmax head: " + std::to_string(cases) + " fused runs (1-256 rows, m16..m256, softcap 0/30, "
+          "padding mask, ties, +0/-0/NaN/+Inf/-Inf, splits 1 & >1, multi-segment) 100% bit-exact vs "
+          "fp32 + LogitFinish + decode_sample_argmax_sharded + decode_sample_argmax_reduce");
+}
+
 // GGUF_PROJECTION_ONLY=name[,name...] runs the sections of those names alone (register, staged, matrix, spread,
 // column, side-by-side, one-pass, prefill, int8, leading, row-views, split-visibility, narrow, float16, groups128,
-// gather): a long suite in calls of its own.
+// gather, wide-head, greedy-head): a long suite in calls of its own.
 bool wants(const char *name) {
   const char *only = std::getenv("GGUF_PROJECTION_ONLY");
   if (!only) return true;
@@ -2455,6 +2831,8 @@ int main(int argc, char **argv) {
         stagedGather(backend);
         gatherExtents(backend);
       }
+      if (wants("wide-head") || wants("matrix")) wideMatrixHead(backend, linear);
+      if (wants("greedy-head") || wants("matrix")) greedyArgmaxHead(backend, linear);
     } catch (const std::exception &e) {
       std::cerr << "gguf-projection: FAIL: " << e.what() << '\n';
       return 1;

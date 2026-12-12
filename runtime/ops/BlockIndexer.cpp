@@ -238,7 +238,8 @@ void BlockIndexer::addTreeRank(metal::CommandGraph &graph, metal::MetalBuffer sc
   requireBytes(mask, uint64_t{rows.rows} * rows.maskWords * sizeof(uint32_t), "indexer bitmap");
   requireBytes(rowMasks, uint64_t{rows.rows} * sizeof(uint32_t), "indexer row masks");
   // Shard the radix top-k past kShardedSelectBlocks blocks (128K tokens),
-  // where the extra dispatches break even.
+  // where the 4-way replicated threadgroup histogram and extra shards win even
+  // at 32-lane decode on M5 Ultra.
   if (selectScratch && history >= kShardedSelectBlocks) {
     requireBytes(selectScratch, uint64_t{rows.rows} * selectScratchRowBytes(), "indexer select scratch");
     static_assert(80u / SPLASH_TARGET_VERIFY_ROWS <= BLOCK_INDEXER_SELECT_MAX_SHARDS,

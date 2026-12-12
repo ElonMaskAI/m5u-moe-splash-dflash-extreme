@@ -1357,8 +1357,11 @@ class NativeBackend:
 
         def emit(text):
             if job.events.qsize() >= 16384:
-                stop_matched()
-                return
+                raise APIError(
+                    503,
+                    "output stream queue is full",
+                    "stream_backpressure",
+                )
             job.events.put(("text", text))
 
         streamer = CallbackStreamer(

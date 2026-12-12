@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/abi/PagedAttention.h"
+#include "metal/kernels/common/int8_activations.h"
 #include "metal/kernels/common/kv_extent.h"
 #include "metal/kernels/common/kv_nvfp4.h"
 #include "metal/kernels/common/kv_paging.h"
@@ -32,25 +33,50 @@ using namespace metal;
 #define SPLASH_STORE_MAXIMA_bfloat(HeadDim) threadgroup float *maxima = nullptr;
 #define SPLASH_STORE_MAXIMA_SplashKvNvfp4(HeadDim) threadgroup float *maxima = nullptr;
 
-// The largest magnitude of each of the threadgroup's two values, keys' first
-// in `maxima`, values' after them: every thread's, through a maximum per
-// simdgroup and then over the simdgroups'. A maximum is exact, so its order
-// is any.
+// The largest magnitude and finiteness of each of the threadgroup's two
+// values, keys' first in `maxima`, values' after them: every thread's,
+// through a maximum per simdgroup and then over the simdgroups'. A simdgroup
+// holding a NaN or infinity stores -1.0f so fast math cannot drop NaN in
+// simd_max/max or fold isnan/isinf away; finite rows stay bit-identical.
+struct SplashStoreMaxima {
+  float2 maximum;
+  bool key_finite;
+  bool value_finite;
+};
+
 template <uint HeadDim>
-inline float2 splash_store_maxima(float key, float value, threadgroup float *maxima, uint simd_lane,
-                                  uint simd_group) {
+inline SplashStoreMaxima splash_store_maxima_checked(float key, float value, bool key_finite_lane,
+                                                     bool value_finite_lane, threadgroup float *maxima,
+                                                     uint simd_lane, uint simd_group) {
   constexpr uint Groups = HeadDim / 32;
+  const bool key_group_finite = simd_all(key_finite_lane);
+  const bool value_group_finite = simd_all(value_finite_lane);
   const float key_maximum = simd_max(abs(key)), value_maximum = simd_max(abs(value));
   if (simd_lane == 0) {
-    maxima[simd_group] = key_maximum;
-    maxima[Groups + simd_group] = value_maximum;
+    maxima[simd_group] = key_group_finite ? key_maximum : -1.0f;
+    maxima[Groups + simd_group] = value_group_finite ? value_maximum : -1.0f;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float2 maximum = 0.0f;
+  bool key_finite = true, value_finite = true;
 #pragma unroll
-  for (uint group = 0; group < Groups; ++group)
-    maximum = max(maximum, float2(maxima[group], maxima[Groups + group]));
-  return maximum;
+  for (uint group = 0; group < Groups; ++group) {
+    const float k = maxima[group], v = maxima[Groups + group];
+    key_finite &= k >= 0.0f;
+    value_finite &= v >= 0.0f;
+    maximum = max(maximum, float2(k, v));
+  }
+  return {maximum, key_finite, value_finite};
+}
+
+template <uint HeadDim>
+inline float2 splash_store_maxima(float key, float value, threadgroup float *maxima, uint simd_lane,
+                                  uint simd_group) {
+  const SplashStoreMaxima reduced = splash_store_maxima_checked<HeadDim>(
+      key, value, (as_type<uint>(key) & 0x7f800000u) != 0x7f800000u,
+      (as_type<uint>(value) & 0x7f800000u) != 0x7f800000u, maxima, simd_lane, simd_group);
+  return float2(as_type<float>(int8_activation_bits(reduced.maximum.x, reduced.key_finite)),
+                as_type<float>(int8_activation_bits(reduced.maximum.y, reduced.value_finite)));
 }
 
 // The INT8 code of `value` at a row's largest magnitude `maximum`.
@@ -97,13 +123,17 @@ __attribute__((always_inline)) inline void splash_store_kv_slot(
       slab.keys[key_index] = key;
       slab.values[value_index] = value;
     } else {
-      const float2 maximum = splash_store_maxima<HeadDim>(float(key), float(value), maxima, simd_lane, simd_group);
-      slab.keys[key_index] = splash_store_code(float(key), maximum.x);
-      slab.values[value_index] = splash_store_code(float(value), maximum.y);
+      const SplashStoreMaxima reduced = splash_store_maxima_checked<HeadDim>(
+          float(key), float(value), !int8_activation_not_finite(key), !int8_activation_not_finite(value), maxima,
+          simd_lane, simd_group);
+      slab.keys[key_index] = reduced.key_finite ? splash_store_code(float(key), reduced.maximum.x) : char(1);
+      slab.values[value_index] = reduced.value_finite ? splash_store_code(float(value), reduced.maximum.y) : char(1);
       if (dimension == 0) {
         const ulong scale_index = splash_q8_scale_index<KVHeads>(0, 0, page_token);
-        slab.key_scales[scale_index] = maximum.x == 0.0f ? 0.0f : maximum.x / 127.0f;
-        slab.value_scales[scale_index] = maximum.y == 0.0f ? 0.0f : maximum.y / 127.0f;
+        reinterpret_cast<device uint *>(slab.key_scales)[scale_index] = int8_activation_bits(
+            reduced.maximum.x == 0.0f ? 0.0f : reduced.maximum.x / 127.0f, reduced.key_finite);
+        reinterpret_cast<device uint *>(slab.value_scales)[scale_index] = int8_activation_bits(
+            reduced.maximum.y == 0.0f ? 0.0f : reduced.maximum.y / 127.0f, reduced.value_finite);
       }
     }
   }

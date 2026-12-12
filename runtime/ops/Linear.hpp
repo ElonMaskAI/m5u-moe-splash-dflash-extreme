@@ -5,6 +5,7 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
 #include "ops/KernelCalibration.hpp"
+#include "ops/LogitFinish.hpp"
 #include "ops/Weights.hpp"
 
 #include <algorithm>
@@ -127,6 +128,7 @@ enum class LinearTile : uint8_t { GgufStaged, GgufPrefill, GgufRegister, GgufPre
 // and an up plan (LinearEpilogue).
 inline constexpr uint32_t kMaximumDecodeTileRows = GGUF_ROW_GROUP_ROWS;
 inline constexpr uint32_t kMaximumStagedRows = GGUF_STAGED_ROWS;
+inline constexpr uint32_t kMaximumWideMatrixRows = GGUF_WIDE_MATRIX_ROWS;
 // The register tile computes its rows in groups of an activation table's tile
 // (Table16, metal/abi/Gguf.h): a plan of r rows stores ⌈r / 8⌉ of them, at
 // most four (its kernels' lanes, kRegisterTableTiles), so it holds plans of
@@ -364,6 +366,23 @@ struct LinearBuffers final {
   PreparedInput prepared{};
 };
 
+// Buffers for fused greedy-argmax vocabulary head (ops::Linear::addGreedyArgmax):
+// reduces per-shard (max_val, lowest_id) pairs directly into `argmaxValues`
+// ([rows][SPLASH_TARGET_SAMPLING_SHARDS] float) and `argmaxIndices`
+// ([rows][SPLASH_TARGET_SAMPLING_SHARDS] uint32_t), bypassing the large
+// [rows][vocabularySize] fp32 logits buffer. `shardScratch` holds
+// Linear::greedyArgmaxScratchBytes(rows) bytes (DecodeTensor::TargetVocabularyRanges).
+// When `outputTokens` ([rows] uint32_t) is non-empty, also writes each row's
+// winning token ID directly.
+struct GreedyArgmaxBuffers final {
+  metal::MetalBuffer input;
+  metal::MetalBuffer argmaxValues;
+  metal::MetalBuffer argmaxIndices;
+  metal::MetalBuffer shardScratch;
+  metal::MetalBuffer outputTokens{};
+  LinearScratch scratch{};
+};
+
 // Whether plans may round activations to int8 where an int8-activation path
 // takes them, a precision choice made once per runtime (ExecutionPlans) beside
 // the device's measured KernelCalibration: the int8 prefill and decode tiles
@@ -478,6 +497,31 @@ public:
   // The layout the producer of a SwiGLU's normalized rows writes for its first
   // plan (addSwiGlu).
   [[nodiscard]] LinearInput swiGluInput(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows = 0) const;
+
+  // Weight-stationary multi-group decode matrix heads for 65..256 rows (`grid.z == 1`):
+  // streams each column tile's weights once across all active rows (`rows <= kMaximumWideMatrixRows`).
+  [[nodiscard]] bool supportsWideMatrixHead(const Projection &projection, uint32_t rows) const noexcept;
+  [[nodiscard]] LinearScratchSize wideMatrixHeadScratchSize(const Projection &projection, uint32_t rows) const;
+  [[nodiscard]] bool wideMatrixHeadFits(const Projection &projection, uint32_t rows,
+                                        const LinearScratch &scratch) const noexcept;
+  void addWideMatrixHead(metal::CommandGraph &graph, metal::MetalBuffer input,
+                         const Projection &projection, metal::MetalBuffer output,
+                         uint32_t rows, LinearScratch scratch = {}) const;
+
+  // Fused greedy argmax vocabulary head for 1..256 rows: applies exact
+  // LogitFinish (softcap + padding mask) and argmax_shard reduction directly
+  // into `argmaxValues` / `argmaxIndices` (and optionally `outputTokens`),
+  // eliminating the full fp32 logits tensor on unconstrained greedy steps.
+  [[nodiscard]] static constexpr uint64_t greedyArgmaxScratchBytes(uint32_t rows) noexcept {
+    return uint64_t{rows} * SPLASH_TARGET_VOCABULARY_RANGES * sizeof(uint64_t);
+  }
+  [[nodiscard]] bool supportsGreedyArgmaxHead(const Projection &projection, uint32_t rows) const noexcept;
+  [[nodiscard]] LinearScratchSize greedyArgmaxHeadScratchSize(const Projection &projection, uint32_t rows) const;
+  [[nodiscard]] bool greedyArgmaxHeadFits(const Projection &projection, uint32_t rows,
+                                          const LinearScratch &scratch) const noexcept;
+  void addGreedyArgmax(metal::CommandGraph &graph, GreedyArgmaxBuffers buffers,
+                       const Projection &projection, uint32_t rows,
+                       LogitFinishValues finish = {}) const;
 
 private:
   // The partials and counters a dispatch of `splits` K partitions binds: the

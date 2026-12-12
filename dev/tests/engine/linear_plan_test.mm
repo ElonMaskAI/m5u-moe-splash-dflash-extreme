@@ -1731,6 +1731,93 @@ void registerSplitUnits(metal::MetalBackend &backend) {
   }
 }
 
+void wideAndGreedyHeadPlans(metal::MetalBackend &backend) {
+  const Linear apple9 = gpu(9, 10, StepKind::Decode);
+  const Linear apple10 = gpu(10, 32, StepKind::Decode);
+  constexpr uint32_t n = 4096, k = 2048;
+  Projection head(n, k, BlockWeights{{segmentPlanes(backend, GGUF_FMT_Q4K, n, k)}});
+  head.destination = FloatOutput::Float32;
+  Projection partialHead(512, k, BlockWeights{{segmentPlanes(backend, GGUF_FMT_Q4K, 512, k)}});
+  partialHead.destination = FloatOutput::Float32;
+
+  for (const uint32_t rows : {65U, 96U, 128U, 192U, 256U}) {
+    require(!apple9.supportsWideMatrixHead(head, rows), "Apple9 must not advertise wide matrix head");
+    require(apple10.supportsWideMatrixHead(head, rows), "Apple10 must support wide matrix head");
+    const uint32_t alignedInput = (rows + kMatrixFragmentRows - 1U) / kMatrixFragmentRows * kMatrixFragmentRows;
+    const metal::MetalBuffer input = allocate(backend, uint64_t{alignedInput} * k * 2);
+    const metal::MetalBuffer output = allocate(backend, uint64_t{rows} * n * 4);
+    const LinearScratchSize size = apple10.wideMatrixHeadScratchSize(head, rows);
+    const LinearScratch scratch{allocate(backend, size.input), allocate(backend, size.sums),
+                                allocate(backend, size.partials), allocate(backend, size.counters)};
+    require(apple10.wideMatrixHeadFits(head, rows, scratch), "wide matrix scratch must fit");
+    metal::CommandGraph graph;
+    apple10.addWideMatrixHead(graph, input, head, output, rows, scratch);
+    const std::string want = rows <= kMaximumStagedRows ? "gguf_matrix_a_f32_m128" : "gguf_matrix_a_f32_m256";
+    require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == want &&
+                graph.dispatches()[0].threadgroups.z == 1,
+            "wide matrix head did not encode single-wave " + want);
+    requireExtent(backend, input, uint64_t{alignedInput} * k * 2, 2, "wide matrix head input",
+                  [&](metal::CommandGraph &g, const metal::MetalBuffer &view) {
+                    apple10.addWideMatrixHead(g, view, head, output, rows, scratch);
+                  });
+    requireExtent(backend, output, uint64_t{rows} * n * 4, 4, "wide matrix head output",
+                  [&](metal::CommandGraph &g, const metal::MetalBuffer &view) {
+                    apple10.addWideMatrixHead(g, input, head, view, rows, scratch);
+                  });
+  }
+  require(!apple10.supportsWideMatrixHead(head, kMaximumDecodeTileRows), "64 rows uses single-group path");
+  require(!apple10.supportsWideMatrixHead(head, kMaximumWideMatrixRows + 1), ">256 rows refused");
+
+  require(!apple10.supportsGreedyArgmaxHead(head, 1U), "1 row uses GgufColumn path");
+  require(!apple10.supportsGreedyArgmaxHead(head, 2U), "2 rows use GgufColumn path");
+  for (const uint32_t rows : {8U, 64U, 65U, 128U, 256U}) {
+    require(!apple9.supportsGreedyArgmaxHead(head, rows), "Apple9 must not advertise greedy argmax head");
+    require(apple10.supportsGreedyArgmaxHead(head, rows), "Apple10 must support greedy argmax head");
+    const uint32_t alignedInput = (rows + kMatrixFragmentRows - 1U) / kMatrixFragmentRows * kMatrixFragmentRows;
+    const metal::MetalBuffer input = allocate(backend, uint64_t{alignedInput} * k * 2);
+    const metal::MetalBuffer values = allocate(backend, uint64_t{rows} * SPLASH_TARGET_SAMPLING_SHARDS * 4);
+    const metal::MetalBuffer indices = allocate(backend, uint64_t{rows} * SPLASH_TARGET_SAMPLING_SHARDS * 4);
+    const metal::MetalBuffer shardScratch = allocate(backend, Linear::greedyArgmaxScratchBytes(rows));
+    const metal::MetalBuffer tokens = allocate(backend, uint64_t{rows} * 4);
+    const LinearScratchSize size = apple10.greedyArgmaxHeadScratchSize(head, rows);
+    const LinearScratch scratch{allocate(backend, size.input), allocate(backend, size.sums),
+                                allocate(backend, size.partials), allocate(backend, size.counters)};
+    metal::CommandGraph graph;
+    apple10.addGreedyArgmax(graph, {input, values, indices, shardScratch, tokens, scratch}, head, rows,
+                            {30.0F, n - 17});
+    const uint32_t expectedSuffix =
+        rows <= kMaximumDecodeTileRows ? matrixRowGroups(rows).rows : rows <= kMaximumStagedRows ? 128U : 256U;
+    const std::string expectedKernel = "gguf_matrix_greedy_m" + std::to_string(expectedSuffix);
+    require(graph.dispatches().size() == 3 && graph.dispatches()[0].pipelineName == "gguf_greedy_argmax_clear" &&
+                graph.dispatches()[1].pipelineName == expectedKernel && graph.dispatches()[1].threadgroups.z == 1 &&
+                graph.dispatches()[2].pipelineName == "gguf_greedy_argmax_finalize",
+            "greedy argmax head did not encode expected clear/matrix/finalize dispatches for rows=" +
+                std::to_string(rows));
+    requireExtent(backend, shardScratch, Linear::greedyArgmaxScratchBytes(rows), 8, "greedy argmax shard scratch",
+                  [&](metal::CommandGraph &g, const metal::MetalBuffer &view) {
+                    apple10.addGreedyArgmax(g, {input, values, indices, view, tokens, scratch}, head, rows, {0.0F, n});
+                  });
+    requireExtent(backend, values, uint64_t{rows} * SPLASH_TARGET_SAMPLING_SHARDS * 4, 4, "greedy argmax values",
+                  [&](metal::CommandGraph &g, const metal::MetalBuffer &view) {
+                    apple10.addGreedyArgmax(g, {input, view, indices, shardScratch, tokens, scratch}, head, rows,
+                                            {0.0F, n});
+                  });
+    if (rows > 1U) {
+      requireExtent(backend, tokens, uint64_t{rows} * 4, 4, "greedy argmax output tokens",
+                    [&](metal::CommandGraph &g, const metal::MetalBuffer &view) {
+                      apple10.addGreedyArgmax(g, {input, values, indices, shardScratch, view, scratch}, head, rows,
+                                              {0.0F, n});
+                    });
+    }
+  }
+  // Small-N projection where splits > 1 tests fit checks vs empty scratch.
+  const Linear m5max = gpu(10, 32, StepKind::Decode);
+  const LinearScratchSize splitNeed = m5max.wideMatrixHeadScratchSize(partialHead, 128);
+  if (splitNeed.partials) {
+    require(!m5max.wideMatrixHeadFits(partialHead, 128, {}), "empty scratch must fail wideMatrixHeadFits when split");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1763,6 +1850,7 @@ int main(int argc, char **argv) {
     leadingInputViews(backend);
     registerTileExtents(backend);
     registerSplitUnits(backend);
+    wideAndGreedyHeadPlans(backend);
     std::cout << "Linear plans: PASS\n";
   } catch (const std::exception &error) {
     std::cerr << "Linear plans: FAIL: " << error.what() << '\n';

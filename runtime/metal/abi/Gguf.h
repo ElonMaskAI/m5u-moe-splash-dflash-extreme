@@ -57,6 +57,9 @@
 #define GGUF_COLUMN_COLUMNS 32u
 #define GGUF_COLUMN_SPLITS 8u
 #define GGUF_COLUMN_THREADS (GGUF_COLUMN_SPLITS * 32u)
+// Maximum rows per weight-stationary multi-group decode matrix tile dispatch
+// (kernels/decode/linear_gguf_matrix.metal, up to 16 verify lanes * 16 rows).
+#define GGUF_WIDE_MATRIX_ROWS 256u
 struct GgufColumnParams {
   uint32_t rows;        // live rows, 1 to GGUF_COLUMN_ROWS
   uint32_t input_size;  // K
@@ -66,6 +69,29 @@ struct GgufColumnParams {
   uint32_t splits;      // K partitions (grid.y); 1 = no cross-threadgroup reduction
 };
 static_assert(sizeof(GgufColumnParams) == 24, "GGUF column parameters are 24 bytes on both sides");
+
+// Fused vocabulary head + LogitFinish + greedy argmax reduction parameters
+// (kernels/decode/linear_gguf_matrix.metal, ops::Linear::addGreedyArgmax).
+struct GgufGreedyArgmaxParams {
+  uint32_t rows;        // live rows, 1 to GGUF_WIDE_MATRIX_ROWS
+  uint32_t input_size;  // K
+  uint32_t out_stride;  // vocabulary columns of the head projection
+  uint32_t out_offset;  // first vocabulary column of this segment
+  uint32_t format;      // GGUF_FMT_* of this segment
+  uint32_t splits;      // K partitions (grid.y); 1 = no cross-threadgroup reduction
+  uint32_t tokens;      // valid vocabulary tokens [0, tokens); >= tokens act as -infinity
+  float softcap;        // logit softcap (0 = none): softcap * precise::tanh(v / softcap)
+};
+static_assert(sizeof(GgufGreedyArgmaxParams) == 32,
+              "GGUF greedy argmax parameters are 32 bytes on both sides");
+
+struct GgufGreedyFinalizeParams {
+  uint32_t rows;          // live rows
+  uint32_t shards;        // SPLASH_TARGET_SAMPLING_SHARDS (16)
+  uint32_t write_tokens;  // non-zero: write winning token per row to output_tokens
+};
+static_assert(sizeof(GgufGreedyFinalizeParams) == 12,
+              "GGUF greedy finalize parameters are 12 bytes on both sides");
 
 // The unsplit matrix up projection followed by the plain hyper-connection mix.
 struct GgufMatrixMixParams {

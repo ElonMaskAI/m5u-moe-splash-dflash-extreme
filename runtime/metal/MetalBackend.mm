@@ -505,6 +505,21 @@ struct TableReach {
     std::shared_ptr<const std::vector<ReachedView>> reached;
 };
 
+bool sameReachedViews(std::span<const ReachedView> a,
+                      std::span<const ReachedView> b) noexcept {
+    if (a.size() != b.size()) return false;
+    if (a.data() == b.data()) return true;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].offsetBytes != b[i].offsetBytes ||
+            a[i].lengthBytes != b[i].lengthBytes ||
+            a[i].allocation.owner_before(b[i].allocation) ||
+            b[i].allocation.owner_before(a[i].allocation)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct MetalAllocation {
     // Nil while the memory is released (MetalBackend::releaseMemory).
     __strong id<MTLBuffer> buffer = nil;
@@ -668,6 +683,15 @@ struct BackendAsyncState {
         healthy.store(false, std::memory_order_release);
     }
 
+    void markUnhealthyNoexcept(const char *fallback) noexcept {
+        healthy.store(false, std::memory_order_release);
+        try {
+            std::lock_guard lock(healthMutex);
+            if (healthReason.empty() && fallback) healthReason.assign(fallback);
+        } catch (...) {
+        }
+    }
+
     uint64_t beginSubmission() {
         ensureHealthy();
         std::lock_guard lock(gateMutex);
@@ -725,38 +749,46 @@ struct BackendAsyncState {
     [[nodiscard]] bool commandAbandoned() noexcept {
         id<MTLCommandBuffer> command = nil;
         std::function<void(id<MTLCommandBuffer>)> complete;
-        {
-            std::lock_guard lock(gateMutex);
-            if (!commandWatchdog.expired(awakeSeconds())) return false;
-            command = activeCommand;
-            const auto status = command ? command.status
-                                        : MTLCommandBufferStatusNotEnqueued;
-            // Recover terminal results even if the driver has not delivered
-            // its callback. Finish outside the gate: it takes the ticket lock.
-            if (command && (status == MTLCommandBufferStatusCompleted ||
-                            status == MTLCommandBufferStatusError)) {
-                complete = activeCompletion;
-            } else {
-                // Waits that must not throw run this too: the reason drops
-                // its details when they cannot be formatted.
-                std::string reason = "Metal command completion timed out";
-                try {
-                    std::ostringstream message;
-                    message << reason << " after "
-                            << commandWatchdog.timeoutSeconds()
-                            << " seconds (sequence=" << activeSequence
-                            << ", status=" << (command ? commandStatusName(status)
-                                                       : "unavailable")
-                            << ", dispatches=" << activeDispatchCount << ')';
-                    reason = message.str();
-                } catch (const std::bad_alloc &) {
+        try {
+            {
+                std::lock_guard lock(gateMutex);
+                if (!commandWatchdog.expired(awakeSeconds())) return false;
+                command = activeCommand;
+                const auto status = command ? command.status
+                                            : MTLCommandBufferStatusNotEnqueued;
+                // Recover terminal results even if the driver has not delivered
+                // its callback. Finish outside the gate: it takes the ticket lock.
+                if (command && (status == MTLCommandBufferStatusCompleted ||
+                                status == MTLCommandBufferStatusError)) {
+                    complete = activeCompletion;
+                } else {
+                    // Waits that must not throw run this too: the reason drops
+                    // its details when they cannot be formatted.
+                    std::string reason;
+                    try {
+                        reason = "Metal command completion timed out";
+                        std::ostringstream message;
+                        message << reason << " after "
+                                << commandWatchdog.timeoutSeconds()
+                                << " seconds (sequence=" << activeSequence
+                                << ", status=" << (command ? commandStatusName(status)
+                                                           : "unavailable")
+                                << ", dispatches=" << activeDispatchCount << ')';
+                        reason = message.str();
+                    } catch (...) {
+                        markUnhealthyNoexcept("Metal command timeout");
+                        return true;
+                    }
+                    markUnhealthy(std::move(reason));
+                    return true;
                 }
-                markUnhealthy(std::move(reason));
-                return true;
             }
+            if (complete) complete(command);
+            return false;
+        } catch (...) {
+            markUnhealthyNoexcept("Metal command timeout");
+            return true;
         }
-        if (complete) complete(command);
-        return false;
     }
 
     void checkCommandHealth() {
@@ -1101,14 +1133,18 @@ struct CommandTicket::State {
         timing.wallSeconds =
             std::chrono::duration<double>(wallEnd - wallStart).count();
         if (!leadingCommands.empty()) {
-            std::vector<double> buffers;
-            for (id<MTLCommandBuffer> buffer : leadingCommands) {
-                buffers.push_back(buffer.GPUEndTime - buffer.GPUStartTime);
+            try {
+                std::vector<double> buffers;
+                buffers.reserve(leadingCommands.size() + 1);
+                for (id<MTLCommandBuffer> buffer : leadingCommands) {
+                    buffers.push_back(buffer.GPUEndTime - buffer.GPUStartTime);
+                }
+                buffers.push_back(command.GPUEndTime - command.GPUStartTime);
+                std::ranges::nth_element(buffers, buffers.begin() + buffers.size() / 2);
+                timing.medianBufferSeconds = buffers[buffers.size() / 2];
+                timing.longestBufferSeconds = std::ranges::max(buffers);
+            } catch (const std::bad_alloc &) {
             }
-            buffers.push_back(command.GPUEndTime - command.GPUStartTime);
-            std::ranges::nth_element(buffers, buffers.begin() + buffers.size() / 2);
-            timing.medianBufferSeconds = buffers[buffers.size() / 2];
-            timing.longestBufferSeconds = std::ranges::max(buffers);
         }
 
         std::string error;
@@ -1125,17 +1161,23 @@ struct CommandTicket::State {
                 break;
             }
         }
-        const std::string host = hostSteps ? hostSteps->firstFailure() : std::string();
-        if (failed || !host.empty()) {
-            std::ostringstream message;
-            message << "Metal command " << sequence << " failed";
-            if (!host.empty()) message << ": " << host;
-            if (failed && !host.empty()) message << "; then a command buffer failed";
-            if (failed && failed.error) {
-                message << ": " << errorDescription(failed.error);
+        bool hostFailed = false;
+        try {
+            const std::string host = hostSteps ? hostSteps->firstFailure() : std::string();
+            hostFailed = !host.empty();
+            if (failed || hostFailed) {
+                std::ostringstream message;
+                message << "Metal command " << sequence << " failed";
+                if (hostFailed) message << ": " << host;
+                if (failed && hostFailed) message << "; then a command buffer failed";
+                if (failed && failed.error) {
+                    message << ": " << errorDescription(failed.error);
+                }
+                if (hostSteps) message << hostSteps->longest();
+                error = message.str();
             }
-            if (hostSteps) message << hostSteps->longest();
-            error = message.str();
+        } catch (const std::bad_alloc &) {
+            if (error.empty()) error = "Metal command failed";
         }
         if (hostSteps && error.empty()) {
             try {
@@ -1145,7 +1187,7 @@ struct CommandTicket::State {
             }
         }
 
-        finish(timing, std::move(error), host.empty() && failed && commandOutOfMemory(failed.error));
+        finish(timing, std::move(error), !hostFailed && failed && commandOutOfMemory(failed.error));
     }
 
     void finish(CommandTiming result, std::string failure, bool failedOutOfMemory) {
@@ -1401,23 +1443,23 @@ struct MetalBackend::Impl {
                 !source.owner_before(it->second.owner)) {
                 return it->second;
             }
-            CachedReach &entry = reachCache_[key];
-            entry.owner = source;
-            entry.generation = reachGeneration_;
-            entry.detachCount = detachCount_;
-            entry.allocations.clear();
-            entry.tables.clear();
-            entry.declaredIn = 0;
+            CachedReach resolved;
+            resolved.owner = source;
+            resolved.generation = reachGeneration_;
+            resolved.detachCount = detachCount_;
+            resolved.allocations.reserve(source->size());
             for (const ReachedView &view : *source) {
                 const std::shared_ptr<MetalAllocation> allocation = view.allocation.lock();
                 if (!allocation || !allocation->buffer) continue;
                 MetalAllocation *ptr = allocation.get();
-                if (std::ranges::find(entry.allocations, ptr) == entry.allocations.end())
-                    entry.allocations.push_back(ptr);
+                if (std::ranges::find(resolved.allocations, ptr) == resolved.allocations.end())
+                    resolved.allocations.push_back(ptr);
                 if (!allocation->reaches.empty())
-                    entry.tables.push_back({ptr, view.offsetBytes, view.lengthBytes});
+                    resolved.tables.push_back({ptr, view.offsetBytes, view.lengthBytes});
             }
-            return entry;
+            auto &slot = reachCache_[key];
+            slot = std::move(resolved);
+            return slot;
         }
 
         // Makes the buffers of `allocations` the encoder has not declared for
@@ -1447,8 +1489,9 @@ struct MetalBackend::Impl {
     };
 
     EncoderStamps encoderStamps;
-    // Incremented on setTableReach, releaseMemory, and restoreMemory to
-    // invalidate cached AddressTable and TableReach residency metadata.
+    // Incremented on releaseMemory and restoreMemory to invalidate cached
+    // AddressTable and TableReach residency metadata; setTableReach
+    // invalidates only the updated table and affected cache entries.
     uint64_t reachGeneration = 1;
     std::unordered_map<const std::vector<MetalBuffer> *, CachedAddressTable> addressTableCache_;
     std::unordered_map<const std::vector<ReachedView> *, CachedReach> tableReachCache_;
@@ -2328,7 +2371,12 @@ struct MetalBackend::Impl {
                     // keep the buffers alive.
                     __unsafe_unretained id<MTLBuffer> buffers[kBufferArgumentEntries];
                     NSUInteger offsets[kBufferArgumentEntries];
-                    if (tableReachCache_.size() > 512) tableReachCache_.clear();
+                    if (tableReachCache_.size() > 512) {
+                        std::erase_if(tableReachCache_, [](const auto &entry) {
+                            return entry.second.owner.expired();
+                        });
+                        if (tableReachCache_.size() > 512) tableReachCache_.clear();
+                    }
                     EncoderResidency encoderResidency(
                         encoderStamps, tables, tableReachCache_, reachGeneration,
                         accounting->detachCount.load(std::memory_order_acquire));
@@ -2869,13 +2917,29 @@ void MetalBackend::setTableReach(const MetalBuffer &table, std::span<const Metal
         weak->push_back({buffer.impl_->allocation, buffer.impl_->offsetBytes, buffer.impl_->lengthBytes});
     }
     const uint64_t offset = table.impl_->offsetBytes, length = table.impl_->lengthBytes;
+    if (weak->empty()) {
+        const bool overlaps = std::ranges::any_of(allocation.reaches, [&](const TableReach &reach) {
+            const uint64_t end = reach.offsetBytes + reach.lengthBytes;
+            return !(end <= offset || offset + length <= reach.offsetBytes);
+        });
+        if (!overlaps) return;
+    } else {
+        const bool unchanged = std::ranges::any_of(allocation.reaches, [&](const TableReach &reach) {
+            return reach.offsetBytes <= offset &&
+                   offset + length <= reach.offsetBytes + reach.lengthBytes &&
+                   sameReachedViews(*reach.reached, *weak);
+        });
+        if (unchanged) return;
+    }
     // The new range replaces what the old ranges said of its bytes; the
-    // bytes of theirs outside it keep their reach.
+    // bytes of theirs outside it keep their reach. Reserve before moving/copying
+    // so bad_alloc leaves allocation.reaches untouched.
     std::vector<TableReach> kept;
-    for (TableReach &reach : allocation.reaches) {
+    kept.reserve(allocation.reaches.size() + 2);
+    for (const TableReach &reach : allocation.reaches) {
         const uint64_t end = reach.offsetBytes + reach.lengthBytes;
         if (end <= offset || offset + length <= reach.offsetBytes) {
-            kept.push_back(std::move(reach));
+            kept.push_back(reach);
             continue;
         }
         if (reach.offsetBytes < offset)
@@ -2883,11 +2947,39 @@ void MetalBackend::setTableReach(const MetalBuffer &table, std::span<const Metal
         if (offset + length < end)
             kept.push_back({offset + length, end - offset - length, reach.reached});
     }
-    if (!weak->empty()) kept.push_back({offset, length, std::move(weak)});
+    if (!weak->empty()) kept.push_back({offset, length, weak});
+    std::ranges::sort(kept, {}, &TableReach::offsetBytes);
+    size_t merged = 0;
+    for (size_t i = 0; i < kept.size(); ++i) {
+        if (merged > 0 &&
+            kept[merged - 1].offsetBytes + kept[merged - 1].lengthBytes == kept[i].offsetBytes &&
+            sameReachedViews(*kept[merged - 1].reached, *kept[i].reached)) {
+            kept[merged - 1].lengthBytes += kept[i].lengthBytes;
+        } else {
+            if (merged != i) kept[merged] = std::move(kept[i]);
+            ++merged;
+        }
+    }
+    kept.resize(merged);
+    const bool wasEmpty = allocation.reaches.empty();
+    const bool isEmpty = kept.empty();
+    for (const TableReach &oldReach : allocation.reaches) {
+        const auto *oldPtr = oldReach.reached.get();
+        const bool stillPresent = std::ranges::any_of(kept, [oldPtr](const TableReach &nextReach) {
+            return nextReach.reached.get() == oldPtr;
+        });
+        if (!stillPresent) impl_->tableReachCache_.erase(oldPtr);
+    }
     allocation.reaches = std::move(kept);
-    ++impl_->reachGeneration;
-    impl_->addressTableCache_.clear();
-    impl_->tableReachCache_.clear();
+    if (wasEmpty != isEmpty) {
+        const auto referencesAllocation = [&allocation](const auto &entry) {
+            return entry.second.owner.expired() ||
+                   std::ranges::find(entry.second.allocations, &allocation) !=
+                       entry.second.allocations.end();
+        };
+        std::erase_if(impl_->addressTableCache_, referencesAllocation);
+        std::erase_if(impl_->tableReachCache_, referencesAllocation);
+    }
 }
 
 MetalBuffer MetalBackend::view(const MetalBuffer &base,

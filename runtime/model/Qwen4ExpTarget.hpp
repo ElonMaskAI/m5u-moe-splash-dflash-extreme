@@ -41,6 +41,7 @@ public:
   // The hidden rows are the final mix, which the head reads as they are.
   void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer finalHidden,
                     metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const override;
+  [[nodiscard]] bool supportsDecodeGreedyHead(uint32_t rows, ops::LinearScratch scratch) const noexcept override;
   // The GPU hashes the verify rows' PLE rows, and when the table streams a
   // host step of the command stages them, after the hash and beside the
   // verify's work up to the gather that reads them.
@@ -78,6 +79,7 @@ private:
     bool singleStep = false;
     uint32_t rangeFirst = 0;
     uint32_t rangeEnd = 0;
+    uint32_t chunkIndex = 0;
   };
   // The family's prefill layers. The streams start as the embedding's rows;
   // every MoE adds its rows to zeros into the branch the next mix adds to the
@@ -85,6 +87,7 @@ private:
   // its final hidden (QwenTargetDecodeBuffers::finalHidden).
   void addPrefillBegin(PrefillStep &step) const;
   [[nodiscard]] bool attends(uint32_t index) const;
+  void planLastLayerRows(PrefillStep &step, uint32_t index) const;
   void addPrefillLayer(PrefillStep &step, uint32_t index) const;
   // The PLE history a state captured `capture.row` rows into a sequence
   // holds: the history of `auxiliaryIn` advanced by those rows of the
@@ -104,7 +107,7 @@ private:
   // the projection that reads `output` first takes the table the mix writes
   // (the returned input).
   ops::PreparedInput addMix(PrefillStep &step, const Qwen4HyperWeights &hyper, metal::MetalBuffer output,
-                            bool combines, const ops::Projection *next = nullptr) const;
+                            bool combines, const ops::Projection *next = nullptr, uint32_t rows = 0) const;
   // Whether layer application `index`'s FFN output joins the streams in the
   // norm of the mix after it (addMix's `combines`), as a mixer's always does,
   // rather than in a combine of its own: in a decode step or a single-chunk
@@ -149,6 +152,8 @@ private:
   std::vector<const Qwen4ExpLayerWeights *> applications_;
   // The step scratch and the inputs the target makes of a step's tokens.
   Qwen4Steps steps_;
+  // Per-chunk last-tile layouts used when compacting the final layer's QSA.
+  metal::MetalBuffer lastTileLayouts_;
 };
 
 } // namespace splash::model

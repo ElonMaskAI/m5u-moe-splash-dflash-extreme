@@ -190,6 +190,7 @@ public:
     uint32_t firstTile = 0;
     uint32_t splits = 0;
     [[nodiscard]] uint32_t tiles() const noexcept { return kv::attentionTiles(rows); }
+    [[nodiscard]] uint32_t lastTileRowBegin() const noexcept { return (tiles() - 1) * kv::kAttentionTileRows; }
   };
   struct Dispatch final {
     // The plan's sequences it runs, in row order.

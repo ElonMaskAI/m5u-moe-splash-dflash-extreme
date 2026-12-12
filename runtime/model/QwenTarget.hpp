@@ -366,6 +366,12 @@ struct QwenTargetDecodeBuffers final {
   metal::MetalBuffer capturedTargetHidden;
   metal::MetalBuffer finalHidden;
   metal::MetalBuffer logits;
+  // Optional fused greedy-argmax path bypassing `logits` on unconstrained greedy steps:
+  bool greedyArgmax = false;
+  metal::MetalBuffer argmaxValues;
+  metal::MetalBuffer argmaxIndices;
+  metal::MetalBuffer argmaxScratch;
+  metal::MetalBuffer outputTokens;
 };
 
 // A chunk of a prefill command: `rows` rows of its lanes' sequences, packed
@@ -576,6 +582,18 @@ public:
   virtual void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden,
                             metal::MetalBuffer finalHidden, metal::MetalBuffer logits,
                             uint32_t rows, ops::LinearScratch scratch) const = 0;
+  // Whether a decode step of `rows` rows supports the fused greedy-argmax head
+  // directly into ArgmaxValues / ArgmaxIndices (and optional outputTokens) bypassing `logits`.
+  [[nodiscard]] virtual bool supportsDecodeGreedyHead(uint32_t rows, ops::LinearScratch scratch) const noexcept;
+  [[nodiscard]] bool supportsGreedyFinal(const ops::Linear &linear, uint32_t rows) const noexcept;
+  // Runs the vocabulary head + LogitFinish + argmax_shard reduction directly into
+  // `argmaxValues` / `argmaxIndices` (and optionally `outputTokens`) from normalized
+  // `finalHidden` rows without writing the large fp32 logits buffer.
+  void addGreedyFinal(metal::CommandGraph &graph, const ops::Linear &linear,
+                      metal::MetalBuffer finalHidden, metal::MetalBuffer argmaxValues,
+                      metal::MetalBuffer argmaxIndices, metal::MetalBuffer argmaxScratch,
+                      uint32_t rows, ops::LinearScratch scratch,
+                      metal::MetalBuffer outputTokens = {}) const;
   // The inputs the target makes itself of a step's verify input, which the
   // draft's selector writes and addEmbedding gathers: none, but a family's
   // that reads them itself.
@@ -822,6 +840,12 @@ protected:
   void addHead(metal::CommandGraph &graph, const ops::Linear &linear, metal::MetalBuffer input,
                metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
                ops::PreparedInput prepared) const;
+  void addNormalizedGreedyHead(metal::CommandGraph &graph, const ops::Linear &linear,
+                               const ops::NormWeights &finalNorm, metal::MetalBuffer hidden,
+                               metal::MetalBuffer finalHidden, metal::MetalBuffer argmaxValues,
+                               metal::MetalBuffer argmaxIndices, metal::MetalBuffer argmaxScratch,
+                               uint32_t rows, ops::LinearScratch scratch,
+                               metal::MetalBuffer outputTokens = {}) const;
   // The plans of a step's projections: a decode step's or a prompt chunk's
   // (ops::StepKind).
   [[nodiscard]] const ops::Linear &linear(const PrefillStep &step) const noexcept {

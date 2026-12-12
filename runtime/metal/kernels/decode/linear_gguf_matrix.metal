@@ -14,6 +14,7 @@
 #pragma clang fp reassociate(off)
 #include "metal/abi/Gguf.h"
 #include "metal/abi/HyperConnection.h"
+#include "metal/abi/Sampling.h"
 #include "metal/kernels/common/gguf_matrix_tile.h"
 #include "metal/kernels/common/gguf_segments.h"
 #include "metal/kernels/common/gguf_tile.h"
@@ -268,6 +269,295 @@ inline void project_hyper_mix(device const bfloat *input, Planes planes, device 
   }
 }
 
+// Threadgroup memory for weight-stationary multi-group decode matrix tiles
+// (65..256 rows): unions the 9 KiB cooperative operand stage + codebook table
+// with the 4-byte split arrival word, remaining well within 16 KiB SRAM.
+struct SharedWide {
+  union {
+    MatrixWideStage stage;
+    uint arrival;
+  };
+};
+static_assert(sizeof(SharedWide) <= 16384, "gguf_matrix::SharedWide must fit within 16 KiB");
+
+// Exact LogitFinish + argmax_shard ordering helpers matching sampling.metal and
+// logit_finish.metal bit for bit. Empty sentinel is 0ul (every selectable float's
+// ordered key is >= 0x00800000u).
+inline bool argmax_unselectable(float value) {
+  const uint bits = as_type<uint>(value);
+  return (bits & 0x7fffffffu) > 0x7f800000u || bits == 0xff800000u;
+}
+inline uint argmax_logit_key(float value) {
+  uint bits = as_type<uint>(value);
+  bits = (bits << 1) ? bits : 0u;
+  return (bits & 0x80000000u) ? ~bits : bits | 0x80000000u;
+}
+inline float argmax_key_logit(uint key) {
+  return as_type<float>((key & 0x80000000u) ? (key & 0x7fffffffu) : ~key);
+}
+inline ulong argmax_pack(float value, uint token) {
+  return (ulong(argmax_logit_key(value)) << 32) | ulong(~token);
+}
+inline uint greedy_subshard(uint destination0) {
+  // Aligns shard assignment (destination0 >> 8) & 15 with decode_sample_argmax_sharded
+  // while spreading 4096-token blocks across 16 sub-shards per shard (256 slots/row).
+  return (((destination0 >> 8) & (SPLASH_TARGET_SAMPLING_SHARDS - 1u)) << 4) |
+         ((destination0 >> 12) & 15u);
+}
+
+// Reduces one simdgroup's 32 columns of one live row across lanes 0..31 and
+// folds the winner into shard_pairs[row][subshard] via lock-free 64-bit atomic max.
+inline void argmax_reduce_store_simd(float val, uint token, uint row, uint lane, uint valid_tokens,
+                                     float softcap, uint subshard, device atomic_ulong *shard_pairs) {
+  float v = -INFINITY;
+  uint idx = 0xffffffffu;
+  if (token < valid_tokens) {
+    if (softcap != 0.0f) val = softcap * precise::tanh(val / softcap);
+    if (!argmax_unselectable(val)) {
+      v = val;
+      idx = token;
+    }
+  }
+  const float best = simd_max(v);
+  const uint best_idx = simd_min(v == best ? idx : 0xffffffffu);
+  if (lane == 0u && best_idx != 0xffffffffu) {
+    atomic_max_explicit(&shard_pairs[ulong(row) * SPLASH_TARGET_VOCABULARY_RANGES + subshard],
+                        argmax_pack(best, best_idx), memory_order_relaxed);
+  }
+}
+
+// Reduces each of the 16 rows in one cooperative fragment across the 4 lanes per
+// row (`lane ^ 1`, `lane ^ 8`) purely in registers and commits 1 atomic max per live row.
+inline void argmax_reduce_fragment_store(thread const float (&vals)[16], uint frag_row0, ushort2 coord,
+                                         uint total_rows, uint destination0, uint valid_tokens, float softcap,
+                                         uint subshard, uint lane, device atomic_ulong *shard_pairs) {
+#pragma unroll
+  for (ushort r8 = 0; r8 < 2; ++r8) {
+    const uint r = frag_row0 + uint(coord.y) + 8u * uint(r8);
+    const bool valid_row = r < total_rows;
+    float bval = -INFINITY;
+    uint btok = 0xffffffffu;
+    if (valid_row) {
+#pragma unroll
+      for (ushort hi = 0; hi < 2; ++hi) {
+#pragma unroll
+        for (ushort lo = 0; lo < 4; ++lo) {
+          const ushort e = ushort(r8 * 4u + hi * 8u + lo);
+          const uint token = destination0 + uint(coord.x) + 16u * hi + lo;
+          if (token >= valid_tokens) continue;
+          float v = vals[e];
+          if (softcap != 0.0f) v = softcap * precise::tanh(v / softcap);
+          if (argmax_unselectable(v)) continue;
+          if (v > bval || (v == bval && token < btok)) {
+            bval = v;
+            btok = token;
+          }
+        }
+      }
+    }
+    const auto merge_xor = [&](ushort mask) __attribute__((always_inline)) {
+      const float oval = simd_shuffle_xor(bval, mask);
+      const uint otok = simd_shuffle_xor(btok, mask);
+      if (oval > bval || (oval == bval && otok < btok)) {
+        bval = oval;
+        btok = otok;
+      }
+    };
+    merge_xor(ushort(1u));
+    merge_xor(ushort(8u));
+    if (valid_row && (lane & 9u) == 0u && btok != 0xffffffffu) {
+      atomic_max_explicit(&shard_pairs[ulong(r) * SPLASH_TARGET_VOCABULARY_RANGES + subshard],
+                          argmax_pack(bval, btok), memory_order_relaxed);
+    }
+  }
+}
+
+// Weight-stationary single-pass multi-group projection for 65..256 rows (`grid.z == 1`):
+// streams each 32-column weight tile from DRAM once across all 8 simdgroups' row fragments.
+template <GgufEpilogue Ep, ushort FragmentsPerSg, class Out>
+inline void project_wide(device const bfloat *input, Planes planes, device const bfloat *aux, device Out *output,
+                         device coherent(device) float *partials, device atomic_uint *counters,
+                         const GgufColumnParams p, uint tile, uint split, uint sg, uint lane,
+                         threadgroup SharedWide &shared) {
+  const uint tid = sg * 32u + lane, K = p.input_size, groups = K / 32u;
+  const uint begin = split * groups / p.splits, end = (split + 1u) * groups / p.splits;
+  const uint column0 = tile * GGUF_COLUMN_COLUMNS, destination0 = p.out_offset + column0;
+  const auto at = [&](uint row, uint column) { return ulong(row) * p.out_stride + destination0 + column; };
+  const auto partial = [&](uint s, uint row, uint column) {
+    return (ulong(s) * p.rows + row) * p.out_stride + destination0 + column;
+  };
+  float own[FragmentsPerSg][16];
+  ushort2 saved_coord{0, 0};
+  fused_formats()(p.format, [&](auto f) {
+    typedef decltype(f) F;
+    quant_pair_table<F>(shared.stage.table, tid, GGUF_COLUMN_THREADS);
+    matrix_sums_wide<F, FragmentsPerSg>(
+        input, K, p.rows, planes.w0, planes.w1, planes.meta, column0, begin, end, shared.stage, sg, ushort(lane),
+        [&](ushort fi, uint frag_row0, ushort2 coord, thread float (&vals)[16]) __attribute__((always_inline)) {
+          saved_coord = coord;
+          if (frag_row0 >= p.rows) return;
+#pragma unroll
+          for (ushort e = 0; e < 16; ++e) {
+            const uint r = frag_row0 + uint(coord.y + 8u * ((e >> 2) & 1u));
+            if (r >= p.rows) continue;
+            const uint col = uint(coord.x + 16u * (e >> 3) + (e & 3u));
+            const float total = vals[e];
+            own[fi][e] = total;
+            if (p.splits > 1u) partials[partial(split, r, col)] = total;
+            else output[at(r, col)] = gguf_epilogue<Ep, Out>(total, aux, at(r, col));
+          }
+        });
+  });
+  if (p.splits == 1u) return;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device atomic_uint *counter = counters + destination0 / GGUF_COLUMN_COLUMNS;
+  if (!split_arrive_last(counter, p.splits, tid, &shared.arrival)) return;
+#pragma unroll
+  for (ushort fi = 0; fi < FragmentsPerSg; ++fi) {
+    const uint frag_row0 = (uint(fi) * GGUF_COLUMN_SPLITS + sg) * kMatrixFragmentRows;
+    if (frag_row0 >= p.rows) continue;
+#pragma unroll
+    for (ushort e = 0; e < 16; ++e) {
+      const uint r = frag_row0 + uint(saved_coord.y + 8u * ((e >> 2) & 1u));
+      if (r >= p.rows) continue;
+      const uint col = uint(saved_coord.x + 16u * (e >> 3) + (e & 3u));
+      const float total =
+          split_sum(own[fi][e], split, p.splits, [&](uint s) { return partials[partial(s, r, col)]; });
+      output[at(r, col)] = gguf_epilogue<Ep, Out>(total, aux, at(r, col));
+    }
+  }
+  split_release(counter, tid);
+}
+
+// Fused greedy vocabulary head for 1..64 rows: computes exact matrix sums into
+// shard_pairs without writing the large fp32 logits buffer.
+template <ushort Fragments>
+inline void project_greedy(device const bfloat *input, Planes planes, device atomic_ulong *shard_pairs,
+                           device coherent(device) float *partials, device atomic_uint *counters,
+                           const GgufGreedyArgmaxParams p, uint tile, uint split, uint rows_group, uint sg, uint lane,
+                           threadgroup Shared &shared) {
+  const uint tid = sg * 32u + lane, K = p.input_size, groups = K / 32u;
+  constexpr uint kGroupRows = Fragments * kMatrixFragmentRows;
+  const uint row0 = rows_group * kGroupRows, live = min(p.rows - row0, kGroupRows);
+  const uint begin = split * groups / p.splits, end = (split + 1u) * groups / p.splits;
+  const uint column0 = tile * GGUF_COLUMN_COLUMNS, destination0 = p.out_offset + column0;
+  const uint valid_tokens = p.tokens ? min(p.tokens, p.out_stride) : p.out_stride;
+  const uint subshard = greedy_subshard(destination0);
+  const auto partial = [&](uint s, uint row, uint column) {
+    return (ulong(s) * p.rows + row) * p.out_stride + destination0 + column;
+  };
+  float own[Fragments][kOutputs];
+  fused_formats()(p.format, [&](auto f) {
+    typedef decltype(f) F;
+    quant_pair_table<F>(shared.table, tid, GGUF_COLUMN_THREADS);
+    matrix_sums<F, Fragments>(
+        input + ulong(row0) * K, K, planes.w0, planes.w1, planes.meta, column0, begin + sg, end, GGUF_COLUMN_SPLITS,
+        shared.table, ushort(lane), [&](ushort fi, auto elements) __attribute__((always_inline)) {
+          const uint first = uint(fi) * kMatrixFragmentRows,
+                     rows = live > first ? min(live - first, uint(kMatrixFragmentRows)) : 0u;
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          elements([&](uint row, uint column, float v) __attribute__((always_inline)) {
+            if (row < rows) shared.parts[sg][row][column] = v;
+          });
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+          for (uint o = 0; o < kOutputs; ++o) {
+            const uint index = tid + o * GGUF_COLUMN_THREADS, row = index / GGUF_COLUMN_COLUMNS,
+                       column = index % GGUF_COLUMN_COLUMNS, r = row0 + first + row;
+            if (row >= rows) continue;
+            float total = 0.0f;
+            for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += shared.parts[s][row][column];
+            own[fi][o] = total;
+            if (p.splits > 1u) partials[partial(split, r, column)] = total;
+            else argmax_reduce_store_simd(total, destination0 + column, r, lane, valid_tokens, p.softcap,
+                                          subshard, shard_pairs);
+          }
+        });
+  });
+  if (p.splits == 1u) return;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device atomic_uint *counter =
+      counters + rows_group * (p.out_stride / GGUF_COLUMN_COLUMNS) + destination0 / GGUF_COLUMN_COLUMNS;
+  if (!split_arrive_last(counter, p.splits, tid, &shared.arrival)) return;
+#pragma unroll
+  for (ushort fi = 0; fi < Fragments; ++fi)
+#pragma unroll
+    for (uint o = 0; o < kOutputs; ++o) {
+      const uint index = tid + o * GGUF_COLUMN_THREADS, row = index / GGUF_COLUMN_COLUMNS,
+                 column = index % GGUF_COLUMN_COLUMNS, r = row0 + fi * kMatrixFragmentRows + row;
+      if (r >= row0 + live) continue;
+      const float total =
+          split_sum(own[fi][o], split, p.splits, [&](uint s) { return partials[partial(s, r, column)]; });
+      argmax_reduce_store_simd(total, destination0 + column, r, lane, valid_tokens, p.softcap, subshard, shard_pairs);
+    }
+  split_release(counter, tid);
+}
+
+// Weight-stationary fused greedy vocabulary head for 65..256 rows (`grid.z == 1`).
+template <ushort FragmentsPerSg>
+inline void project_wide_greedy(device const bfloat *input, Planes planes, device atomic_ulong *shard_pairs,
+                                device coherent(device) float *partials, device atomic_uint *counters,
+                                const GgufGreedyArgmaxParams p, uint tile, uint split, uint sg, uint lane,
+                                threadgroup SharedWide &shared) {
+  const uint tid = sg * 32u + lane, K = p.input_size, groups = K / 32u;
+  const uint begin = split * groups / p.splits, end = (split + 1u) * groups / p.splits;
+  const uint column0 = tile * GGUF_COLUMN_COLUMNS, destination0 = p.out_offset + column0;
+  const uint valid_tokens = p.tokens ? min(p.tokens, p.out_stride) : p.out_stride;
+  const uint subshard = greedy_subshard(destination0);
+  const auto partial = [&](uint s, uint row, uint column) {
+    return (ulong(s) * p.rows + row) * p.out_stride + destination0 + column;
+  };
+  float own[FragmentsPerSg][16];
+  ushort2 saved_coord{0, 0};
+  fused_formats()(p.format, [&](auto f) {
+    typedef decltype(f) F;
+    quant_pair_table<F>(shared.stage.table, tid, GGUF_COLUMN_THREADS);
+    matrix_sums_wide<F, FragmentsPerSg>(
+        input, K, p.rows, planes.w0, planes.w1, planes.meta, column0, begin, end, shared.stage, sg, ushort(lane),
+        [&](ushort fi, uint frag_row0, ushort2 coord, thread float (&vals)[16]) __attribute__((always_inline)) {
+          saved_coord = coord;
+          if (frag_row0 >= p.rows) return;
+          if (p.splits > 1u) {
+#pragma unroll
+            for (ushort e = 0; e < 16; ++e) {
+              own[fi][e] = vals[e];
+              const uint r = frag_row0 + uint(coord.y + 8u * ((e >> 2) & 1u));
+              if (r < p.rows) {
+                const uint col = uint(coord.x + 16u * (e >> 3) + (e & 3u));
+                partials[partial(split, r, col)] = vals[e];
+              }
+            }
+          } else {
+            argmax_reduce_fragment_store(vals, frag_row0, coord, p.rows, destination0, valid_tokens, p.softcap,
+                                         subshard, lane, shard_pairs);
+          }
+        });
+  });
+  if (p.splits == 1u) return;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device atomic_uint *counter = counters + destination0 / GGUF_COLUMN_COLUMNS;
+  if (!split_arrive_last(counter, p.splits, tid, &shared.arrival)) return;
+#pragma unroll
+  for (ushort fi = 0; fi < FragmentsPerSg; ++fi) {
+    const uint frag_row0 = (uint(fi) * GGUF_COLUMN_SPLITS + sg) * kMatrixFragmentRows;
+    if (frag_row0 >= p.rows) continue;
+    float reduced[16];
+#pragma unroll
+    for (ushort e = 0; e < 16; ++e) {
+      const uint r = frag_row0 + uint(saved_coord.y + 8u * ((e >> 2) & 1u));
+      if (r >= p.rows) {
+        reduced[e] = 0.0f;
+        continue;
+      }
+      const uint col = uint(saved_coord.x + 16u * (e >> 3) + (e & 3u));
+      reduced[e] = split_sum(own[fi][e], split, p.splits, [&](uint s) { return partials[partial(s, r, col)]; });
+    }
+    argmax_reduce_fragment_store(reduced, frag_row0, saved_coord, p.rows, destination0, valid_tokens, p.softcap,
+                                 subshard, lane, shard_pairs);
+  }
+  split_release(counter, tid);
+}
+
 } // namespace gguf_matrix
 
 // Grid (the tensor's columns / GGUF_COLUMN_COLUMNS, K partitions, row groups), GGUF_COLUMN_THREADS threads; a row
@@ -346,6 +636,93 @@ GGUF_MATRIX_ROWS(2, 32)
 GGUF_MATRIX_ROWS(3, 48)
 GGUF_MATRIX_ROWS(4, 64)
 #undef GGUF_MATRIX_ROWS
+
+// Weight-stationary multi-group decode matrix kernels for 65..256 rows (grid.z == 1).
+#define GGUF_MATRIX_WIDE(Name, Ep, Out, FPerSg)                                                                \
+  kernel void Name(GGUF_MATRIX_ARGS, device Out *output [[buffer(4)]], GGUF_MATRIX_SPLIT_ARGS(5),              \
+                   constant GgufColumnParams &p [[buffer(7)]], GGUF_MATRIX_THREAD_ARGS) {                      \
+    threadgroup gguf_matrix::SharedWide shared;                                                                \
+    gguf_matrix::project_wide<Ep, FPerSg, Out>(input, {w0, w1, meta}, input, output, partials, counters, p,    \
+                                               group.x, group.y, sg, lane, shared);                            \
+  }
+GGUF_MATRIX_WIDE(gguf_matrix_a_m128, EpNone, bfloat, 1)
+GGUF_MATRIX_WIDE(gguf_matrix_a_m256, EpNone, bfloat, 2)
+GGUF_MATRIX_WIDE(gguf_matrix_a_f32_m128, EpNone, float, 1)
+GGUF_MATRIX_WIDE(gguf_matrix_a_f32_m256, EpNone, float, 2)
+#undef GGUF_MATRIX_WIDE
+
+// Fused greedy argmax vocabulary head kernels (1..64 and weight-stationary 65..256).
+#define GGUF_MATRIX_GREEDY(Name, F)                                                                            \
+  kernel void Name(GGUF_MATRIX_ARGS, device atomic_ulong *shard_pairs [[buffer(4)]],                           \
+                   GGUF_MATRIX_SPLIT_ARGS(5), constant GgufGreedyArgmaxParams &p [[buffer(7)]],                \
+                   GGUF_MATRIX_THREAD_ARGS) {                                                                  \
+    threadgroup gguf_matrix::Shared shared;                                                                    \
+    gguf_matrix::project_greedy<F>(input, {w0, w1, meta}, shard_pairs, partials, counters, p, group.x,         \
+                                   group.y, group.z, sg, lane, shared);                                        \
+  }
+GGUF_MATRIX_GREEDY(gguf_matrix_greedy_m16, 1)
+GGUF_MATRIX_GREEDY(gguf_matrix_greedy_m32, 2)
+GGUF_MATRIX_GREEDY(gguf_matrix_greedy_m48, 3)
+GGUF_MATRIX_GREEDY(gguf_matrix_greedy_m64, 4)
+#undef GGUF_MATRIX_GREEDY
+
+#define GGUF_MATRIX_WIDE_GREEDY(Name, FPerSg)                                                                  \
+  kernel void Name(GGUF_MATRIX_ARGS, device atomic_ulong *shard_pairs [[buffer(4)]],                           \
+                   GGUF_MATRIX_SPLIT_ARGS(5), constant GgufGreedyArgmaxParams &p [[buffer(7)]],                \
+                   GGUF_MATRIX_THREAD_ARGS) {                                                                  \
+    threadgroup gguf_matrix::SharedWide shared;                                                                \
+    gguf_matrix::project_wide_greedy<FPerSg>(input, {w0, w1, meta}, shard_pairs, partials, counters, p,        \
+                                             group.x, group.y, sg, lane, shared);                              \
+  }
+GGUF_MATRIX_WIDE_GREEDY(gguf_matrix_greedy_m128, 1)
+GGUF_MATRIX_WIDE_GREEDY(gguf_matrix_greedy_m256, 2)
+#undef GGUF_MATRIX_WIDE_GREEDY
+
+kernel void gguf_greedy_argmax_clear(device ulong *shard_pairs [[buffer(0)]], constant uint &count [[buffer(1)]],
+                                     uint tid [[thread_position_in_grid]]) {
+  if (tid < count) shard_pairs[tid] = 0ul;
+}
+
+kernel void gguf_greedy_argmax_finalize(device const ulong *shard_pairs [[buffer(0)]],
+                                        device float *partial_values [[buffer(1)]],
+                                        device uint *partial_indices [[buffer(2)]],
+                                        device uint *output_tokens [[buffer(3)]],
+                                        constant GgufGreedyFinalizeParams &p [[buffer(4)]],
+                                        uint group_id [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
+  const uint row = group_id;
+  if (row >= p.rows) return;
+  threadgroup ulong shard_best[SPLASH_TARGET_SAMPLING_SHARDS];
+  const auto simd_max_packed = [](ulong v, ushort mask) __attribute__((always_inline)) {
+    const uint o_hi = simd_shuffle_xor(uint(v >> 32), mask);
+    const uint o_lo = simd_shuffle_xor(uint(v), mask);
+    const ulong other = (ulong(o_hi) << 32) | ulong(o_lo);
+    return v >= other ? v : other;
+  };
+  ulong best = shard_pairs[ulong(row) * SPLASH_TARGET_VOCABULARY_RANGES + tid];
+  best = simd_max_packed(best, ushort(8u));
+  best = simd_max_packed(best, ushort(4u));
+  best = simd_max_packed(best, ushort(2u));
+  best = simd_max_packed(best, ushort(1u));
+  if ((tid & 15u) == 0u) {
+    const uint shard = tid >> 4;
+    shard_best[shard] = best;
+    const ulong out = ulong(row) * p.shards + shard;
+    partial_values[out] = best ? gguf_matrix::argmax_key_logit(uint(best >> 32)) : -INFINITY;
+    partial_indices[out] = best ? ~uint(best) : 0xffffffffu;
+  }
+  if (p.write_tokens != 0u) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+      ulong overall = tid < SPLASH_TARGET_SAMPLING_SHARDS ? shard_best[tid] : 0ul;
+      overall = simd_max_packed(overall, ushort(8u));
+      overall = simd_max_packed(overall, ushort(4u));
+      overall = simd_max_packed(overall, ushort(2u));
+      overall = simd_max_packed(overall, ushort(1u));
+      if (tid == 0u) output_tokens[row] = overall ? ~uint(overall) : 0xffffffffu;
+    }
+  }
+}
 #undef GGUF_MATRIX_MIX
 #undef GGUF_MATRIX_FUSED
 #undef GGUF_MATRIX_AUX

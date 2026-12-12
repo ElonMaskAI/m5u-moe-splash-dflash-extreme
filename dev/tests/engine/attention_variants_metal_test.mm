@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <dispatch/dispatch.h>
 #include <exception>
@@ -30,6 +31,7 @@
 #include <numeric>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -1236,12 +1238,583 @@ void checkOutputRows(metal::MetalBackend &backend) {
   std::cout << "ungated output rows: every row, last rows and Table16 of a chunk and of lanes PASS\n";
 }
 
+// Flash-Next G=12 INT8 (Tokens=16, Blocks=4, <= 16 KiB) sparse attention
+// accuracy, located cache paths, tree verify, non-finite row_scale[96] pass 0
+// & pass 1 isolation, B1 tiles==1 (40 splits) vs tiles==2 (32 splits) planning,
+// and representative/32-lane batch sweeps against an FP64 CPU reference.
+namespace sparse_g12 {
+
+constexpr uint32_t kSparseQueryHeads = 24, kSparseKvHeads = 2, kSparseGroup = 12, kSparseDim = 256;
+constexpr uint32_t kSparseTileRows = kv::kAttentionTileRows;
+
+kv::Layout sparseLayout(uint32_t layers = 1) {
+  return {.attentionLayers = layers,
+          .kvHeads = kSparseKvHeads,
+          .headDimension = kSparseDim,
+          .format = kv::Format::Int8,
+          .valuesTokenMajor = true,
+          .reads = kv::Reads::SelectedBlocks};
+}
+
+struct SparseCase final {
+  uint32_t lanes = 0;
+  uint32_t rows = 0;
+  uint32_t stride = 0;
+  bool int8Queries = false;
+  std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> histories{};
+  HostKvExtents pool;
+  SplashKvLayer layer{};
+  std::array<std::vector<uint32_t>, SPLASH_MAXIMUM_BATCH_WIDTH> pages;
+  std::array<metal::MetalBuffer, SPLASH_MAXIMUM_BATCH_WIDTH> tables;
+  metal::MetalBuffer keys, values, queries, packed, layout, output;
+  std::vector<uint32_t> mask;
+  uint32_t maskWords = 0;
+
+  [[nodiscard]] uint32_t page(uint32_t lane, uint32_t token) const { return pages[lane][token / kPageTokens]; }
+  [[nodiscard]] uint64_t packedWidth() const { return uint64_t{2 * kSparseQueryHeads + 2 * kSparseKvHeads} * kSparseDim; }
+  [[nodiscard]] uint64_t queryIndex(uint32_t lane, uint32_t head, uint32_t row, uint32_t d) const {
+    return (((uint64_t{lane} * kSparseKvHeads + head / kSparseGroup) * stride + row) * kSparseGroup +
+            head % kSparseGroup) *
+               kSparseDim +
+           d;
+  }
+  [[nodiscard]] uint64_t outputIndex(uint32_t lane, uint32_t head, uint32_t row, uint32_t d) const {
+    return ((uint64_t{lane} * rows + row) * kSparseQueryHeads + head) * kSparseDim + d;
+  }
+  [[nodiscard]] bool attends(uint32_t lane, uint32_t row, uint32_t token) const {
+    const uint32_t block = token / SPLASH_ATTENTION_BLOCK_TOKENS;
+    return (mask[(uint64_t{lane} * rows + row) * maskWords + block / 32] >> (block % 32)) & 1u;
+  }
+  [[nodiscard]] double key(uint32_t lane, uint32_t head, uint32_t token, uint32_t d) const {
+    const uint32_t id = page(lane, token), place = token % kPageTokens;
+    const uint64_t idx = splash_kv_key_element(head, place, d, kSparseDim);
+    return double(pool.slab<int8_t>(kLayer, SPLASH_KV_KEYS, id)[idx]) *
+           pool.slab<float>(kLayer, SPLASH_KV_KEY_SCALES, id)[splash_kv_scale_element(head, place)];
+  }
+  [[nodiscard]] double value(uint32_t lane, uint32_t head, uint32_t token, uint32_t d) const {
+    const uint32_t id = page(lane, token), place = token % kPageTokens;
+    const uint64_t idx = pool.valueElement(head, place, d);
+    return double(pool.slab<int8_t>(kLayer, SPLASH_KV_VALUES, id)[idx]) *
+           pool.slab<float>(kLayer, SPLASH_KV_VALUE_SCALES, id)[splash_kv_scale_element(head, place)];
+  }
+};
+
+SparseCase makeSparseCase(metal::MetalBackend &backend, bool int8Queries, uint32_t lanes, uint32_t rows,
+                          std::span<const uint32_t> histories) {
+  const uint32_t stride = (rows + kPageTokens - 1) / kPageTokens * kPageTokens;
+  std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> pageCounts{};
+  uint32_t allPages = 0, maxToken = 0;
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    pageCounts[lane] = (histories[lane] + rows + kPageTokens - 1) / kPageTokens;
+    allPages += pageCounts[lane];
+    maxToken = std::max(maxToken, histories[lane] + rows);
+  }
+  const auto spread = HostKvExtents::spread(allPages + 2);
+  const std::vector<uint32_t> ids = HostKvExtents::mixedPages(spread, allPages, maxToken + lanes);
+  SparseCase data{.lanes = lanes,
+                  .rows = rows,
+                  .stride = stride,
+                  .int8Queries = int8Queries,
+                  .histories = {},
+                  .pool = HostKvExtents(backend, sparseLayout(kLayer + 1), spread.extentPages, spread.extents),
+                  .layer = {},
+                  .pages = {},
+                  .tables = {},
+                  .keys = {},
+                  .values = {},
+                  .queries = {},
+                  .packed = {},
+                  .layout = {},
+                  .output = {},
+                  .mask = {},
+                  .maskWords = 0};
+  data.layer = data.pool.layer(kLayer);
+  std::copy(histories.begin(), histories.end(), data.histories.begin());
+
+  const uint64_t kvElements = uint64_t{lanes} * kSparseKvHeads * stride * kSparseDim;
+  data.keys = zeroed(backend, kvElements * 2);
+  data.values = zeroed(backend, kvElements * 2);
+  data.queries = zeroed(backend, kvElements * kSparseGroup * 2);
+  data.packed = zeroed(backend, uint64_t{lanes} * rows * data.packedWidth() * 2);
+  data.layout = zeroed(backend, uint64_t{lanes} * sizeof(SplashLaneRows));
+  data.output = poisoned(backend, uint64_t{lanes} * rows * kSparseQueryHeads * kSparseDim * 2);
+
+  uint32_t firstPage = 0;
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    data.pages[lane].assign(ids.begin() + firstPage, ids.begin() + firstPage + pageCounts[lane]);
+    firstPage += pageCounts[lane];
+    data.tables[lane] = zeroed(backend, uint64_t{pageCounts[lane]} * sizeof(SplashKvPage));
+    data.pool.writeTable(data.pages[lane], data.tables[lane]);
+    contents<SplashLaneRows>(data.layout)[lane] = {lane * rows, rows};
+    for (uint32_t token = 0; token < histories[lane]; ++token) {
+      const uint32_t id = data.page(lane, token), place = token % kPageTokens;
+      for (uint32_t head = 0; head < kSparseKvHeads; ++head) {
+        const uint64_t sIdx = splash_kv_scale_element(head, place);
+        data.pool.slab<float>(kLayer, SPLASH_KV_KEY_SCALES, id)[sIdx] =
+            0.008f * (1.0f + float((token + head) % 9) / 16.0f);
+        data.pool.slab<float>(kLayer, SPLASH_KV_VALUE_SCALES, id)[sIdx] =
+            0.007f * (1.0f + float((token * 5 + head) % 11) / 16.0f);
+        for (uint32_t d = 0; d < kSparseDim; ++d) {
+          const float k = unit(seedOf(3, lane, head, token, d));
+          const float v = unit(seedOf(4, lane, head, token, d));
+          data.pool.slab<int8_t>(kLayer, SPLASH_KV_KEYS, id)[splash_kv_key_element(head, place, d, kSparseDim)] =
+              int8_t(std::lround(127.0f * k));
+          data.pool.slab<int8_t>(kLayer, SPLASH_KV_VALUES, id)[data.pool.valueElement(head, place, d)] =
+              int8_t(std::lround(127.0f * v));
+        }
+      }
+    }
+    for (uint32_t row = 0; row < rows; ++row) {
+      for (uint32_t head = 0; head < kSparseKvHeads; ++head) {
+        const uint64_t base = (uint64_t{lane} * kSparseKvHeads + head) * stride;
+        for (uint32_t d = 0; d < kSparseDim; ++d) {
+          contents<uint16_t>(data.keys)[(base + row) * kSparseDim + d] =
+              floatToBf16(1.25f * unit(seedOf(0, lane, head, row, d)));
+          contents<uint16_t>(data.values)[base * kSparseDim + uint64_t{d} * stride + row] =
+              floatToBf16(unit(seedOf(1, lane, head, row, d)));
+        }
+      }
+      for (uint32_t head = 0; head < kSparseQueryHeads; ++head) {
+        for (uint32_t d = 0; d < kSparseDim; ++d)
+          contents<uint16_t>(data.queries)[data.queryIndex(lane, head, row, d)] =
+              floatToBf16(1.5f * unit(seedOf(2, lane, head, row, d)));
+        std::fill_n(contents<uint16_t>(data.packed) + (uint64_t{lane} * rows + row) * data.packedWidth() +
+                        (uint64_t{head} * 2 + 1) * kSparseDim,
+                    kSparseDim, uint16_t{0x7f80});
+      }
+    }
+  }
+  for (uint32_t lane = lanes; lane < SPLASH_MAXIMUM_BATCH_WIDTH; ++lane) {
+    data.tables[lane] = data.tables[0];
+    data.pages[lane] = data.pages[0];
+  }
+  constexpr uint32_t kBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS, kPageBlocks = kPageTokens / kBlockTokens;
+  data.maskWords = maxToken / kBlockTokens / 32 + 2;
+  data.mask.assign(uint64_t{lanes} * rows * data.maskWords, 0u);
+  for (uint32_t lane = 0; lane < lanes; ++lane)
+    for (uint32_t row = 0; row < rows; ++row) {
+      uint32_t *bits = data.mask.data() + (uint64_t{lane} * rows + row) * data.maskWords;
+      const uint32_t complete = (histories[lane] + row + 1) / kBlockTokens;
+      for (uint32_t block = 0; block <= complete; ++block) {
+        const uint32_t p = block / kPageBlocks, slot = block % kPageBlocks;
+        const bool take = complete <= 40 || block == complete || block * kBlockTokens >= histories[lane] ||
+                          p % 5 == 0 || (p % 5 == 2 && slot == row % 8) ||
+                          (p % 11 == 1 + row % 8 && slot % 2 == 0) ||
+                          (p % 13 == 2 + row % 8 && slot == (p + row) % 8);
+        if (take) bits[block / 32] |= 1u << (block % 32);
+      }
+    }
+  return data;
+}
+
+struct SparseRunOptions final {
+  uint32_t selectedBlocks = 512U;
+  ops::AttentionCalibration calibration = ops::kApple10UltraAttention;
+  metal::MetalBuffer tree{};
+  std::function<void(ops::AttentionBlocks &, const std::vector<kv::ChunkedPrefillParams> &)> locate{};
+};
+
+ops::AttentionPlan runSparseCase(metal::MetalBackend &backend, SparseCase &data, const SparseRunOptions &opts = {}) {
+  std::vector<kv::ChunkedPrefillParams> sequences;
+  sequences.reserve(data.lanes);
+  uint32_t maxVisible = 0, lists = 0;
+  for (uint32_t lane = 0; lane < data.lanes; ++lane) {
+    sequences.push_back(ops::PagedAttention::chunkParams(data.histories[lane], data.rows, data.stride,
+                                                         uint32_t(data.pages[lane].size())));
+    maxVisible = std::max(maxVisible, data.histories[lane] + data.rows);
+    lists += kv::attentionTiles(data.rows);
+  }
+  ops::AttentionCalibration cal = opts.calibration;
+  cal.int8QueriesFromPages = data.int8Queries ? 1U : ops::kNever;
+  const uint32_t slots = std::max(4 * ops::kAttentionSequenceSplits, data.lanes * kv::kAttentionMaximumSplits);
+  const ops::AttentionPlan plan = ops::PagedAttention::plan(
+      sequences, kSparseQueryHeads, sparseLayout(), cal, ops::Int8Activations::On,
+      ops::PagedAttention::workspace(slots, kSparseQueryHeads, sparseLayout()), {.selectedBlocks = opts.selectedBlocks});
+  const metal::MetalBuffer partials = poisoned(backend, plan.workspace().partialsBytes);
+  const metal::MetalBuffer statistics = poisoned(backend, plan.workspace().statisticsBytes);
+  const ops::AttentionRows command{data.layout, data.lanes * data.rows, opts.tree};
+  const uint32_t blockStride = maxVisible / SPLASH_ATTENTION_BLOCK_TOKENS + 1;
+  const metal::MetalBuffer masks = zeroed(backend, data.mask.size() * sizeof(uint32_t));
+  std::memcpy(masks.contents(), data.mask.data(), masks.sizeBytes());
+  ops::AttentionBlocks blocks{zeroed(backend, uint64_t{lists} * blockStride * sizeof(uint32_t)),
+                              zeroed(backend, uint64_t{lists} * sizeof(uint32_t)), blockStride, 0};
+  if (opts.tree) {
+    const metal::MetalBuffer rowMasks = zeroed(backend, uint64_t{data.lanes} * data.rows * sizeof(uint32_t));
+    for (uint32_t lane = 0; lane < data.lanes; ++lane)
+      for (uint32_t row = 0; row < data.rows; ++row) {
+        uint32_t m = 0;
+        for (uint32_t on = 0; on < data.rows; ++on)
+          if (data.attends(lane, row, data.histories[lane] + on)) m |= 1u << on;
+        contents<uint32_t>(rowMasks)[lane * data.rows + row] = m;
+      }
+    blocks.rowMasks = rowMasks;
+  }
+  std::vector<ops::BlockListRows> listSeqs;
+  for (uint32_t lane = 0, list = 0; lane < data.lanes; ++lane) {
+    listSeqs.push_back({lane, data.rows, data.histories[lane], list});
+    list += kv::attentionTiles(data.rows);
+  }
+  metal::CommandGraph graph;
+  ops::PagedAttention::addBlockLists(graph, masks, data.maskWords, listSeqs, command, blocks);
+  if (opts.locate) {
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    graph = {};
+    opts.locate(blocks, sequences);
+  }
+  test::addStagedStore(graph, data.layer, data.keys, data.values, std::span(data.tables).first(data.lanes), sequences,
+                       command, sparseLayout());
+  std::vector<ops::AttentionHistory> histories;
+  for (uint32_t lane = 0, list = 0; lane < data.lanes; ++lane) {
+    ops::AttentionHistory h{data.layer, data.tables[lane], blocks};
+    h.blocks.list = list;
+    histories.push_back(std::move(h));
+    list += kv::attentionTiles(data.rows);
+  }
+  (void)ops::PagedAttention::addAttention(graph, plan, data.queries, partials, statistics, sequences, histories,
+                                          command, {data.packed, data.output});
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  return plan;
+}
+
+double checkSparseFp64(const SparseCase &data, const std::vector<Tree> *trees, const std::string &what) {
+  struct Task final {
+    uint32_t lane = 0;
+    uint32_t row = 0;
+    uint32_t head = 0;
+  };
+  struct Partial final {
+    double maxNorm = 0.0;
+    double dot = 0.0;
+    double actualSq = 0.0;
+    double expectedSq = 0.0;
+  };
+  std::vector<Task> tasks;
+  std::vector<uint32_t> headList;
+  if (data.lanes <= 4) {
+    for (uint32_t h = 0; h < kSparseQueryHeads; ++h) headList.push_back(h);
+  } else {
+    headList = {0U, 5U, 11U, 12U, 17U, 23U};
+  }
+  for (uint32_t lane = 0; lane < data.lanes; ++lane) {
+    for (uint32_t row = 0; row < data.rows; ++row) {
+      if (data.rows > 16 && row > 7 && row + 8 < data.rows && row % 11 != 0)
+        continue;
+      for (const uint32_t head : headList) tasks.push_back({lane, row, head});
+    }
+  }
+  std::vector<Partial> partials(tasks.size());
+  struct ParallelContext final {
+    const SparseCase *data = nullptr;
+    const std::vector<Tree> *trees = nullptr;
+    const Task *tasks = nullptr;
+    Partial *partials = nullptr;
+    std::atomic<bool> failed{false};
+    std::mutex errMutex{};
+    std::exception_ptr firstError{};
+  } ctx{&data, trees, tasks.data(), partials.data()};
+  ParallelContext *st = &ctx;
+
+  dispatch_apply(tasks.size(), DISPATCH_APPLY_AUTO, ^(size_t idx) {
+    if (st->failed.load(std::memory_order_relaxed))
+      return;
+    try {
+      const SparseCase &c = *st->data;
+      const Task t = st->tasks[idx];
+      const uint32_t lane = t.lane, row = t.row, head = t.head, kvHead = head / kSparseGroup;
+      const uint32_t history = c.histories[lane];
+      std::array<double, kSparseDim> q{};
+      const auto *qPtr = static_cast<const uint16_t *>(c.queries.contents());
+      for (uint32_t d = 0; d < kSparseDim; ++d)
+        q[d] = bf16ToFloat(qPtr[c.queryIndex(lane, head, row, d)]);
+      if (c.int8Queries) {
+        float largest = 0.0f;
+        for (const double value : q) largest = std::max(largest, float(std::fabs(value)));
+        const test::Int8Block block = test::int8Block(largest);
+        for (double &value : q) value = double(test::int8Code(float(value), block)) * block.scale;
+      }
+
+      std::vector<uint32_t> tokens;
+      if (st->trees) {
+        for (uint32_t tok = 0; tok < history; ++tok)
+          if (c.attends(lane, row, tok)) tokens.push_back(tok);
+        for (const uint32_t on : (*st->trees)[lane].path(row))
+          if (c.attends(lane, row, history + on)) tokens.push_back(history + on);
+      } else {
+        for (uint32_t tok = 0; tok <= history + row; ++tok)
+          if (c.attends(lane, row, tok)) tokens.push_back(tok);
+      }
+
+      std::vector<double> scores(tokens.size());
+      double maximum = -std::numeric_limits<double>::infinity();
+      for (size_t i = 0; i < tokens.size(); ++i) {
+        double score = 0.0;
+        for (uint32_t d = 0; d < kSparseDim; ++d)
+          score += q[d] * c.key(lane, kvHead, tokens[i], d);
+        scores[i] = score / std::sqrt(double(kSparseDim));
+        maximum = std::max(maximum, scores[i]);
+      }
+      double denominator = 0.0;
+      for (double &score : scores) {
+        score = std::exp(score - maximum);
+        denominator += score;
+      }
+      std::array<double, kSparseDim> expected{};
+      std::array<double, kSparseDim> mass{};
+      for (size_t i = 0; i < tokens.size(); ++i) {
+        const double weight = scores[i] / denominator;
+        for (uint32_t d = 0; d < kSparseDim; ++d) {
+          const double v = c.value(lane, kvHead, tokens[i], d);
+          expected[d] += weight * v;
+          mass[d] += weight * std::fabs(v);
+        }
+      }
+      Partial local{};
+      const auto *outPtr = static_cast<const uint16_t *>(c.output.contents());
+      for (uint32_t d = 0; d < kSparseDim; ++d) {
+        const double actual = bf16ToFloat(outPtr[c.outputIndex(lane, head, row, d)]);
+        const double bound = mass[d] / 128.0 + 2.0 * ulpBf16(float(expected[d]));
+        const double err = std::fabs(actual - expected[d]);
+        if (!(std::isfinite(actual) && err <= bound))
+          throw std::runtime_error(what + ": lane " + std::to_string(lane) + " row " + std::to_string(row) +
+                                   " head " + std::to_string(head) + " d " + std::to_string(d) +
+                                   " actual=" + std::to_string(actual) + " ref=" + std::to_string(expected[d]) +
+                                   " bound=" + std::to_string(bound));
+        local.maxNorm = std::max(local.maxNorm, err / bound);
+        local.dot += actual * expected[d];
+        local.actualSq += actual * actual;
+        local.expectedSq += expected[d] * expected[d];
+      }
+      st->partials[idx] = local;
+    } catch (...) {
+      if (!st->failed.exchange(true, std::memory_order_acq_rel)) {
+        std::lock_guard<std::mutex> lock(st->errMutex);
+        st->firstError = std::current_exception();
+      }
+    }
+  });
+  if (ctx.firstError)
+    std::rethrow_exception(ctx.firstError);
+
+  double maxNorm = 0.0, dot = 0.0, actualSq = 0.0, expectedSq = 0.0;
+  for (const Partial &p : partials) {
+    maxNorm = std::max(maxNorm, p.maxNorm);
+    dot += p.dot;
+    actualSq += p.actualSq;
+    expectedSq += p.expectedSq;
+  }
+  const double cosine = dot / std::sqrt(actualSq * expectedSq);
+  require(cosine > 0.9999, what + ": cosine " + std::to_string(cosine) + " below 0.9999");
+  return maxNorm;
+}
+
+void checkPlans() {
+  const kv::Layout layout = sparseLayout();
+  const auto planOf = [&](uint32_t lanes, uint32_t rows, uint32_t history, bool q8q, uint32_t selected = 512U) {
+    ops::AttentionCalibration cal = ops::kApple10UltraAttention;
+    cal.int8QueriesFromPages = q8q ? 8U : ops::kNever;
+    std::vector<kv::ChunkedPrefillParams> seqs(
+        lanes, ops::PagedAttention::chunkParams(history, rows, (rows + 31) / 32 * 32, (history + rows + 31) / 32));
+    return ops::PagedAttention::plan(
+        seqs, kSparseQueryHeads, layout, cal, ops::Int8Activations::On,
+        ops::PagedAttention::workspace(lanes * ops::kAttentionSequenceSplits, kSparseQueryHeads, layout),
+        {.selectedBlocks = selected});
+  };
+  for (const bool q8q : {false, true}) {
+    for (const uint32_t rows : {1U, 4U, 8U}) {
+      const auto b1Tile1 = planOf(1U, rows, 32'768U, q8q);
+      require(b1Tile1.sequences()[0].splits == 40U && b1Tile1.sparseMinSplits() == 40U &&
+                  b1Tile1.splitGroups(b1Tile1.dispatches()[0]).x == kSparseKvHeads * 40U &&
+                  b1Tile1.splitGroups(b1Tile1.dispatches()[0]).y == 1U,
+              "G=12 B1 tiles==1 plan did not use 40 splits (80 threadgroups)");
+    }
+    const auto b1Tile2 = planOf(1U, 16U, 32'768U, q8q);
+    require(b1Tile2.sequences()[0].splits == 32U && b1Tile2.sparseMinSplits() == 32U &&
+                b1Tile2.splitGroups(b1Tile2.dispatches()[0]).x == kSparseKvHeads * 32U &&
+                b1Tile2.splitGroups(b1Tile2.dispatches()[0]).y == 2U,
+            "G=12 B1 tiles==2 plan did not stay at 32 splits (128 threadgroups)");
+    const auto b1Prefill = planOf(1U, 77U, 8'192U, q8q);
+    require(b1Prefill.sparseMinSplits() == 64U &&
+                b1Prefill.splitPipeline() ==
+                    (q8q ? "attention_q8q_sparse_kv2_g12_vt" : "attention_q8_sparse_kv2_g12_vt"),
+            "G=12 prefill plan selected unexpected pipeline or sparseMinSplits");
+    for (const auto [lanes, expectedMin] :
+         {std::pair{2U, 32U}, std::pair{4U, 16U}, std::pair{8U, 8U}, std::pair{16U, 8U}, std::pair{32U, 8U}}) {
+      const auto batch = planOf(lanes, 8U, 32'768U, q8q);
+      require(batch.sparseMinSplits() == expectedMin && batch.sequences()[0].splits == expectedMin,
+              "G=12 multi-lane Ultra split count disagrees");
+    }
+  }
+  std::cout << "G=12 B1 tiles==1 (40 splits) vs tiles==2 (32 splits) and multi-lane plans PASS\n";
+}
+
+void checkKernels(metal::MetalBackend &backend, bool fullLaneSweep) {
+  std::vector<uint32_t> laneSweep;
+  if (fullLaneSweep) {
+    laneSweep.resize(SPLASH_MAXIMUM_BATCH_WIDTH);
+    std::iota(laneSweep.begin(), laneSweep.end(), 1U);
+  } else {
+    for (const uint32_t l : {1U, 2U, 3U, 4U, 7U, 8U, 9U, 15U, 16U, 17U, 24U, 31U, 32U})
+      if (l <= SPLASH_MAXIMUM_BATCH_WIDTH) laneSweep.push_back(l);
+    if (laneSweep.empty() || laneSweep.back() != SPLASH_MAXIMUM_BATCH_WIDTH)
+      laneSweep.push_back(SPLASH_MAXIMUM_BATCH_WIDTH);
+  }
+
+  for (const bool int8Queries : {false, true}) {
+    // B1 8-row (40 splits) & 16-row (32 splits) verify.
+    for (const uint32_t rows : {8U, 16U}) {
+      const std::array hist{4'093U};
+      SparseCase data = makeSparseCase(backend, int8Queries, 1U, rows, hist);
+      const ops::AttentionPlan plan = runSparseCase(backend, data);
+      const uint32_t expectedSplits = rows <= 8U ? 40U : 32U;
+      require(plan.sequences()[0].splits == expectedSplits &&
+                  plan.splitPipeline() ==
+                      (int8Queries ? "attention_q8q_sparse_kv2_g12_vt_n32" : "attention_q8_sparse_kv2_g12_vt_n32"),
+              "G=12 B1 verify executed unexpected kernel or split count");
+      const double ratio = checkSparseFp64(data, nullptr, "G=12 B1 rows=" + std::to_string(rows));
+      std::cout << "G=12 INT8 Tokens=16 B1 rows=" << rows << (int8Queries ? " q8q" : " q8")
+                << " splits=" << expectedSplits << ": max error " << ratio << " of bound PASS\n";
+    }
+
+    // Tree verify across two tiles (16 rows) through QSA block lists & row_masks.
+    {
+      constexpr uint32_t kRows = SPLASH_TARGET_VERIFY_ROWS;
+      std::vector<Tree> trees(2);
+      for (uint32_t r = 0; r < kRows; ++r) {
+        trees[0].parent.push_back(r == 8 ? 2 : r ? r - 1 : 0);
+        trees[1].parent.push_back(r ? (r - 1) / 2 : 0);
+      }
+      const std::array hist{4'097U, 505U};
+      SparseCase data = makeSparseCase(backend, int8Queries, 2U, kRows, hist);
+      const metal::MetalBuffer treeBuf = zeroed(backend, 2 * kRows * sizeof(SplashTreeRow));
+      for (uint32_t lane = 0; lane < 2; ++lane)
+        for (uint32_t r = 0; r < kRows; ++r)
+          contents<SplashTreeRow>(treeBuf)[lane * kRows + r] = trees[lane].place(r);
+      static_cast<void>(runSparseCase(backend, data, {.tree = treeBuf}));
+      const double ratio = checkSparseFp64(data, &trees, "G=12 tree verify");
+      std::cout << "G=12 INT8 Tokens=16 tree verify" << (int8Queries ? " q8q" : " q8")
+                << ": max error " << ratio << " of bound PASS\n";
+    }
+
+    // Located sparse split (attention_q8*_sparse_located_kv2_g12_vt, <= 16 KiB).
+    {
+      constexpr uint32_t kBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS, kPageBlocks = kPageTokens / kBlockTokens;
+      const std::array hist{1'023U, 2'047U, 511U};
+      SparseCase data = makeSparseCase(backend, int8Queries, 3U, kSparseTileRows, hist);
+      std::optional<HostKvExtents> cache;
+      metal::MetalBuffer locations, cacheTable;
+      const ops::AttentionPlan plan = runSparseCase(
+          backend, data,
+          {.locate = [&](ops::AttentionBlocks &blocks, const std::vector<kv::ChunkedPrefillParams> &seqs) {
+            const auto *lists = contents<uint32_t>(blocks.lists);
+            const auto *counts = contents<uint32_t>(blocks.counts);
+            const uint32_t totalBlocks = std::accumulate(counts, counts + data.lanes, 0U);
+            const uint32_t extentPages = data.pool.extentPages();
+            const uint32_t pages = (totalBlocks + kPageBlocks - 1) / kPageBlocks;
+            cache.emplace(backend, sparseLayout(kLayer + 1), extentPages,
+                          std::max(2U, (pages + extentPages - 1) / extentPages));
+            std::vector<uint32_t> cachePages(cache->pageCount());
+            std::iota(cachePages.begin(), cachePages.end(), 0U);
+            cacheTable = zeroed(backend, cachePages.size() * sizeof(SplashKvPage));
+            cache->writeTable(cachePages, cacheTable);
+            std::vector<uint32_t> slots(cachePages.size() * kPageBlocks);
+            std::iota(slots.begin(), slots.end(), 0U);
+            std::reverse(slots.begin(), slots.end());
+            locations = zeroed(backend, uint64_t{data.lanes} * blocks.stride * sizeof(uint32_t));
+            auto *loc = contents<uint32_t>(locations);
+            uint32_t placed = 0;
+            for (uint32_t lane = 0; lane < data.lanes; ++lane)
+              for (uint32_t e = 0; e < counts[lane]; ++e) {
+                const uint32_t block = lists[lane * blocks.stride + e] >> SPLASH_ATTENTION_BLOCK_ROW_BITS;
+                if (e % 3 == 0 || (block + 1) * kBlockTokens > seqs[lane].committed_tokens) {
+                  loc[lane * blocks.stride + e] = SPLASH_ATTENTION_PAGED;
+                  continue;
+                }
+                const uint32_t slot = slots[placed++];
+                loc[lane * blocks.stride + e] = slot;
+                const uint32_t srcPage = data.page(lane, block * kBlockTokens), srcSlot = block % kPageBlocks;
+                const uint32_t dstPage = slot / kPageBlocks, dstSlot = slot % kPageBlocks;
+                for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor)
+                  for (uint32_t head = 0; head < kSparseKvHeads; ++head)
+                    for (uint32_t t = 0; t < kBlockTokens; ++t) {
+                      const auto src = data.pool.tokenBytes(kLayer, tensor, srcPage, head, srcSlot * kBlockTokens + t);
+                      const auto dst = cache->tokenBytes(kLayer, tensor, dstPage, head, dstSlot * kBlockTokens + t);
+                      for (size_t b = 0; b < src.size(); ++b) *dst[b] = *src[b];
+                    }
+              }
+            blocks.locations = locations;
+            blocks.locationPages = cacheTable;
+          }});
+      require(plan.splitPipeline(true) == (int8Queries ? "attention_q8q_sparse_located_kv2_g12_vt_n32"
+                                                       : "attention_q8_sparse_located_kv2_g12_vt_n32"),
+              "G=12 located sparse split pipeline mismatch");
+      const double ratio = checkSparseFp64(data, nullptr, "G=12 located");
+      std::cout << "G=12 INT8 Tokens=16 located" << (int8Queries ? " q8q" : " q8")
+                << ": max error " << ratio << " of bound PASS\n";
+    }
+
+    // Representative / 32-lane sweep against FP64 CPU reference.
+    for (const uint32_t lanes : laneSweep) {
+      std::vector<uint32_t> hist(lanes);
+      for (uint32_t lane = 0; lane < lanes; ++lane) hist[lane] = 512U + lane * 97U;
+      SparseCase data = makeSparseCase(backend, int8Queries, lanes, kSparseTileRows, hist);
+      static_cast<void>(runSparseCase(backend, data));
+      static_cast<void>(checkSparseFp64(data, nullptr, "G=12 sweep lanes=" + std::to_string(lanes)));
+    }
+    std::cout << "G=12 INT8 Tokens=16" << (int8Queries ? " q8q" : " q8") << " sweep (" << laneSweep.size()
+              << " lane widths) PASS\n";
+  }
+
+  // Non-finite query isolation in G=12 q8q across both row_scale pass 0
+  // (fused rows 0..63) and pass 1 (fused rows 64..95).
+  {
+    const std::array hist{4'093U};
+    SparseCase cleanCase = makeSparseCase(backend, true, 1U, kSparseTileRows, hist);
+    static_cast<void>(runSparseCase(backend, cleanCase));
+    const std::vector<uint16_t> cleanOut(
+        contents<uint16_t>(cleanCase.output),
+        contents<uint16_t>(cleanCase.output) + cleanCase.output.sizeBytes() / 2);
+
+    // Fused row 17 (row 1, head 5, pass 0), row 82 (row 6, head 10, pass 1),
+    // and row 95 (row 7, head 11, pass 1 -> KV head 0 vs head 13 -> KV head 1).
+    struct Poison final {
+      uint32_t row, head, d;
+      uint16_t bits;
+    };
+    constexpr std::array<Poison, 3> kPoisons{{{1, 5, 19, 0x7FC0}, {6, 10, 128, 0x7F80}, {7, 23, 255, 0x7FC1}}};
+    SparseCase poisonedCase = makeSparseCase(backend, true, 1U, kSparseTileRows, hist);
+    for (const Poison &p : kPoisons)
+      contents<uint16_t>(poisonedCase.queries)[poisonedCase.queryIndex(0, p.head, p.row, p.d)] = p.bits;
+    static_cast<void>(runSparseCase(backend, poisonedCase));
+    const auto *actual = contents<uint16_t>(poisonedCase.output);
+    for (uint32_t row = 0; row < kSparseTileRows; ++row)
+      for (uint32_t head = 0; head < kSparseQueryHeads; ++head) {
+        const bool hit = std::any_of(kPoisons.begin(), kPoisons.end(),
+                                     [&](const Poison &p) { return p.row == row && p.head == head; });
+        for (uint32_t d = 0; d < kSparseDim; ++d) {
+          const uint64_t at = poisonedCase.outputIndex(0, head, row, d);
+          require(hit ? bf16ToFloat(actual[at]) == 0.0f : actual[at] == cleanOut[at],
+                  "G=12 q8q non-finite query affected finite fused row");
+        }
+      }
+    std::cout << "G=12 INT8 Tokens=16 q8q non-finite pass-0 & pass-1 row_scale isolation PASS\n";
+  }
+}
+
+} // namespace sparse_g12
+
 } // namespace
 
 int main(int argc, char **argv) {
   try {
-    require(argc == 2, "usage: attention-variants METALLIB");
+    const bool longRun = argc == 3 && std::string_view(argv[2]) == "--long";
+    require(argc == 2 || longRun, "usage: attention-variants METALLIB [--long]");
+    const bool envSweep = [] {
+      const char *env = std::getenv("SPLASH_FULL_LANE_SWEEP");
+      return env && env[0] != '\0' && std::string_view(env) != "0";
+    }();
     metal::MetalBackend backend(argv[1]);
+    sparse_g12::checkPlans();
+    sparse_g12::checkKernels(backend, longRun || envSweep);
     checkPlans(backend);
     checkRopeTables(backend);
     for (const bool rotated : {true, false})

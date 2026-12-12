@@ -438,6 +438,39 @@ void QwenTarget::addNormalizedHead(metal::CommandGraph &graph, const ops::Linear
   addHead(graph, linear, std::move(finalHidden), std::move(logits), rows, scratch, normalized);
 }
 
+bool QwenTarget::supportsDecodeGreedyHead(uint32_t, ops::LinearScratch) const noexcept { return false; }
+
+bool QwenTarget::supportsGreedyFinal(const ops::Linear &linear, uint32_t rows) const noexcept {
+  return linear.supportsGreedyArgmaxHead(vocabularyProjection(), rows);
+}
+
+void QwenTarget::addGreedyFinal(metal::CommandGraph &graph, const ops::Linear &linear,
+                                metal::MetalBuffer finalHidden, metal::MetalBuffer argmaxValues,
+                                metal::MetalBuffer argmaxIndices, metal::MetalBuffer argmaxScratch,
+                                uint32_t rows, ops::LinearScratch scratch,
+                                metal::MetalBuffer outputTokens) const {
+  linear.addGreedyArgmax(graph,
+                         {.input = std::move(finalHidden),
+                          .argmaxValues = std::move(argmaxValues),
+                          .argmaxIndices = std::move(argmaxIndices),
+                          .shardScratch = std::move(argmaxScratch),
+                          .outputTokens = std::move(outputTokens),
+                          .scratch = scratch},
+                         vocabularyProjection(), rows, geometry_.logitFinish());
+}
+
+void QwenTarget::addNormalizedGreedyHead(metal::CommandGraph &graph, const ops::Linear &linear,
+                                         const ops::NormWeights &finalNorm, metal::MetalBuffer hidden,
+                                         metal::MetalBuffer finalHidden, metal::MetalBuffer argmaxValues,
+                                         metal::MetalBuffer argmaxIndices, metal::MetalBuffer argmaxScratch,
+                                         uint32_t rows, ops::LinearScratch scratch,
+                                         metal::MetalBuffer outputTokens) const {
+  ops::Normalization::addRms(graph, std::move(hidden), finalNorm, finalHidden, geometry_.hiddenSize, rows, scratch,
+                             ops::LinearInput::Plain);
+  addGreedyFinal(graph, linear, std::move(finalHidden), std::move(argmaxValues), std::move(argmaxIndices),
+                 std::move(argmaxScratch), rows, scratch, std::move(outputTokens));
+}
+
 ops::LinearInput QwenTarget::headInput(const ops::Linear &linear, uint32_t rows) const {
   return rows <= ops::kMaximumDecodeTileRows ? linear.plan(vocabularyProjection(), rows).input()
                                              : ops::LinearInput::Plain;
@@ -450,10 +483,12 @@ void QwenTarget::addHead(metal::CommandGraph &graph, const ops::Linear &linear, 
   if (rows <= ops::kMaximumDecodeTileRows) {
     linear.add(graph, {.input = std::move(input), .output = logits, .scratch = scratch, .prepared = prepared}, head,
                linear.plan(head, rows));
+  } else if (linear.supportsWideMatrixHead(head, rows) && linear.wideMatrixHeadFits(head, rows, scratch)) {
+    // Weight-stationary single-pass multi-group decode matrix head (`grid.z == 1`):
+    // streams the vocabulary weights from DRAM once for all 65..256 rows.
+    linear.addWideMatrixHead(graph, std::move(input), head, logits, rows, scratch);
   } else {
-    // Each pass's views hold its plan's storage rows, which a step's row
-    // tensors hold (decodeStorageRows): the first 64 rows and the tile of the
-    // rest, at most 96 rows at five and six lanes and 128 at seven and eight.
+    // Fallback for Apple9 or steps beyond 256 rows: 64-row decode-tile passes.
     for (uint32_t first = 0; first < rows; first += ops::kMaximumDecodeTileRows) {
       const ops::LinearPlan plan = linear.plan(head, std::min(rows - first, ops::kMaximumDecodeTileRows));
       linear.add(graph,
@@ -532,6 +567,10 @@ public:
     addNormalizedHead(graph, operators_.linear(), weights_.finalNorm, std::move(hidden), std::move(finalHidden),
                       std::move(logits), rows, scratch);
   }
+  bool supportsDecodeGreedyHead(uint32_t rows, ops::LinearScratch scratch) const noexcept override {
+    const ops::Linear &decode = operators_.decodeLinear();
+    return supportsGreedyFinal(decode, rows) && decode.greedyArgmaxHeadFits(vocabularyProjection(), rows, scratch);
+  }
 
 private:
   // The shared prefill's layer loop runs the family's (QwenTarget::addPrefillLayers).
@@ -572,9 +611,19 @@ private:
   // A decode step's head reads every row's final norm.
   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const {
     const metal::MetalBuffer hidden = step.buffers.hidden[geometry_.layers & 1];
-    if (const QwenTargetDecodeBuffers *d = step.decode)
-      addNormalizedHead(step.graph, linear(step), weights_.finalNorm, hidden, d->finalHidden, d->logits, step.rows,
-                        step.buffers.linearScratch);
+    if (const QwenTargetDecodeBuffers *d = step.decode) {
+      const ops::Linear &decode = linear(step);
+      if (d->greedyArgmax && d->argmaxValues && d->argmaxIndices && d->argmaxScratch &&
+          decode.supportsGreedyArgmaxHead(vocabularyProjection(), step.rows) &&
+          decode.greedyArgmaxHeadFits(vocabularyProjection(), step.rows, step.buffers.linearScratch)) {
+        addNormalizedGreedyHead(step.graph, decode, weights_.finalNorm, hidden, d->finalHidden,
+                                d->argmaxValues, d->argmaxIndices, d->argmaxScratch, step.rows,
+                                step.buffers.linearScratch, d->outputTokens);
+      } else {
+        addNormalizedHead(step.graph, decode, weights_.finalNorm, hidden, d->finalHidden, d->logits, step.rows,
+                          step.buffers.linearScratch);
+      }
+    }
     return hidden;
   }
 

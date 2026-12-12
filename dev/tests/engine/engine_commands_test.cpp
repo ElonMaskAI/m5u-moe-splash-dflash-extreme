@@ -7,6 +7,7 @@
 #include "TestRegistry.hpp"
 #include "engine/Engine.hpp"
 #include "engine/PassCommand.hpp"
+#include "ops/PageStorage.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1353,6 +1354,149 @@ void testSpillPromptsTriedTogetherPrefillApart() {
           "two Spill prompts tried together prefilled together, the later one behind");
 }
 
+// Incremental TableReach skips scanning pages before `first` and skips
+// redundant setTableReach when appended pages stay inside already-reached
+// extents, merges newly touched extents cleanly, and falls back to a full
+// 0..pages.size() scan whenever `first < entries` or `epoch` changes so
+// removed extents never linger.
+void testIncrementalTableReachTracksExtentsAndRecomputesOnOverwrite() {
+  using ExtentRange = kv::PageStorage::ExtentRange;
+  using TableReach = kv::PageStorage::TableReach;
+
+  constexpr uint32_t kExtentPages = 4;
+  constexpr uint32_t kIndexPage = 10;
+  std::array<SplashKvPage, 16> entries{};
+  const uint64_t tableBytes = sizeof(entries);
+  const int storageTag = 0;
+
+  TableReach reach;
+  uint64_t epoch = 1;
+  size_t publishCalls = 0;
+  std::vector<ExtentRange> publishedRanges;
+  std::vector<uint32_t> inspectedPages;
+
+  const auto runWrite = [&](std::span<const uint32_t> pages, uint32_t first, bool index = false) {
+    inspectedPages.clear();
+    kv::PageStorage::writeTableCore(
+        pages, first, entries.data(), tableBytes, kExtentPages, &storageTag, epoch, index, &reach,
+        [&](uint32_t page) -> SplashKvPage {
+          inspectedPages.push_back(page);
+          if (!index && page == kIndexPage) return SPLASH_KV_PAGE_ABSENT;
+          return SplashKvPage{0x1000ULL * (page / kExtentPages + 1)} + (page % kExtentPages);
+        },
+        [&](const TableReach &next) {
+          ++publishCalls;
+          publishedRanges = next.ranges;
+        });
+  };
+
+  // Initial write: extents {0} -> [0, 1).
+  const std::array<uint32_t, 2> initial{0, 1};
+  runWrite(initial, 0);
+  require(publishCalls == 1 && publishedRanges == std::vector<ExtentRange>{{0, 1}} &&
+              reach.entries == 2 && inspectedPages == std::vector<uint32_t>{0, 1} &&
+              entries[0] == 0x1000ULL && entries[1] == 0x1001ULL,
+          "initial writeTable did not compute full TableReach");
+
+  // Appending within extent 0 inspects only [2, 4) and skips setTableReach.
+  const std::array<uint32_t, 4> sameExtent{0, 1, 2, 3};
+  runWrite(sameExtent, 2);
+  require(publishCalls == 1 && reach.entries == 4 &&
+              inspectedPages == std::vector<uint32_t>{2, 3} &&
+              entries[2] == 0x1002ULL && entries[3] == 0x1003ULL,
+          "incremental append within reached extent triggered redundant setTableReach or rescanned prefix");
+
+  // Appending an absent page or Index page (in Full mode) skips setTableReach.
+  const std::array<uint32_t, 6> absentTail{0, 1, 2, 3, kv::kAbsentPage, kIndexPage};
+  runWrite(absentTail, 4);
+  require(publishCalls == 1 && reach.entries == 6 &&
+              inspectedPages == std::vector<uint32_t>{kIndexPage} &&
+              entries[4] == SPLASH_KV_PAGE_ABSENT && entries[5] == SPLASH_KV_PAGE_ABSENT,
+          "incremental append of absent/Index pages modified TableReach");
+
+  // Appending a page in extent 2 adds {2, 3} and calls setTableReach once.
+  const std::array<uint32_t, 7> newExtent{0, 1, 2, 3, kv::kAbsentPage, kIndexPage, 9};
+  runWrite(newExtent, 6);
+  require(publishCalls == 2 && reach.entries == 7 &&
+              inspectedPages == std::vector<uint32_t>{9} &&
+              publishedRanges == std::vector<ExtentRange>{{0, 1}, {2, 3}},
+          "incremental append crossing into a new extent did not update TableReach");
+
+  // Appending a page in extent 1 bridges [0, 1) and [2, 3) into [0, 3).
+  const std::array<uint32_t, 8> bridged{0, 1, 2, 3, kv::kAbsentPage, kIndexPage, 9, 5};
+  runWrite(bridged, 7);
+  require(publishCalls == 3 && reach.entries == 8 &&
+              inspectedPages == std::vector<uint32_t>{5} &&
+              publishedRanges == std::vector<ExtentRange>{{0, 3}},
+          "incremental append did not coalesce adjacent extent ranges");
+
+  // Overwriting at first < entries falls back to full recompute and drops extent 2.
+  const std::array<uint32_t, 7> overwritten{0, 1, 2, 3, 4, 6, 7};
+  runWrite(overwritten, 4);
+  require(publishCalls == 4 && reach.entries == 7 &&
+              inspectedPages == std::vector<uint32_t>{0, 1, 2, 3, 4, 6, 7} &&
+              publishedRanges == std::vector<ExtentRange>{{0, 2}},
+          "overwrite with first < entries did not recompute full reach or left removed extent");
+
+  // An epoch bump (releaseExtent / copyPages) forces full recompute even at first == entries.
+  ++epoch;
+  const std::array<uint32_t, 8> afterEpoch{0, 1, 2, 3, 4, 6, 7, 1};
+  runWrite(afterEpoch, 7);
+  require(publishCalls == 5 && reach.entries == 8 &&
+              inspectedPages == std::vector<uint32_t>{0, 1, 2, 3, 4, 6, 7, 1} &&
+              publishedRanges == std::vector<ExtentRange>{{0, 2}},
+          "storage epoch change did not force full TableReach recompute and publish");
+
+  // Failed publish keeps the prior TableReach intact.
+  const TableReach saved = reach;
+  test::rejects(
+      [&] {
+        const std::array<uint32_t, 9> throwsOnPublish{0, 1, 2, 3, 4, 6, 7, 1, 12};
+        kv::PageStorage::writeTableCore(
+            throwsOnPublish, 8, entries.data(), tableBytes, kExtentPages, &storageTag, epoch, false,
+            &reach,
+            [&](uint32_t page) { return SplashKvPage{0x1000ULL * (page / kExtentPages + 1)}; },
+            [&](const TableReach &) { throw std::runtime_error("publish failed"); });
+      },
+      "publish failed", "failed publish did not propagate");
+  require(reach.entries == saved.entries && reach.ranges == saved.ranges,
+          "failed publish mutated cached TableReach");
+}
+
+// PageStorage::clearPages refuses to clear pages while a command is in flight,
+// refuses unallocated pages before zeroing any page, and clears cleanly when idle.
+void testClearPagesRejectsCommandInFlight() {
+  std::array<bool, 4> allocated{true, true, false, true};
+  std::array<uint64_t, 4> payload{11, 22, 33, 44};
+  const auto checkAllocated = [&](uint32_t page) { return allocated.at(page); };
+  const auto clearOne = [&](uint32_t page) { payload.at(page) = 0; };
+
+  test::rejects(
+      [&] {
+        kv::PageStorage::clearPagesChecked(true, std::array<uint32_t, 2>{0, 1}, checkAllocated,
+                                           clearOne);
+      },
+      "cannot clear KV pages while a command is in flight",
+      "clearPages allowed clearing while a command was in flight");
+  require(payload == std::array<uint64_t, 4>{11, 22, 33, 44},
+          "refused clearPages while command in flight modified page bytes");
+
+  test::rejects(
+      [&] {
+        kv::PageStorage::clearPagesChecked(false, std::array<uint32_t, 2>{0, 2}, checkAllocated,
+                                           clearOne);
+      },
+      "cannot clear a KV page of an extent that is not allocated",
+      "clearPages cleared a page of an unallocated extent");
+  require(payload == std::array<uint64_t, 4>{11, 22, 33, 44},
+          "refused clearPages with unallocated page modified earlier page");
+
+  kv::PageStorage::clearPagesChecked(false, std::array<uint32_t, 2>{0, 3}, checkAllocated,
+                                     clearOne);
+  require(payload == std::array<uint64_t, 4>{0, 22, 33, 0},
+          "clearPages did not clear requested pages or cleared neighbours");
+}
+
 } // namespace
 
 std::span<const test::TestCase> commandsTests() {
@@ -1396,6 +1540,9 @@ std::span<const test::TestCase> commandsTests() {
       {"testAPreemptingStartWaitsUntilItLeads", testAPreemptingStartWaitsUntilItLeads},
       {"testPreemptingStartsAreJudgedTogether", testPreemptingStartsAreJudgedTogether},
       {"testSpillPromptsTriedTogetherPrefillApart", testSpillPromptsTriedTogetherPrefillApart},
+      {"testIncrementalTableReachTracksExtentsAndRecomputesOnOverwrite",
+       testIncrementalTableReachTracksExtentsAndRecomputesOnOverwrite},
+      {"testClearPagesRejectsCommandInFlight", testClearPagesRejectsCommandInFlight},
   };
   return kTests;
 }

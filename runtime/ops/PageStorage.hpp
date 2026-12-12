@@ -4,11 +4,15 @@
 #include "metal/abi/KvExtent.h"
 #include "ops/PagedKv.hpp"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <mutex>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 namespace splash::kv {
@@ -86,7 +90,8 @@ public:
   // std::out_of_range for a page past the pool.
   void copyPages(std::span<const PageCopy> copies) override;
   // Zeroes everything each page holds (spans()). std::out_of_range for a
-  // page past the pool.
+  // page past the pool; std::logic_error while a command is in flight or for
+  // an unallocated extent.
   void clearPages(std::span<const uint32_t> pages) override;
   // Where each attention layer's K/V region sits in every extent, its slot's
   // region, by layer: a kernel reaches it through the table of the block
@@ -107,6 +112,169 @@ public:
   // whose extent is not allocated.
   [[nodiscard]] PageForm form(uint32_t page) const;
 
+  // Half-open contiguous range [begin, end) of KV extents.
+  struct ExtentRange final {
+    uint32_t begin = 0;
+    uint32_t end = 0;
+    bool operator==(const ExtentRange &) const = default;
+  };
+
+  // Cached coalesced extent reach for incremental PageStorage::writeEntries /
+  // writeIndexEntries appends across page-table revisions.
+  struct TableReach final {
+    size_t entries = 0;
+    std::vector<ExtentRange> ranges;
+    const void *storage = nullptr;
+    uint64_t epoch = 0;
+    const void *tableContents = nullptr;
+    uint64_t tableBytes = 0;
+    bool index = false;
+
+    void reset() noexcept {
+      entries = 0;
+      ranges.clear();
+      storage = nullptr;
+      epoch = 0;
+      tableContents = nullptr;
+      tableBytes = 0;
+      index = false;
+    }
+
+    [[nodiscard]] bool containsExtent(uint32_t extent) const noexcept {
+      const auto it = std::lower_bound(
+          ranges.begin(), ranges.end(), extent,
+          [](const ExtentRange &range, uint32_t target) { return range.end <= target; });
+      return it != ranges.end() && it->begin <= extent;
+    }
+
+    // Inserts `extent` into sorted coalesced `ranges`, returning true when
+    // the extent set changed.
+    bool insertExtent(uint32_t extent) {
+      const auto it = std::lower_bound(
+          ranges.begin(), ranges.end(), extent,
+          [](const ExtentRange &range, uint32_t target) { return range.end <= target; });
+      if (it != ranges.end() && it->begin <= extent) return false;
+      const bool touchesPrev = it != ranges.begin() && std::prev(it)->end == extent;
+      const bool touchesNext = it != ranges.end() && extent + 1 == it->begin;
+      if (touchesPrev) {
+        const auto prev = std::prev(it);
+        if (touchesNext) {
+          prev->end = it->end;
+          ranges.erase(it);
+        } else {
+          prev->end = extent + 1;
+        }
+        return true;
+      }
+      if (touchesNext) {
+        it->begin = extent;
+        return true;
+      }
+      ranges.insert(it, {extent, extent + 1});
+      return true;
+    }
+  };
+
+  // Shared core for PageStorage::writeTable and CPU-only unit tests:
+  // updates `entries[first..pages.size())`, uses incremental suffix reach
+  // tracking when appending on a matching table/epoch (`first == entries > 0`),
+  // and falls back to full 0..pages.size() reach recompute otherwise.
+  template <class EntryFn, class PublishFn>
+  static void writeTableCore(std::span<const uint32_t> pages, uint32_t first,
+                             SplashKvPage *entries, uint64_t tableBytes,
+                             uint32_t extentPages, const void *storage, uint64_t epoch,
+                             bool isIndex, TableReach *reachedBefore,
+                             EntryFn &&entryForPage, PublishFn &&publishReach) {
+    if (!entries || tableBytes / sizeof(SplashKvPage) < pages.size()) {
+      throw std::logic_error(
+          "KV page table is not CPU-visible or too small for its entries");
+    }
+    if (first > pages.size()) {
+      throw std::invalid_argument(
+          "KV page table entries start past the end of its pages");
+    }
+    const bool sameIdentity =
+        reachedBefore != nullptr &&
+        reachedBefore->storage == storage &&
+        reachedBefore->epoch == epoch &&
+        reachedBefore->tableContents == entries &&
+        reachedBefore->tableBytes == tableBytes &&
+        reachedBefore->index == isIndex;
+    const bool incremental =
+        sameIdentity && reachedBefore->entries > 0 && first == reachedBefore->entries;
+    if (incremental) {
+      if (first == pages.size()) return;
+      std::vector<uint32_t> addedExtents;
+      for (size_t index = first; index < pages.size(); ++index) {
+        const uint32_t page = pages[index];
+        if (page == kAbsentPage) {
+          entries[index] = SPLASH_KV_PAGE_ABSENT;
+          continue;
+        }
+        const SplashKvPage value = entryForPage(page);
+        entries[index] = value;
+        if (value == SPLASH_KV_PAGE_ABSENT) continue;
+        const uint32_t extent = page / extentPages;
+        if (!reachedBefore->containsExtent(extent)) {
+          addedExtents.push_back(extent);
+        }
+      }
+      if (addedExtents.empty()) {
+        reachedBefore->entries = pages.size();
+        return;
+      }
+      TableReach next = *reachedBefore;
+      next.entries = pages.size();
+      bool changed = false;
+      for (const uint32_t extent : addedExtents) {
+        changed |= next.insertExtent(extent);
+      }
+      if (changed) publishReach(next);
+      *reachedBefore = std::move(next);
+      return;
+    }
+
+    TableReach next;
+    next.entries = pages.size();
+    next.storage = storage;
+    next.epoch = epoch;
+    next.tableContents = entries;
+    next.tableBytes = tableBytes;
+    next.index = isIndex;
+    for (size_t index = 0; index < pages.size(); ++index) {
+      const uint32_t page = pages[index];
+      if (page == kAbsentPage) {
+        if (index >= first) entries[index] = SPLASH_KV_PAGE_ABSENT;
+        continue;
+      }
+      const SplashKvPage value = entryForPage(page);
+      if (index >= first) entries[index] = value;
+      if (value == SPLASH_KV_PAGE_ABSENT) continue;
+      next.insertExtent(page / extentPages);
+    }
+    if (!sameIdentity || next.ranges != reachedBefore->ranges) {
+      publishReach(next);
+    }
+    if (reachedBefore) *reachedBefore = std::move(next);
+  }
+
+  // Shared core for PageStorage::clearPages and CPU-only unit tests.
+  template <class AllocatedFn, class ClearFn>
+  static void clearPagesChecked(bool commandInFlight, std::span<const uint32_t> pages,
+                                AllocatedFn &&allocated, ClearFn &&clearPage) {
+    if (commandInFlight) {
+      throw std::logic_error(
+          "cannot clear KV pages while a command is in flight");
+    }
+    for (const uint32_t page : pages) {
+      if (!allocated(page)) {
+        throw std::logic_error(
+            "cannot clear a KV page of an extent that is not allocated");
+      }
+    }
+    for (const uint32_t page : pages) clearPage(page);
+  }
+
   // Writes the entries kernels reach `pages`' K/V by, from index `first` on,
   // to a CPU-visible GPU page table, which must hold all of them; entries
   // before `first` are left as they are. An Index page's entry is
@@ -119,12 +287,16 @@ public:
   // for `first` past the pages.
   void writeEntries(std::span<const uint32_t> pages, uint32_t first,
                     const metal::MetalBuffer &table) const;
+  void writeEntries(std::span<const uint32_t> pages, uint32_t first,
+                    const metal::MetalBuffer &table, TableReach &reached) const;
   // The same for an index table (ops::BlockIndex::tables), whose entries
   // reach the pages' block index, every page's whatever its form: the GPU
   // address of its extent's index plane, with the page's index in the low
   // bits (SPLASH_KV_PAGE_INDEX_MASK). std::logic_error also without an index.
   void writeIndexEntries(std::span<const uint32_t> pages, uint32_t first,
                          const metal::MetalBuffer &table) const;
+  void writeIndexEntries(std::span<const uint32_t> pages, uint32_t first,
+                         const metal::MetalBuffer &table, TableReach &reached) const;
   // The page's memory as the host reaches it, and the only code that names
   // it: the bytes of each tensor in each slot the page's form holds, slot
   // by slot as keys, key scales, values and value scales, where
@@ -173,7 +345,11 @@ private:
   [[nodiscard]] std::array<std::span<std::byte>, 4> slotSpans(uint32_t page, uint32_t slot) const;
   template <class Entry>
   void writeTable(std::span<const uint32_t> pages, uint32_t first, const metal::MetalBuffer &table,
-                  Entry entry) const;
+                  bool isIndex, TableReach *reachedBefore, Entry entry) const;
+  void writeEntriesImpl(std::span<const uint32_t> pages, uint32_t first,
+                        const metal::MetalBuffer &table, TableReach *reached) const;
+  void writeIndexEntriesImpl(std::span<const uint32_t> pages, uint32_t first,
+                             const metal::MetalBuffer &table, TableReach *reached) const;
 
   metal::MetalBackend &backend_;
   metal::AllocationAdmission admitAllocation_;
@@ -184,6 +360,9 @@ private:
   // The layer of each region, in region order (Layout::region).
   std::vector<uint32_t> regionLayers_;
   std::vector<Extent> extents_;
+  // Bumped whenever releaseExtent or copyPages may invalidate cached
+  // TableReach assumptions over existing entries.
+  std::atomic<uint64_t> reachEpoch_{0};
   // Held where an extent's record changes (allocateExtent, releaseExtent)
   // and where a tier's reader finds a block's spans (blockSpans): a window
   // part's read holds the unit pages it fills but not its block's base page

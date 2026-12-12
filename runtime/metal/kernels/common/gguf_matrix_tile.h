@@ -213,3 +213,119 @@ inline void matrix_sums_gate_up(device const bfloat *x, uint input_size,
       write(uint(coord.y + 8 * ((e >> 2) & 1)), uint(coord.x + 16 * (e >> 3) + (e & 3)), float(u0[e]));
   });
 }
+
+// Staged shared memory for weight-stationary multi-group decode matrix tiles (65..256 rows):
+// all GGUF_COLUMN_THREADS (256) threads collaboratively decode batches of up to
+// kWideStageBatch (4) groups into half4 operand slices once per group so up to 256 rows
+// share a single DRAM stream of weights while preserving exact per-row K-chain FMA order.
+constant constexpr ushort kWideStageBatch = 4;
+struct MatrixWideStage {
+  half2 table[kQuantPairTableEntries];
+  half4 lo[kWideStageBatch][4][8][4];
+  half4 hi[kWideStageBatch][4][8][4];
+};
+static_assert(sizeof(MatrixWideStage) == 9216, "MatrixWideStage must be 9216 B");
+
+template <class F, ushort FragmentsPerSg, class Consume>
+inline void matrix_sums_wide(device const bfloat *x, uint input_size, uint p_rows, device uchar *w0, device uchar *w1,
+                             device uchar *meta, uint column0, uint g_begin, uint g_end,
+                             threadgroup MatrixWideStage &stage, uint sg, ushort lane, Consume consume) {
+  constexpr auto descriptor = matmul2d_descriptor(kMatrixFragmentRows, GGUF_COLUMN_COLUMNS, kMatrixStep, false, true,
+                                                  false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroup> op;
+  device bfloat *rows = const_cast<device bfloat *>(x);
+  const array<int, 2> strides{1, int(input_size)};
+  const auto step = [&](uint input, uint row0) __attribute__((always_inline)) {
+    return tensor(rows + input + ulong(row0) * input_size,
+                  extents<int, kMatrixStep, kMatrixFragmentRows>(), strides);
+  };
+  auto first = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
+  auto second = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
+  auto slice = step(0, 0);
+  float total[FragmentsPerSg][16];
+#pragma unroll
+  for (ushort fi = 0; fi < FragmentsPerSg; ++fi)
+#pragma unroll
+    for (ushort e = 0; e < 16; ++e) total[fi][e] = 0.0f;
+
+  auto p0 = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
+  auto p1 = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
+  const auto each = [&](auto fn) __attribute__((always_inline)) {
+    fn(ushort(0), p0);
+    if constexpr (FragmentsPerSg > 1) fn(ushort(1), p1);
+  };
+
+  const uint tid = sg * 32u + uint(lane);
+  const ushort2 coord = matrix_coord(lane);
+  const ushort chunk = coord.x / 4;
+  const uint groups = input_size / 32u, units = groups / F::MetaGroups;
+  const uint plane_tile = column0 / QUANT_TILE_ROWS;
+  const uint plane_row0 = column0 % QUANT_TILE_ROWS;
+  device uchar *c0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row0) * F::P0;
+  device uchar *c1 = w1 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row0) * F::P1;
+  device uchar *cm = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row0) * F::MetaBytes;
+
+  for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) {
+    each([&](ushort, thread auto &sums) __attribute__((always_inline)) {
+#pragma unroll
+      for (ushort e = 0; e < sums.get_capacity(); ++e) sums[e] = 0.0f;
+    });
+    for (uint g_step = g_begin + s; g_step < g_end; g_step += GGUF_COLUMN_SPLITS * kWideStageBatch) {
+      const uint count = min(uint(kWideStageBatch), 1u + (g_end - 1u - g_step) / GGUF_COLUMN_SPLITS);
+      if (s > 0u || g_step != g_begin) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+      for (uint pass = 0; pass < 2; ++pass) {
+        const uint work = pass * GGUF_COLUMN_THREADS + tid;
+        const uint b = work >> 7;
+        if (b >= count) break;
+        const uint local = work & 127u;
+        const uint col = local & 31u;
+        const uint ch = local >> 5;
+        const uint y = col & 7u, j = col >> 3;
+        const uint g = g_step + b * GGUF_COLUMN_SPLITS;
+        device uchar *g0 = c0 + (ulong(g) * QUANT_TILE_ROWS + col) * F::P0;
+        device uchar *g1 = c1 + (ulong(g) * QUANT_TILE_ROWS + col) * F::P1;
+        device uchar *gm = cm + ulong(g / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes;
+        const typename F::Chunk q = F::loadChunk(g0, g1, ch);
+        const QuantCoef k = load_meta_group<F>(gm, col, g, q);
+        half4 lo, hi;
+        dequant_chunk<F>(q, k, stage.table, lo, hi);
+        stage.lo[b][j][y][ch] = lo;
+        stage.hi[b][j][y][ch] = hi;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint b = 0; b < count; ++b) {
+        const uint g = g_step + b * GGUF_COLUMN_SPLITS;
+#pragma unroll
+        for (ushort j = 0; j < 4; ++j) {
+          const half4 lo = stage.lo[b][j][coord.y][chunk];
+          const half4 hi = stage.hi[b][j][coord.y][chunk];
+#pragma unroll
+          for (ushort i = 0; i < 4; ++i) {
+            first[4 * j + i] = lo[i];
+            second[4 * j + i] = hi[i];
+          }
+        }
+        each([&](ushort fi, thread auto &sums) __attribute__((always_inline)) {
+          const uint frag_row0 = (uint(fi) * GGUF_COLUMN_SPLITS + sg) * kMatrixFragmentRows;
+          if (frag_row0 >= p_rows) return;
+          auto a = step(g * 32u, frag_row0);
+          op.run(a, first, sums);
+          auto b_step = step(g * 32u + kMatrixStep, frag_row0);
+          op.run(b_step, second, sums);
+        });
+      }
+    }
+    each([&](ushort fi, thread auto &sums) __attribute__((always_inline)) {
+      const uint frag_row0 = (uint(fi) * GGUF_COLUMN_SPLITS + sg) * kMatrixFragmentRows;
+      if (frag_row0 >= p_rows) return;
+#pragma unroll
+      for (ushort e = 0; e < 16; ++e) total[fi][e] += float(sums[e]);
+    });
+  }
+  each([&](ushort fi, thread auto &) __attribute__((always_inline)) {
+    const uint frag_row0 = (uint(fi) * GGUF_COLUMN_SPLITS + sg) * kMatrixFragmentRows;
+    consume(fi, frag_row0, coord, total[fi]);
+  });
+}

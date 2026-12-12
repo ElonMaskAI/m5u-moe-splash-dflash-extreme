@@ -6,9 +6,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace splash::ops {
@@ -228,6 +230,23 @@ bool sameBindings(const AttentionBlocks &a, const AttentionBlocks &b) {
 // dimension.
 metal::DispatchSize reduceThreads(kv::Layout layout) { return {layout.headDimension, 1, 1}; }
 
+// G=12 INT8 sparse step selection: by default, prefill chunks (!anySparseVerify,
+// >2 tiles) use 4-block (16-token, <= 16 KiB, 2 TGs/core) steps while decode /
+// verify lanes (anySparseVerify) use 8-block (32-token, _n32) steps.
+// SPLASH_SPARSE_G12_BLOCKS=4 or =8 overrides both paths for A/B testing.
+enum class SparseG12Mode { Auto, Blocks4, Blocks8 };
+SparseG12Mode sparseG12Mode() {
+  static const SparseG12Mode mode = [] {
+    if (const char *value = std::getenv("SPLASH_SPARSE_G12_BLOCKS")) {
+      const std::string_view sv(value);
+      if (sv == "8") return SparseG12Mode::Blocks8;
+      if (sv == "4") return SparseG12Mode::Blocks4;
+    }
+    return SparseG12Mode::Auto;
+  }();
+  return mode;
+}
+
 } // namespace
 
 AttentionWorkspace AttentionPlan::workspace() const noexcept {
@@ -266,12 +285,17 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   const uint32_t splitBlocks =
       calibration.sparseSplitBlocks ? calibration.sparseSplitBlocks : SPLASH_SPARSE_SPLIT_BLOCKS;
   const uint32_t batchLanes = static_cast<uint32_t>(std::max<size_t>(1, sequences.size()));
-  // On M5 Ultra (minSplits >= 64), cap B1 (batchLanes == 1) to 32 splits
-  // to halve fp32 partial writeback and sequential sparse_reduce loops while
-  // still launching 128-256 threadgroups across 80 cores.
+  // On M5 Ultra (minSplits >= 64), B1 (batchLanes == 1) single-tile lanes
+  // (1..8 rows, tiles == 1) use 40 splits so 2 KV heads x 40 = 80 threadgroups
+  // fill all 80 GPU cores, while multi-tile lanes (tiles >= 2, already >= 128
+  // threadgroups) stay capped at 32 splits to halve fp32 partial writeback and
+  // sequential sparse_reduce loops.
+  const uint32_t singleLaneMinSplits =
+      sequences.size() == 1u && kv::attentionTiles(sequences[0].chunk_tokens) == 1u ? 40u : 32u;
   const uint32_t effectiveMinSplits =
       minSplits >= 64u
-          ? (batchLanes == 1u ? 32u : std::max<uint32_t>(8u, (minSplits + batchLanes - 1u) / batchLanes))
+          ? (batchLanes == 1u ? singleLaneMinSplits
+                              : std::max<uint32_t>(8u, (minSplits + batchLanes - 1u) / batchLanes))
           : minSplits;
   bool anySparseVerify = false;
   plan.sparseSplitBlocks_ = splitBlocks;
@@ -320,11 +344,20 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   const std::string suffix = splitSuffix(kernel, variant);
   const bool int8Queries = int8Activations == Int8Activations::On && layout.format == kv::Format::Int8 &&
                            splitReads >= calibration.int8QueriesFromPages;
+  const SparseG12Mode g12Mode = sparseG12Mode();
+  const bool useG12N32 = g12Mode == SparseG12Mode::Blocks8 ||
+                         (g12Mode == SparseG12Mode::Auto && anySparseVerify);
+  const std::string sparseAbiSuffix =
+      sparse && layout.format == kv::Format::Int8 && queryHeads == 24 && layout.kvHeads == 2 && useG12N32
+          ? "_n32"
+          : "";
   plan.splitPipeline_ =
-      kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + (sparse ? "_sparse" : "_split"), suffix);
+      kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + (sparse ? "_sparse" : "_split"), suffix) +
+      sparseAbiSuffix;
   if (sparse)
     plan.locatedSplitPipeline_ =
-        kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + "_sparse_located", kernel.suffix);
+        kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + "_sparse_located", kernel.suffix) +
+        sparseAbiSuffix;
   plan.reducePipeline_ =
       kernelName(sparse ? "sparse_reduce" : "reduce", suffix + (kernel.sinks ? "_sinks" : ""));
   group(plan);
